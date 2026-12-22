@@ -2,7 +2,7 @@
 
 # PM Installer
 
-Tick the apps, press Install, and it sets up a Windows PC from a flash drive. You bring the installers; nothing is bundled or downloaded.
+Tick the apps, press Install, and it sets up a Windows PC from a flash drive. You bring the installers; none are included.
 
 Windows 10 and 11, 64-bit. One exe, about 7 MB, and nothing to install first.
 

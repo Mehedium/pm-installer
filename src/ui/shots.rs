@@ -299,3 +299,81 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         run(a, false, false, states);
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Modifiers, PointerButton};
+
+    /// A mouse for an app with no window.
+    struct Hand(Context, f64);
+
+    impl Hand {
+        fn frame(&mut self, app: &mut App, event: Event) {
+            self.1 += 0.05;
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 680.0))), time: Some(self.1), events: vec![event], ..Default::default() };
+            self.0.clone().run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
+        }
+
+        fn click(&mut self, app: &mut App, x: f32, y: f32) {
+            let pos = Pos2::new(x, y);
+            for _ in 0..12 {
+                self.frame(app, Event::PointerMoved(pos));
+            }
+            for pressed in [true, false] {
+                self.frame(app, Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+        }
+
+        /// Presses the left or right button of the dialog that has to be open.
+        fn answer(&mut self, app: &mut App, x: f32) {
+            assert!(app.dialog.is_some(), "it should have asked first");
+            // Its height depends on its text, so this tries down from its middle.
+            for y in (340..480).step_by(12) {
+                if app.dialog.is_some() {
+                    self.click(app, x, y as f32);
+                }
+            }
+            assert!(app.dialog.is_none(), "the dialog has no button there");
+        }
+    }
+
+    #[test]
+    fn cancel_buttons_reach_the_queue() {
+        let base = std::env::temp_dir().join(format!("pm installer buttons-{}", std::process::id()));
+        let folders = book::Folders { root: base.join("drive"), work: base.join("work") };
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, folders.clone());
+        app.book = sample(&folders);
+        let running = || State::Running(Instant::now());
+        // 7-Zip and Notepad++ can be stopped right away. LibreOffice is an MSI, so it asks.
+        let states = [(0, State::Done { took: Duration::from_secs(4), sure: true, restart: false }), (1, running()), (6, running()), (10, running()), (2, State::Queued), (3, State::Queued)];
+        let items = states.into_iter().map(|(i, state)| Item { state, ..Item::new(Job::App(app.book.apps[i].clone())) }).collect();
+        app.queue = Some(Queue::pretend(Run { items, started: Some(Instant::now()), ..Run::default() }));
+        app.settled = true;
+        app.view = View::Run;
+
+        let mut hand = Hand(ctx, 0.0);
+        let stopping = |app: &App| app.queue.as_ref().unwrap().run.lock().unwrap().items.iter().map(Item::cancelling).collect::<Vec<_>>();
+        let skipped = |app: &App| app.queue.as_ref().unwrap().run.lock().unwrap().items.iter().filter(|i| i.state == State::Skipped).count();
+        let row = |i: usize| 122.0 + 70.0 * i as f32;
+        let (cancel, left, right) = (902.0, 404.0, 595.0);
+
+        hand.click(&mut app, cancel, row(1));
+        assert_eq!(stopping(&app), [false, true, false, false, false, false]);
+        hand.click(&mut app, cancel, row(2));
+        hand.answer(&mut app, left);
+        assert!(!stopping(&app)[2], "Keep going keeps going");
+        hand.click(&mut app, cancel, row(2));
+        hand.answer(&mut app, right);
+        assert!(stopping(&app)[2]);
+        hand.click(&mut app, cancel, row(4));
+        assert_eq!(skipped(&app), 1);
+        hand.click(&mut app, 892.0, 632.0);
+        assert_eq!(skipped(&app), 2, "Skip the rest");
+        assert!(!stopping(&app)[3], "what's running carries on");
+        hand.click(&mut app, 108.0, 632.0);
+        hand.answer(&mut app, right);
+        assert!(stopping(&app)[3], "Cancel all");
+    }
+}

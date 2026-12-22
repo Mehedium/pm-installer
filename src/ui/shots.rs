@@ -1,0 +1,301 @@
+//! Development only: draws every screen with sample data, without a window, and saves pictures.
+
+use super::{App, Check, Dialog, EditApp, EditCommand, Update, View};
+use crate::{
+    Painter, book,
+    files::{Record, hash_text},
+    guard,
+    installer::Kind,
+    queue::{Item, Job, Queue, Run, State},
+    tasks::{self, Problem},
+    trouble::{Trouble, exit_code},
+};
+use egui::{Context, Event, Pos2, RawInput, Rect, vec2};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+fn sample(root: &book::Folders) -> book::Book {
+    let app = |name: &str, kind: Kind, args: &str, mb: u64, presets: &[&str], listed: &str| book::App {
+        id: book::new_id(name, [].into_iter()),
+        name: name.into(),
+        file: format!("{}-setup.exe", name.split(' ').next().unwrap()),
+        kind,
+        args: args.into(),
+        silent: !args.is_empty(),
+        from_drive: false,
+        presets: presets.iter().map(|p| p.to_string()).collect(),
+        listed_as: listed.into(),
+        usual: 0,
+        files: vec![Record { path: "setup.exe".into(), size: mb << 20, sha256: String::new() }],
+    };
+    let command = |name: &str, script: &str| book::Command { id: book::new_id(name, [].into_iter()), name: name.into(), script: script.into(), presets: vec![], sha256: hash_text(script), usual: 0 };
+    let _ = root;
+    book::Book {
+        apps: vec![
+            app("Google Chrome", Kind::Unknown, "/silent /install", 112, &["Home", "Office"], ""),
+            app("7-Zip", Kind::Nsis, "/S", 2, &["Home", "Office"], "7-Zip 24.08 (x64)"),
+            app("VLC media player", Kind::Nsis, "/S", 44, &["Home"], ""),
+            app("Adobe Acrobat Reader", Kind::Unknown, "/sAll /rs /msi EULA_ACCEPT=YES", 390, &["Office"], ""),
+            app("Firefox", Kind::Unknown, "/S", 66, &[], ""),
+            app("AnyDesk", Kind::Unknown, "", 5, &["Home"], ""),
+            app("LibreOffice", Kind::Msi, "/qn /norestart", 350, &["Office"], ""),
+            app("WinRAR", Kind::Unknown, "/S", 4, &["Home"], ""),
+            app("Microsoft Visual C++ 2015-2022 Redistributable x64", Kind::Burn, "/quiet /norestart", 25, &[], ""),
+            app("Zoom", Kind::Msi, "/qn /norestart", 98, &[], ""),
+            app("Notepad++", Kind::Nsis, "/S", 6, &[], ""),
+        ],
+        commands: vec![
+            command("Show file extensions", "$key = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced'\nSet-ItemProperty $key HideFileExt 0\nStop-Process -Name explorer"),
+            command("Never sleep while plugged in", "powercfg /change standby-timeout-ac 0"),
+            command("Set the time zone", "Set-TimeZone 'Nowhere Standard Time'"),
+        ],
+        settings: book::Settings::default(),
+    }
+}
+
+/// Runs the app for a while of pretend time, then saves what it shows.
+fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option<Pos2>, folders: &book::Folders, set: impl FnOnce(&mut App)) {
+    // Only the pictures whose number is asked for, such as PM_INSTALLER_ONLY=01,12.
+    if std::env::var("PM_INSTALLER_ONLY").is_ok_and(|only| !only.split(',').any(|n| name.starts_with(n))) {
+        return;
+    }
+    let (w, h) = ((size.0 as f32 * scale) as usize, (size.1 as f32 * scale) as usize);
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, folders.clone());
+    app.book = sample(folders);
+    app.guard = Some(guard::Status { active: vec!["Windows Defender".into()], defender: true, excluded: false, trouble: None });
+    app.installed = vec!["VLC media player".into()];
+    app.icon_side = (super::kit::ICON * scale).round() as usize;
+    for a in &app.book.apps {
+        // Icons of programs on this PC, or a letter.
+        let file = crate::demo::icon_file(&a.id);
+        let icon = file.and_then(|f| crate::icons::read(&f, app.icon_side, &std::env::temp_dir()));
+        app.icons.insert(a.id.clone(), icon.map(|i| ctx.load_texture("icon", i, egui::TextureOptions::LINEAR)));
+    }
+    set(&mut app);
+    let mut painter = Painter::default();
+    let mut pixels = vec![0u32; w * h];
+    let mut spent = Duration::ZERO;
+    const FRAMES: usize = 50;
+    for i in 0..FRAMES {
+        let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32, size.1 as f32))), time: Some(i as f64 * 0.03), ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+        raw.events.extend(mouse.map(Event::PointerMoved));
+        let started = Instant::now();
+        let mut out = ctx.run_ui(raw, |ui| app.ui(ui));
+        painter.learn(&mut out);
+        painter.paint(&ctx, out, &mut pixels, w, h);
+        if i >= FRAMES / 2 {
+            spent += started.elapsed();
+        }
+    }
+    println!("{name}: {:.2} ms per frame", spent.as_secs_f64() * 1000.0 / (FRAMES - FRAMES / 2) as f64);
+    let rgb: Vec<u8> = pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    let mut png = png::Encoder::new(std::fs::File::create(dir.join(format!("{name}.png"))).unwrap(), w as u32, h as u32);
+    png.set_color(png::ColorType::Rgb);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header().unwrap().write_image_data(&rgb).unwrap();
+}
+
+pub fn save_all(dir: &Path, folders: book::Folders) {
+    std::fs::create_dir_all(dir).unwrap();
+    let f = &folders;
+    let normal = (1000, 680);
+    let tick = |app: &mut App, ids: &[&str]| app.ticked.extend(ids.iter().map(|s| s.to_string()));
+    let home = ["a:google-chrome", "a:7-zip", "a:vlc-media-player", "a:anydesk", "a:winrar"];
+    let edit = |app: &App, i: usize| EditApp { app: app.book.apps[i].clone(), new: false, source: None, whole_folder: false, preset: String::new(), storing: None, stop: Arc::default() };
+    let run = |app: &mut App, over: bool, restart: bool, states: Vec<(Job, State, &str)>| {
+        let open = if over { states.iter().position(|(_, s, o)| *s == State::Failed || (states.len() == 1 && !o.is_empty())) } else { None };
+        let copying = states.iter().any(|(_, s, _)| matches!(s, State::Copying(_) | State::Queued));
+        let items = states.into_iter().map(|(job, state, output)| {
+            // The third part is what a command printed, or one of these words.
+            let trouble = match output {
+                "1603" => Some(exit_code(Kind::Msi, 1603).path("Installer", Path::new("C:\\ProgramData\\PM Installer\\work\\adobe\\Adobe-setup.exe")).fact("Command", "\"C:\\ProgramData\\PM Installer\\work\\adobe\\Adobe-setup.exe\" /sAll /rs /msi EULA_ACCEPT=YES").fact("PC", "Windows 10 build 19045, 8 GB memory").fact("Ran for", "0:21")),
+                "changed" => Some(Trouble { what: "WinRAR-setup.exe has changed since it was added".into(), ..tasks::changed(Path::new("E:\\apps\\winrar\\WinRAR-setup.exe"), &Record { path: "WinRAR-setup.exe".into(), size: 3_900_112, sha256: hash_text("a") }, &hash_text("b"), 3_900_112) }),
+                "unsure" => Some(Trouble::new("Not confirmed", "The installer said it worked, but no app by this name showed up in Windows' list. Some small apps never add themselves. Others are still installing in the background.", "Look for the app in the Start menu. If it's there, all is well.").fact("Exit code", "0, which means success")),
+                o if state == State::Failed => Some(Trouble::new("The command failed", o.lines().next().unwrap_or_default(), "Find the line that failed in the output, then edit the command.").fact("Exit code", 1)),
+                _ => None,
+            };
+            let output = if matches!(output, "1603" | "changed" | "unsure") { "" } else { output };
+            Item { state, output: output.into(), trouble, ..Item::new(job) }
+        }).collect();
+        app.opened_row = open;
+        app.queue = Some(Queue::pretend(Run { items, over, restart, drive_free: !over && !copying, started: Some(Instant::now() - Duration::from_secs(84)), took: Duration::from_secs(252), ..Run::default() }));
+        app.settled = true;
+        app.view = View::Run;
+    };
+    let ago = |s: u64| State::Running(Instant::now() - Duration::from_secs(s));
+    let done = |s: u64, note: &str| State::Done { took: Duration::from_secs(s), sure: note != "unsure", restart: note == "restart" };
+
+    shoot(dir, "01-apps", normal, 1.0, Some(Pos2::new(200.0, 250.0)), f, |a| tick(a, &home));
+    shoot(dir, "02-apps-empty", normal, 1.0, None, f, |a| a.book = book::Book::default());
+    shoot(dir, "03-add-app", normal, 1.0, None, f, |a| {
+        let mut e = edit(a, 1);
+        e.new = true;
+        e.app.file.clear();
+        e.source = Some(PathBuf::from("D:\\Downloads\\7z2408-x64.exe"));
+        e.app.presets.clear();
+        e.app.listed_as.clear();
+        a.edit_app = Some(e);
+        a.view = View::EditApp;
+    });
+    shoot(dir, "04-edit-app", normal, 1.0, None, f, |a| {
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+    });
+    shoot(dir, "05-commands", normal, 1.0, Some(Pos2::new(200.0, 120.0)), f, |a| {
+        tick(a, &home[..2]);
+        tick(a, &["c:show-file-extensions"]);
+        a.view = View::Commands;
+    });
+    shoot(dir, "06-edit-command", normal, 1.0, None, f, |a| {
+        a.edit_command = Some(EditCommand { command: a.book.commands[0].clone(), new: false, preset: String::new() });
+        a.view = View::EditCommand;
+    });
+    shoot(dir, "07-files", normal, 1.0, None, f, |a| {
+        a.guard.as_mut().unwrap().excluded = true;
+        a.view = View::Maintenance;
+    });
+    shoot(dir, "08-files-problems", normal, 1.0, None, f, |a| {
+        a.guard = Some(guard::Status { active: vec!["Kaspersky".into()], defender: false, excluded: false, trouble: None });
+        a.check = Check::Over(vec![
+            Problem { name: "WinRAR".into(), file: Some(("winrar".into(), "winrar-x64-701.exe".into())), trouble: tasks::unreadable(Path::new("E:\\apps\\winrar\\winrar-x64-701.exe"), &std::io::ErrorKind::NotFound.into()) },
+            Problem { name: "LibreOffice".into(), file: Some(("libreoffice".into(), "LibreOffice_24.8.msi".into())), trouble: tasks::changed(Path::new("E:\\apps\\libreoffice\\LibreOffice_24.8.msi"), &Record { path: "a".into(), size: 9, sha256: hash_text("a") }, &hash_text("b"), 5) },
+            Problem { name: "Set the time zone".into(), file: None, trouble: tasks::changed_command() },
+        ]);
+        a.view = View::Maintenance;
+    });
+    shoot(dir, "09-installing", normal, 1.0, Some(Pos2::new(200.0, 238.0)), f, |a| {
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(0), done(41, ""), ""), (j(1), done(6, ""), ""), (j(2), ago(12), ""), (j(10), ago(8), ""), (j(3), State::Copying(0.43), ""), (j(6), State::Queued, ""), (Job::Command(a.book.commands[0].clone()), State::Queued, "")];
+        run(a, false, false, states);
+    });
+    shoot(dir, "10-finished", normal, 1.0, None, f, |a| {
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(0), done(41, ""), ""), (j(1), done(6, ""), ""), (j(8), done(33, "restart"), ""), (j(3), State::Failed, "1603"), (j(7), State::Failed, "changed"), (j(5), done(9, "unsure"), "unsure")];
+        run(a, true, true, states);
+    });
+    shoot(dir, "11-command-result", normal, 1.0, None, f, |a| {
+        let c = Job::Command(a.book.commands[2].clone());
+        run(a, true, false, vec![(c, State::Failed, "Set-TimeZone : The time zone ID 'Nowhere Standard Time' was not found on the local computer.\nAt C:\\ProgramData\\PM Installer\\work\\run-1\\command.ps1:1 char:1\n+ Set-TimeZone 'Nowhere Standard Time'")]);
+    });
+    shoot(dir, "12-exclude-dialog", normal, 1.0, None, f, |a| {
+        tick(a, &home);
+        a.dialog = Some(Dialog::Exclude(vec![]));
+    });
+    shoot(dir, "13-delete-dialog-toast", normal, 1.0, None, f, |a| {
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+        a.dialog = Some(Dialog::DeleteApp("7-zip".into()));
+        a.toasts.say(&a.ctx.clone(), "Copied");
+    });
+    shoot(dir, "14-toast", normal, 1.0, None, f, |a| {
+        tick(a, &home);
+        a.toasts.say(&a.ctx.clone(), "2 files copied back");
+    });
+    shoot(dir, "15-laptop-1366", (1366, 705), 1.0, None, f, |a| tick(a, &home));
+    shoot(dir, "16-smallest", (760, 560), 1.0, None, f, |a| {
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+    });
+    shoot(dir, "18-one-install", normal, 1.0, Some(Pos2::new(200.0, 134.0)), f, |a| {
+        let j = Job::App(a.book.apps[1].clone());
+        run(a, false, false, vec![(j, ago(4), "")]);
+    });
+    shoot(dir, "19-one-command-done", normal, 1.0, None, f, |a| {
+        let c = Job::Command(a.book.commands[0].clone());
+        run(a, true, false, vec![(c, done(1, ""), "")]);
+    });
+    let many = |a: &mut App| {
+        let names = ["Accounting", "Gaming", "Students", "Photo and video", "Basic repair"];
+        for (app, name) in a.book.apps.iter_mut().zip(names) {
+            app.presets.push(name.into());
+        }
+    };
+    shoot(dir, "20-many-presets", normal, 1.0, None, f, |a| {
+        many(a);
+        tick(a, &home);
+    });
+    shoot(dir, "21-many-presets-edit", normal, 1.0, None, f, |a| {
+        many(a);
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+    });
+    shoot(dir, "22-smallest-problems", (760, 560), 1.0, None, f, |a| {
+        a.guard = Some(guard::Status { active: vec!["Kaspersky".into()], defender: false, excluded: false, trouble: None });
+        a.check = Check::Over((0..6).map(|i| Problem { name: a.book.apps[i].name.clone(), file: Some((a.book.apps[i].id.clone(), "setup.exe".into())), trouble: tasks::unreadable(Path::new("E:\\apps\\setup.exe"), &std::io::ErrorKind::NotFound.into()) }).collect());
+        a.view = View::Maintenance;
+    });
+    shoot(dir, "23-smallest-command", (760, 560), 1.0, None, f, |a| {
+        a.edit_command = Some(EditCommand { command: a.book.commands[0].clone(), new: false, preset: String::new() });
+        a.view = View::EditCommand;
+    });
+    shoot(dir, "24-restart-dialog", normal, 1.0, None, f, |a| {
+        let j = Job::App(a.book.apps[8].clone());
+        run(a, true, true, vec![(j, done(33, "restart"), "")]);
+        a.dialog = Some(Dialog::Restart);
+    });
+    shoot(dir, "17-scaled-150", (1000, 680), 1.5, None, f, |a| {
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(0), done(41, ""), ""), (j(2), ago(12), ""), (j(3), State::Copying(0.43), ""), (j(6), State::Waiting, "")];
+        run(a, false, false, states);
+    });
+    shoot(dir, "25-error-dialog", normal, 1.0, None, f, |a| {
+        tick(a, &home);
+        a.troubles.push_back(Trouble::io("Couldn't save the app list", &std::io::Error::from_raw_os_error(19)).path("File", Path::new("E:\\apps.toml")));
+    });
+    shoot(dir, "26-update-ready", normal, 1.0, None, f, |a| {
+        tick(a, &home);
+        a.update = Update::Ready("0.3.0".into());
+    });
+    shoot(dir, "27-maintenance-update", normal, 1.0, None, f, |a| {
+        a.view = View::Maintenance;
+        a.check = Check::Over(vec![]);
+        a.update = Update::Ready("0.3.0".into());
+    });
+    shoot(dir, "28-maintenance-failed", normal, 1.0, None, f, |a| {
+        a.view = View::Maintenance;
+        let silent = Trouble::new("Windows Defender didn't answer", "Windows gave no reply in 20 seconds. That's common in the first minutes after Windows was set up or started.", "Wait a few minutes and try again.");
+        a.guard = Some(guard::Status { trouble: Some(silent), ..Default::default() });
+        a.update = Update::Failed(Trouble::new("Couldn't reach GitHub", "This PC isn't online, or its network blocks github.com.", "Connect it to the internet and try again. Everything else works without it."));
+    });
+    shoot(dir, "29-cancel-all", normal, 1.0, None, f, |a| {
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(2), ago(12), ""), (j(3), State::Queued, "")];
+        run(a, false, false, states);
+        a.dialog = Some(Dialog::CancelAll);
+    });
+    shoot(dir, "30-new-app-empty", normal, 1.0, None, f, |a| {
+        let mut e = edit(a, 5);
+        e.new = true;
+        e.app.file.clear();
+        e.app.name.clear();
+        e.app.presets.clear();
+        a.edit_app = Some(e);
+        a.view = View::EditApp;
+    });
+    shoot(dir, "31-storing", normal, 1.0, None, f, |a| {
+        let mut e = edit(a, 1);
+        e.storing = Some(0.43);
+        a.edit_app = Some(e);
+        a.view = View::EditApp;
+    });
+    shoot(dir, "32-smallest-apps", (760, 560), 1.0, None, f, |a| {
+        tick(a, &home);
+        a.update = Update::Ready("0.3.0".into());
+    });
+    shoot(dir, "33-smallest-finished", (760, 560), 1.0, None, f, |a| {
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(0), done(41, ""), ""), (j(3), State::Failed, "1603"), (j(5), done(9, "unsure"), "unsure")];
+        run(a, true, true, states);
+    });
+    shoot(dir, "34-wide-1920", (1920, 1040), 1.0, None, f, |a| tick(a, &home));
+    shoot(dir, "35-wide-run", (1920, 1040), 1.0, None, f, |a| {
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(0), done(41, ""), ""), (j(2), ago(12), ""), (j(3), State::Copying(0.43), ""), (j(6), State::Waiting, "")];
+        run(a, false, false, states);
+    });
+}

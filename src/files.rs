@@ -1,0 +1,135 @@
+//! Copying and SHA-256 checks. A file is hashed while it's being read, so checking it never
+//! costs a second read of a slow flash drive.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::fs::OpenOptionsExt,
+    path::{Component, Path, PathBuf},
+};
+
+/// One stored file, relative to its app's folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Deletes a folder. A program that just ended, or an antivirus looking at what it left, can hold on
+/// to a file for a moment, so this tries for three seconds.
+pub fn clear(dir: &Path) -> io::Result<()> {
+    for _ in 0..15 {
+        match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => return Ok(()),
+        }
+    }
+    fs::remove_dir_all(dir)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn hash_text(text: &str) -> String {
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
+/// Opens a file so that nothing can change or delete it until the handle is dropped.
+pub fn lock(path: &Path) -> io::Result<File> {
+    const FILE_SHARE_READ: u32 = 1;
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// Reads all of `from`, copying it to `to` if given. `step` gets the bytes of each read and
+/// returns false to stop.
+pub fn hash(mut from: impl Read, mut to: Option<&mut File>, step: &mut dyn FnMut(u64) -> bool) -> io::Result<(String, u64)> {
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0;
+    loop {
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            return Ok((hex(&sha.finalize()), total));
+        }
+        sha.update(&buf[..n]);
+        if let Some(to) = to.as_mut() {
+            to.write_all(&buf[..n])?;
+        }
+        total += n as u64;
+        if !step(n as u64) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Stopped"));
+        }
+    }
+}
+
+/// Copies `from` to `to` and returns its hash and size.
+pub fn copy(from: &Path, to: &Path, step: &mut dyn FnMut(u64) -> bool) -> io::Result<(String, u64)> {
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let source = lock(from)?;
+    let mut target = File::create(to)?;
+    let done = hash(source, Some(&mut target), step)?;
+    target.sync_all()?;
+    Ok(done)
+}
+
+/// Every file under `dir`, relative to it.
+pub fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                walk(root, &entry.path(), out)?;
+            } else if kind.is_file() {
+                out.push(entry.path().strip_prefix(root).unwrap().to_owned());
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+/// True for a relative path that stays inside its folder.
+pub fn stays_inside(path: &str) -> bool {
+    !path.is_empty() && Path::new(path).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+pub fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else if mb >= 1.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_hash() {
+        assert_eq!(hash_text("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let (h, n) = hash(&b"abc"[..], None, &mut |_| true).unwrap();
+        assert_eq!((h, n), (hash_text("abc"), 3));
+    }
+
+    #[test]
+    fn unsafe_paths_are_refused() {
+        assert!(stays_inside("setup.exe") && stays_inside("data\\setup.cab"));
+        for bad in ["", "..\\x", "a\\..\\..\\x", "C:\\x", "\\x"] {
+            assert!(!stays_inside(bad), "{bad}");
+        }
+    }
+}

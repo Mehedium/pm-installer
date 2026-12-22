@@ -1,0 +1,802 @@
+//! App state, background work, and what each screen shows.
+
+pub mod kit;
+mod pages;
+#[cfg(feature = "dev")]
+pub mod shots;
+
+use crate::{
+    book::{self, Book, Folders},
+    eta, guard, icons, installer,
+    queue::{Job, Queue, State},
+    tasks::{self, Problem},
+    trouble::Trouble,
+    update, win,
+};
+use egui::{ColorImage, Context, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
+use kit::{Look, Toasts};
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum View {
+    Apps,
+    Commands,
+    Maintenance,
+    EditApp,
+    EditCommand,
+    Run,
+}
+
+/// A Windows file dialog the window has to open for us.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ask {
+    Installer,
+    MainFolder,
+}
+
+enum Msg {
+    Installed(Vec<String>),
+    Icon(String, usize, Option<ColorImage>),
+    Guard(guard::Status),
+    GuardChanged(Result<(), Trouble>),
+    Cleared(Result<(), Trouble>),
+    Detected(std::io::Result<(installer::Kind, String, bool)>, Option<String>),
+    Storing(f32),
+    Stored(Result<book::App, Trouble>),
+    Checked(usize),
+    Result(Vec<Problem>),
+    Restored(Result<usize, Trouble>, Vec<Problem>),
+    Update(Update),
+}
+
+/// How far the search for a newer version is.
+#[derive(Clone, Debug)]
+enum Update {
+    Never,
+    Checking,
+    Newest,
+    Loading(String, f32),
+    /// Downloaded and checked. It takes over when the app closes.
+    Ready(String),
+    Failed(Trouble),
+}
+
+enum Dialog {
+    DeleteApp(String),
+    DeleteCommand(String),
+    Exclude(Vec<Job>),
+    CloseWhileBusy,
+    Restart,
+    CancelOne(usize),
+    CancelAll,
+    CantClear(Trouble),
+    /// Something went wrong.
+    Trouble(Trouble),
+}
+
+struct EditApp {
+    app: book::App,
+    new: bool,
+    source: Option<PathBuf>,
+    whole_folder: bool,
+    preset: String,
+    storing: Option<f32>,
+    /// Ends the copying.
+    stop: Arc<AtomicBool>,
+}
+
+struct EditCommand {
+    command: book::Command,
+    new: bool,
+    preset: String,
+}
+
+enum Check {
+    Never,
+    Running(usize),
+    Over(Vec<Problem>),
+}
+
+pub struct App {
+    ctx: Context,
+    folders: Folders,
+    book: Book,
+    view: View,
+    /// When this screen opened, for its entrance.
+    opened: f64,
+    /// `a:` or `c:` in front of the id.
+    ticked: BTreeSet<String>,
+    toasts: Toasts,
+    dialog: Option<Dialog>,
+    /// Errors still to be shown, one at a time.
+    troubles: VecDeque<Trouble>,
+    /// By app id. None for an installer without one, nothing at all until it has been read.
+    icons: HashMap<String, Option<TextureHandle>>,
+    /// Their size in pixels, which depends on the screen.
+    icon_side: usize,
+    edit_app: Option<EditApp>,
+    edit_command: Option<EditCommand>,
+    queue: Option<Queue>,
+    settled: bool,
+    /// Where to go once a run is dismissed.
+    back_to: View,
+    /// The row of a run that shows its details.
+    opened_row: Option<usize>,
+    installed: Vec<String>,
+    guard: Option<guard::Status>,
+    guard_busy: bool,
+    asked_guard: bool,
+    held: Option<Vec<Job>>,
+    check: Check,
+    limit: usize,
+    update: Update,
+    /// The user is waiting for the answer, so a failure has to be shown.
+    update_asked: bool,
+    /// An install is going on. Downloads wait for it.
+    busy_flag: Arc<AtomicBool>,
+    relaunch: bool,
+    closing: bool,
+    pub asks: Vec<Ask>,
+    pub quit: bool,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+/// Where things go in a window of this size.
+#[derive(Clone, Copy)]
+struct Area {
+    full: Rect,
+    left: f32,
+    right: f32,
+    /// Top of the bottom row of buttons.
+    foot: f32,
+}
+
+/// The same empty margin on every side of the window.
+const MARGIN: f32 = 28.0;
+
+/// The app list's key for the installer that was just picked.
+const PICKED: &str = "?picked";
+
+impl App {
+    pub fn new(ctx: &Context, folders: Folders) -> App {
+        kit::install(ctx);
+        let (book, trouble) = Book::load(&folders);
+        let (tx, rx) = channel();
+        let mut app = App {
+            ctx: ctx.clone(),
+            folders,
+            book,
+            view: View::Apps,
+            opened: 0.0,
+            ticked: BTreeSet::new(),
+            toasts: Toasts::default(),
+            dialog: None,
+            troubles: VecDeque::new(),
+            icons: HashMap::new(),
+            icon_side: 0,
+            edit_app: None,
+            edit_command: None,
+            queue: None,
+            settled: true,
+            back_to: View::Apps,
+            opened_row: None,
+            installed: Vec::new(),
+            guard: None,
+            guard_busy: false,
+            asked_guard: false,
+            held: None,
+            check: Check::Never,
+            limit: win::install_limit(),
+            update: Update::Never,
+            update_asked: false,
+            busy_flag: Arc::default(),
+            relaunch: false,
+            closing: false,
+            asks: Vec::new(),
+            quit: false,
+            tx,
+            rx,
+        };
+        app.troubles.extend(trouble);
+        app
+    }
+
+    /// Looks at this PC. Also removes an exclusion left behind by a run that was cut short.
+    pub fn look_around(&mut self) {
+        if !self.book.settings.no_auto_update {
+            self.look_for_update(false);
+        }
+        let folders = self.folders.clone();
+        self.spawn(move |send| {
+            send(Msg::Installed(installer::installed()));
+            if guard::temporary(&folders) {
+                let _ = guard::clear(&folders);
+            }
+            send(Msg::Guard(guard::status(&folders)));
+        });
+    }
+
+    fn look_around_guard(&self) {
+        let folders = self.folders.clone();
+        self.spawn(move |send| send(Msg::Guard(guard::status(&folders))));
+    }
+
+    fn spawn(&self, work: impl FnOnce(&dyn Fn(Msg)) + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        thread::spawn(move || {
+            work(&|m| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            })
+        });
+    }
+
+    fn go(&mut self, view: View) {
+        self.view = view;
+        self.opened = self.ctx.input(|i| i.time);
+        self.ctx.memory_mut(|m| m.stop_text_input());
+        self.ctx.request_repaint();
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.toasts.say(&self.ctx, text);
+    }
+
+    fn complain(&mut self, trouble: Trouble) {
+        self.troubles.push_back(trouble);
+        self.ctx.request_repaint();
+    }
+
+    /// Reads icons in the background, since the drive may be slow.
+    fn read_icons(&self, wanted: Vec<(String, PathBuf)>) {
+        let (side, scratch) = (self.icon_side, self.folders.work.clone());
+        if side > 0 && !wanted.is_empty() {
+            self.spawn(move |send| {
+                for (key, file) in wanted {
+                    let icon = icons::read(&file, side, &scratch);
+                    send(Msg::Icon(key, side, icon));
+                }
+            });
+        }
+    }
+
+    fn icon_file(&self, app: &book::App) -> (String, PathBuf) {
+        #[cfg(feature = "dev")]
+        if crate::demo::on()
+            && let Some(file) = crate::demo::icon_file(&app.id)
+        {
+            return (app.id.clone(), file);
+        }
+        (app.id.clone(), self.folders.app(&app.id).join(&app.file))
+    }
+
+    /// Reads all icons at the size this screen needs, at the start and when that size changes.
+    fn fit_icons(&mut self) {
+        let side = (kit::ICON * self.ctx.pixels_per_point()).round() as usize;
+        if side != self.icon_side {
+            self.icon_side = side;
+            self.read_icons(self.book.apps.iter().map(|a| self.icon_file(a)).collect());
+        }
+    }
+
+    /// Looks for a newer version and downloads it. Without `asked`, nobody hears of a failure,
+    /// because most PCs this runs on aren't online.
+    fn look_for_update(&mut self, asked: bool) {
+        self.update_asked |= asked;
+        if matches!(self.update, Update::Checking | Update::Loading(..) | Update::Ready(_)) {
+            return;
+        }
+        self.update = Update::Checking;
+        let busy = self.busy_flag.clone();
+        self.spawn(move |send| {
+            if !asked {
+                // The app's own start comes first.
+                thread::sleep(Duration::from_secs(2));
+            }
+            #[cfg(feature = "dev")]
+            if crate::demo::on() {
+                return crate::demo::update(&mut |version, share| send(Msg::Update(if share < 1.0 { Update::Loading(version.into(), share) } else { Update::Ready(version.into()) })));
+            }
+            let found = match update::check() {
+                Ok(Some(release)) => release,
+                Ok(None) => return send(Msg::Update(Update::Newest)),
+                Err(trouble) => return send(Msg::Update(Update::Failed(trouble))),
+            };
+            send(Msg::Update(Update::Loading(found.version.clone(), 0.0)));
+            while busy.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(1));
+            }
+            let mut last = std::time::Instant::now();
+            let done = std::env::current_exe().map_err(|e| Trouble::io("Couldn't find PM Installer's own file", &e)).and_then(|exe| {
+                update::fetch(&found, &exe, &mut |share| {
+                    if last.elapsed().as_millis() > 200 {
+                        last = std::time::Instant::now();
+                        send(Msg::Update(Update::Loading(found.version.clone(), share)));
+                    }
+                })
+            });
+            send(Msg::Update(match done {
+                Ok(()) => Update::Ready(found.version.clone()),
+                Err(trouble) => Update::Failed(trouble),
+            }));
+        });
+    }
+
+    /// Called once the window is gone. Puts a downloaded update in place, and opens it if the
+    /// user asked for that.
+    pub fn finish(&self) {
+        #[cfg(feature = "dev")]
+        if crate::demo::on() {
+            return;
+        }
+        let (Update::Ready(_), Ok(exe)) = (&self.update, std::env::current_exe()) else { return };
+        let mut result = update::swap(&exe);
+        if self.relaunch && result.is_ok() {
+            result = std::process::Command::new(&exe).args(["--after", &std::process::id().to_string()]).spawn().map(drop).map_err(|e| Trouble::io("Updated, but it didn't open again", &e).path("File", &exe));
+        }
+        if let (true, Err(trouble)) = (self.relaunch, result) {
+            rfd::MessageDialog::new().set_title("PM Installer").set_level(rfd::MessageLevel::Error).set_description(trouble.text()).show();
+        }
+    }
+
+    fn save(&mut self) -> bool {
+        match self.book.save(&self.folders) {
+            Ok(()) => true,
+            Err(e) => {
+                self.complain(Trouble::io("Couldn't save the app list", &e).path("File", &self.folders.root.join("apps.toml")));
+                false
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.queue.as_ref().is_some_and(|q| !q.run.lock().unwrap().over)
+    }
+
+    /// Something that closing would cut short.
+    fn working(&self) -> bool {
+        self.busy() || self.edit_app.as_ref().is_some_and(|e| e.storing.is_some())
+    }
+
+    /// The window's close button. Quits at once unless something has to be finished first.
+    pub fn close(&mut self) {
+        if self.closing {
+            return;
+        }
+        if self.working() {
+            self.dialog = Some(Dialog::CloseWhileBusy);
+        } else {
+            self.leave();
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn leave(&mut self) {
+        self.dialog = None;
+        if !guard::temporary(&self.folders) {
+            self.quit = true;
+            return;
+        }
+        self.closing = true;
+        let folders = self.folders.clone();
+        self.spawn(move |send| send(Msg::Cleared(guard::clear(&folders))));
+    }
+
+    fn receive(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Installed(list) => self.installed = list,
+                Msg::Icon(key, side, icon) if side == self.icon_side => {
+                    let icon = icon.map(|i| self.ctx.load_texture(&key, i, TextureOptions::LINEAR));
+                    self.icons.insert(key, icon);
+                }
+                Msg::Icon(..) => {}
+                Msg::Update(update) => {
+                    let quiet = !std::mem::take(&mut self.update_asked);
+                    self.update = match update {
+                        Update::Failed(_) if quiet => Update::Never,
+                        Update::Loading(..) => {
+                            self.update_asked = !quiet;
+                            update
+                        }
+                        other => other,
+                    };
+                }
+                Msg::Guard(status) => {
+                    self.guard = Some(status);
+                    self.guard_busy = false;
+                    if let Some(jobs) = self.held.take() {
+                        self.install(jobs);
+                    }
+                }
+                Msg::GuardChanged(result) => {
+                    if let Err(why) = result {
+                        self.complain(why);
+                    }
+                    self.look_around_guard();
+                }
+                Msg::Cleared(Ok(())) => self.quit = true,
+                Msg::Cleared(Err(why)) => {
+                    self.closing = false;
+                    self.dialog = Some(Dialog::CantClear(why));
+                }
+                Msg::Detected(found, name) => {
+                    let Some(edit) = &mut self.edit_app else { continue };
+                    match found {
+                        Ok((kind, args, silent)) => {
+                            (edit.app.kind, edit.app.args, edit.app.silent) = (kind, args, silent);
+                            if let (true, Some(name)) = (edit.app.name.trim().is_empty(), name) {
+                                edit.app.name = name;
+                            }
+                        }
+                        Err(e) => {
+                            let file = edit.source.take().unwrap_or_default();
+                            self.complain(Trouble::io("Couldn't read that file", &e).path("File", &file));
+                        }
+                    }
+                }
+                Msg::Storing(share) => {
+                    if let Some(edit) = &mut self.edit_app {
+                        edit.storing = Some(share);
+                    }
+                }
+                Msg::Stored(Ok(app)) => {
+                    self.edit_app = None;
+                    self.put(app);
+                    self.go(View::Apps);
+                }
+                Msg::Stored(Err(why)) => {
+                    let cancelled = self.edit_app.as_mut().is_none_or(|edit| {
+                        edit.storing = None;
+                        edit.stop.swap(false, Ordering::Relaxed)
+                    });
+                    if !cancelled {
+                        self.complain(why);
+                    }
+                }
+                Msg::Checked(n) => self.check = Check::Running(n),
+                Msg::Result(problems) => self.check = Check::Over(problems),
+                Msg::Restored(result, problems) => {
+                    self.check = Check::Over(problems);
+                    match result {
+                        Ok(1) => self.say("1 file copied back"),
+                        Ok(n) => self.say(format!("{n} files copied back")),
+                        Err(why) => self.complain(why),
+                    }
+                }
+            }
+        }
+        self.settle();
+        if matches!(self.dialog, Some(Dialog::CloseWhileBusy)) && !self.working() {
+            self.dialog = None;
+        }
+    }
+
+    /// Takes in the results of a run once it's over.
+    fn settle(&mut self) {
+        let Some(queue) = &self.queue else { return };
+        let run = queue.run.lock().unwrap();
+        if self.settled || !run.over {
+            return;
+        }
+        let learned = run.learned.clone();
+        let mut times = Vec::new();
+        for item in &run.items {
+            if let State::Done { took, sure, .. } = item.state {
+                times.push((item.job.clone(), took));
+                if sure {
+                    self.ticked.remove(&key(&item.job));
+                }
+            }
+        }
+        // The first thing that needs attention explains itself right away.
+        let alone = run.items.len() == 1;
+        self.opened_row = self.opened_row.or(run.items.iter().position(|i| i.trouble.is_some() || (alone && !i.output.is_empty())));
+        drop(run);
+        self.settled = true;
+        self.busy_flag.store(false, Ordering::Relaxed);
+        if !learned.is_empty() || !times.is_empty() {
+            for (job, took) in times {
+                let usual = match &job {
+                    Job::App(done) => self.book.apps.iter_mut().find(|a| a.id == done.id).map(|a| &mut a.usual),
+                    Job::Command(done) => self.book.commands.iter_mut().find(|c| c.id == done.id).map(|c| &mut c.usual),
+                };
+                if let Some(usual) = usual {
+                    *usual = eta::learn(*usual, took);
+                }
+            }
+            for (id, name) in learned {
+                if let Some(app) = self.book.apps.iter_mut().find(|a| a.id == id) {
+                    app.listed_as = name;
+                }
+            }
+            // With the drive already pulled out this can't be saved, and that's fine.
+            let _ = self.book.save(&self.folders);
+        }
+        self.spawn(|send| send(Msg::Installed(installer::installed())));
+    }
+
+    fn put(&mut self, app: book::App) {
+        self.read_icons(vec![self.icon_file(&app)]);
+        match self.book.apps.iter_mut().find(|a| a.id == app.id) {
+            Some(old) => *old = app,
+            None => self.book.apps.push(app),
+        }
+        self.save();
+    }
+
+    /// Starts a run, first offering the exclusion when Windows Defender is on.
+    fn install(&mut self, jobs: Vec<Job>) {
+        if jobs.is_empty() || self.busy() {
+            return;
+        }
+        let has_apps = jobs.iter().any(|j| matches!(j, Job::App(_)));
+        if has_apps && !self.asked_guard {
+            match &self.guard {
+                None => {
+                    self.held = Some(jobs);
+                    return;
+                }
+                Some(g) if g.defender && !g.excluded => {
+                    self.dialog = Some(Dialog::Exclude(jobs));
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        let ctx = self.ctx.clone();
+        if self.view != View::Run {
+            self.back_to = if self.view == View::EditApp { View::Apps } else { self.view };
+        }
+        self.queue = Some(Queue::start(jobs, self.folders.clone(), self.limit, move || ctx.request_repaint()));
+        self.settled = false;
+        self.busy_flag.store(true, Ordering::Relaxed);
+        self.opened_row = None;
+        self.go(View::Run);
+    }
+
+    fn set_exclusion(&mut self, on: bool, keep: bool) {
+        self.guard_busy = true;
+        let folders = self.folders.clone();
+        self.spawn(move |send| send(Msg::GuardChanged(if on { guard::exclude(&folders, keep) } else { guard::include_again(&folders) })));
+    }
+
+    fn chosen(&self) -> Vec<Job> {
+        let apps = self.book.apps.iter().cloned().map(Job::App);
+        apps.chain(self.book.commands.iter().cloned().map(Job::Command)).filter(|j| self.ticked.contains(&key(j))).collect()
+    }
+
+    fn check_files(&mut self) {
+        self.check = Check::Running(0);
+        let (book, folders) = (self.book.clone(), self.folders.clone());
+        self.spawn(move |send| {
+            let problems = tasks::check(&book, &folders, &mut |n| send(Msg::Checked(n)));
+            send(Msg::Result(problems));
+        });
+    }
+
+    /// The answer to an [`Ask`].
+    pub fn picked(&mut self, ask: Ask, path: PathBuf) {
+        match ask {
+            Ask::Installer => {
+                let Some(edit) = &mut self.edit_app else { return };
+                edit.source = Some(path.clone());
+                self.icons.remove(PICKED);
+                self.read_icons(vec![(PICKED.into(), path.clone())]);
+                self.spawn(move |send| {
+                    let stem = path.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " "));
+                    let found = installer::detect(&path);
+                    // Only dummy installers carry this app's own name.
+                    send(Msg::Detected(found, win::product_name(&path).filter(|n| n != "PM Installer").or(stem)));
+                });
+            }
+            Ask::MainFolder => {
+                let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Running(0)) else { return };
+                self.book.settings.main_folder = path.to_string_lossy().into_owned();
+                self.save();
+                let (book, folders) = (self.book.clone(), self.folders.clone());
+                self.spawn(move |send| {
+                    let result = tasks::restore(&book, &folders, &path, &problems);
+                    let left = tasks::check(&book, &folders, &mut |n| send(Msg::Checked(n)));
+                    send(Msg::Restored(result, left));
+                });
+            }
+        }
+    }
+
+    /// The icon that fits what's on screen, as numbered in build.rs.
+    pub fn icon(&self) -> u16 {
+        let Some(queue) = self.queue.as_ref() else { return 1 };
+        let run = queue.run.lock().unwrap();
+        match run.over {
+            false => 1,
+            true if run.items.iter().any(|i| matches!(i.state, State::Failed)) => 3,
+            true => 2,
+        }
+    }
+
+    pub fn main_folder(&self) -> &str {
+        &self.book.settings.main_folder
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        self.receive();
+        self.fit_icons();
+        let full = ui.ctx().viewport_rect();
+        let area = Area { full, left: MARGIN, right: full.right() - MARGIN, foot: full.bottom() - MARGIN - kit::PILL_H };
+        if self.closing {
+            let c = full.center();
+            kit::line(ui, c - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "Removing the exclusion", kit::title(), kit::TEXT, 440.0);
+            kit::wave(ui, c + vec2(-99.0, 24.0), 198.0, 0);
+            return;
+        }
+        match self.view {
+            View::Apps => self.apps_page(ui, area),
+            View::Commands => self.commands_page(ui, area),
+            View::Maintenance => self.maintenance_page(ui, area),
+            View::EditApp => self.edit_app_page(ui, area),
+            View::EditCommand => self.edit_command_page(ui, area),
+            View::Run => self.run_page(ui, area),
+        }
+        let ctx = ui.ctx().clone();
+        if self.dialog.is_none() {
+            self.dialog = self.troubles.pop_front().map(Dialog::Trouble);
+        }
+        self.show_dialog(&ctx);
+        self.toasts.show(&ctx, pos2(full.center().x, area.foot - 14.0), (full.width() - 80.0).min(460.0));
+    }
+
+    fn show_dialog(&mut self, ctx: &Context) {
+        let Some(dialog) = &self.dialog else { return };
+        let name = |id: &str| self.book.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).or(self.book.commands.iter().find(|c| c.id == id).map(|c| c.name.clone())).unwrap_or_default();
+        let explained = |t: &Trouble| [t.why.as_str(), t.fix.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+        // The answer that does it is always the right one.
+        let mut detail = String::new();
+        let (title, body, other, yes, look) = match dialog {
+            Dialog::DeleteApp(id) => (format!("Delete {}?", name(id)), "Its files are deleted from the drive too.".into(), "Cancel", "Delete", Look::Danger),
+            Dialog::DeleteCommand(id) => (format!("Delete {}?", name(id)), String::new(), "Cancel", "Delete", Look::Danger),
+            Dialog::Exclude(_) => ("Exclude the installer folders from Windows Defender?".into(), "They aren't scanned until PM Installer closes.".into(), "Install without", "Exclude and install", Look::Primary),
+            Dialog::CloseWhileBusy => ("Close while it's still working?".into(), "Installs that have started carry on, but nothing checks whether they worked.".into(), "Keep going", "Close", Look::Danger),
+            Dialog::Restart => ("Restart this PC now?".into(), String::new(), "Later", "Restart", Look::Primary),
+            Dialog::CancelOne(_) => ("Stop Windows Installer halfway?".into(), "It's changing this PC right now. Parts of the app may be left behind, and the PC should be restarted before you try again.".into(), "Keep going", "Stop it", Look::Danger),
+            Dialog::CancelAll => ("Cancel everything that isn't finished?".into(), "Apps that are halfway may leave parts behind. Finished ones stay.".into(), "Keep going", "Cancel all", Look::Danger),
+            Dialog::CantClear(t) => {
+                detail = t.detail.clone();
+                ("The exclusion is still in Windows Defender".into(), explained(t), "Close anyway", "Try again", Look::Primary)
+            }
+            Dialog::Trouble(t) => {
+                detail = t.detail.clone();
+                (t.what.clone(), explained(t), "Copy details", "OK", Look::Primary)
+            }
+        };
+        let full = ctx.viewport_rect();
+        let mut accept = false;
+        let mut refuse = false;
+        let mut away = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let now = ctx_time(ctx);
+        let since = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::unique(("dialog", &title)), || now));
+        egui::Area::new(egui::Id::unique("dialog")).order(egui::Order::Foreground).fixed_pos(full.min).show(ctx, |ui| {
+            const PAD: f32 = 24.0;
+            ui.set_clip_rect(full);
+            let behind = ui.interact(full, ui.scope_id().with("behind"), egui::Sense::click());
+            let t = ((now - since) as f32 / 0.16).clamp(0.0, 1.0);
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            ui.set_opacity(t);
+            ui.painter().rect_filled(full, 0.0, egui::Color32::from_black_alpha(150));
+            let width = (if detail.is_empty() { 420f32 } else { 540.0 }).min(full.width() - 48.0);
+            let inner = width - 2.0 * PAD;
+            let head_h = kit::height(ui, &title, kit::semi(18.0), inner);
+            let text_h = if body.is_empty() { 0.0 } else { kit::height(ui, &body, kit::body(14.0), inner) + 10.0 };
+            let detail_h = if detail.is_empty() { 0.0 } else { (kit::height(ui, &detail, kit::mono(13.0), inner - 28.0) + 22.0).min(150.0) + 16.0 };
+            let card = Rect::from_center_size(full.center(), vec2(width, PAD + head_h + text_h + detail_h + 22.0 + kit::PILL_H + PAD));
+            kit::floating(ui.painter(), card, 26);
+            let at = card.min + vec2(PAD, PAD);
+            kit::words(ui, at, &title, kit::semi(18.0), kit::TEXT, inner);
+            kit::words(ui, at + vec2(0.0, head_h + 10.0), &body, kit::body(14.0), kit::DIM, inner);
+            if !detail.is_empty() {
+                let top = at.y + head_h + text_h + 16.0;
+                kit::text_box(ui, Rect::from_min_size(pos2(at.x, top), vec2(inner, detail_h - 16.0)), "detail", &mut detail.clone(), false);
+            }
+            let row = Rect::from_min_max(pos2(at.x, card.bottom() - PAD - kit::PILL_H), card.max - vec2(PAD, PAD));
+            let clicked = kit::share(ui, row, &[(other, Look::Glass, true), (yes, look, true)]);
+            (refuse, accept) = (clicked[0], clicked[1]);
+            away |= behind.clicked() && !card.contains(behind.interact_pointer_pos().unwrap_or(card.center()));
+        });
+        if refuse && let Some(Dialog::Trouble(t)) = &self.dialog {
+            ctx.copy_text(t.text());
+            return self.say("Copied");
+        }
+        // A click outside is only ever the harmless answer.
+        refuse |= away;
+        if !(accept || refuse) {
+            return;
+        }
+        ctx.data_mut(|d| d.remove::<f64>(egui::Id::unique(("dialog", &title))));
+        ctx.request_repaint();
+        match (self.dialog.take().unwrap(), accept) {
+            (Dialog::DeleteApp(id), true) => self.delete_app(&id),
+            (Dialog::DeleteCommand(id), true) => {
+                self.book.commands.retain(|c| c.id != id);
+                self.ticked.remove(&format!("c:{id}"));
+                self.edit_command = None;
+                self.save();
+                self.go(View::Commands);
+            }
+            (Dialog::Exclude(jobs), yes) => {
+                self.asked_guard = true;
+                if yes {
+                    // Installs once the exclusion is in place and confirmed.
+                    self.held = Some(jobs);
+                    self.set_exclusion(true, false);
+                } else {
+                    self.install(jobs);
+                }
+            }
+            (Dialog::CloseWhileBusy, true) => self.leave(),
+            (Dialog::CloseWhileBusy, false) => self.relaunch = false,
+            (Dialog::CancelOne(index), true) => _ = self.queue.as_ref().map(|q| q.cancel(index)),
+            (Dialog::CancelAll, true) => _ = self.queue.as_ref().map(|q| q.cancel_all()),
+            (Dialog::Restart, true) => {
+                #[cfg(feature = "dev")]
+                if crate::demo::on() {
+                    return self.say("The real app would restart the PC now");
+                }
+                match std::process::Command::new("shutdown.exe").args(["/r", "/t", "5"]).spawn() {
+                    Ok(_) => self.leave(),
+                    Err(e) => self.complain(Trouble::io("The restart didn't start", &e)),
+                }
+            }
+            (Dialog::CantClear(_), true) => self.leave(),
+            (Dialog::CantClear(_), false) => self.quit = true,
+            _ => {}
+        }
+    }
+
+    /// Closes the app and opens the new version in its place.
+    fn restart_into_update(&mut self) {
+        #[cfg(feature = "dev")]
+        if crate::demo::on() {
+            return self.say("The real app would open the new version now");
+        }
+        self.relaunch = true;
+        self.close();
+    }
+
+    fn delete_app(&mut self, id: &str) {
+        let dir = self.folders.app(id);
+        if dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            return self.complain(Trouble::io("Couldn't delete its files", &e).path("Folder", &dir));
+        }
+        self.book.apps.retain(|a| a.id != id);
+        self.ticked.remove(&format!("a:{id}"));
+        self.edit_app = None;
+        self.save();
+        self.go(View::Apps);
+    }
+}
+
+fn ctx_time(ctx: &Context) -> f64 {
+    ctx.input(|i| i.time)
+}
+
+fn key(job: &Job) -> String {
+    match job {
+        Job::App(a) => format!("a:{}", a.id),
+        Job::Command(c) => format!("c:{}", c.id),
+    }
+}

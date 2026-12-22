@@ -1,0 +1,791 @@
+//! The install queue: copy and check each app, install it, prove it worked, then run commands.
+
+use crate::{
+    book::{App, Command, Folders},
+    files,
+    installer::{self, Kind, Verdict},
+    shell, tasks,
+    trouble::{Trouble, this_pc},
+    win,
+};
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub enum Job {
+    App(App),
+    Command(Command),
+}
+
+impl Job {
+    pub fn name(&self) -> &str {
+        match self {
+            Job::App(a) => &a.name,
+            Job::Command(c) => &c.name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum State {
+    Queued,
+    /// Share of the file copied and checked, 0 to 1.
+    Copying(f32),
+    /// Another install on this PC has to finish first.
+    Waiting,
+    Running(Instant),
+    /// `sure` is false when the installer said it worked but Windows doesn't list the app.
+    Done { took: Duration, sure: bool, restart: bool },
+    /// The item's `trouble` says why.
+    Failed,
+    /// Cancelled before it started.
+    Skipped,
+}
+
+impl State {
+    pub fn over(&self) -> bool {
+        matches!(self, State::Done { .. } | State::Failed | State::Skipped)
+    }
+}
+
+#[derive(Clone)]
+pub struct Item {
+    pub job: Job,
+    pub state: State,
+    pub stop: Arc<AtomicBool>,
+    /// What a command printed.
+    pub output: String,
+    /// Why it failed, or why its success can't be confirmed.
+    pub trouble: Option<Trouble>,
+    /// Something out of the ordinary that isn't an error, while it runs.
+    pub note: String,
+    /// Copied and checked, waiting for its turn to install.
+    pub ready: bool,
+}
+
+impl Item {
+    pub fn new(job: Job) -> Item {
+        Item { job, state: State::Queued, stop: Arc::default(), output: String::new(), trouble: None, note: String::new(), ready: false }
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        !self.state.over() && !self.cancelling()
+    }
+
+    pub fn cancelling(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Windows Installer is changing the PC right now, and stopping it halfway is risky.
+    pub fn delicate(&self) -> bool {
+        matches!(self.state, State::Running(_)) && matches!(&self.job, Job::App(a) if matches!(a.kind, Kind::Msi | Kind::Burn))
+    }
+}
+
+#[derive(Default)]
+pub struct Run {
+    pub items: Vec<Item>,
+    /// Nothing left to read from the drive.
+    pub drive_free: bool,
+    pub restart: bool,
+    pub over: bool,
+    /// Names Windows gave to apps that had none on record: app id, name.
+    pub learned: Vec<(String, String)>,
+    /// Where the log ended up, if not on the drive.
+    pub log_elsewhere: Option<PathBuf>,
+    pub started: Option<Instant>,
+    /// How long all of it took, once it's over.
+    pub took: Duration,
+    /// Bytes a second, as measured in this run.
+    pub copy_speed: f32,
+}
+
+impl Run {
+    pub fn good(&self) -> usize {
+        self.items.iter().filter(|i| matches!(i.state, State::Done { sure: true, .. })).count()
+    }
+}
+
+pub struct Queue {
+    pub run: Arc<Mutex<Run>>,
+    skip: Arc<AtomicBool>,
+}
+
+impl Queue {
+    pub fn start(jobs: Vec<Job>, folders: Folders, limit: usize, wake: impl Fn() + Send + Sync + 'static) -> Queue {
+        let items = jobs.into_iter().map(Item::new).collect();
+        let run = Arc::new(Mutex::new(Run { items, started: Some(Instant::now()), ..Run::default() }));
+        let skip = Arc::new(AtomicBool::new(false));
+        let shared = Shared { run: run.clone(), skip: skip.clone(), folders, wake: Arc::new(wake) };
+        thread::spawn(move || shared.work(limit));
+        Queue { run, skip }
+    }
+
+    #[cfg(feature = "dev")]
+    pub fn pretend(run: Run) -> Queue {
+        Queue { run: Arc::new(Mutex::new(run)), skip: Arc::default() }
+    }
+
+    /// Lets running installs finish and drops everything still waiting.
+    pub fn skip_rest(&self) {
+        self.skip.store(true, Ordering::Relaxed);
+        for item in &mut self.run.lock().unwrap().items {
+            if item.state == State::Queued {
+                item.state = State::Skipped;
+            }
+        }
+    }
+
+    /// Stops one, whatever it's doing.
+    pub fn cancel(&self, index: usize) {
+        let item = &mut self.run.lock().unwrap().items[index];
+        item.stop.store(true, Ordering::Relaxed);
+        if item.state == State::Queued {
+            item.state = State::Skipped;
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        self.skip_rest();
+        for item in &self.run.lock().unwrap().items {
+            item.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn skipping(&self) -> bool {
+        self.skip.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone)]
+struct Shared {
+    run: Arc<Mutex<Run>>,
+    skip: Arc<AtomicBool>,
+    folders: Folders,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// An app whose files are checked. The open handles stop anything changing them before they run.
+struct Ready {
+    index: usize,
+    app: App,
+    file: PathBuf,
+    locks: Vec<File>,
+    copied: Option<PathBuf>,
+}
+
+enum News {
+    Ready(Ready),
+    CopiesDone,
+    Finished { index: usize, alone_class: bool },
+}
+
+struct Log(Vec<String>);
+
+impl Shared {
+    fn set(&self, index: usize, state: State) {
+        self.run.lock().unwrap().items[index].state = state;
+        (self.wake)();
+    }
+
+    fn fail(&self, index: usize, trouble: Trouble) {
+        let item = &mut self.run.lock().unwrap().items[index];
+        (item.trouble, item.state) = (Some(trouble), State::Failed);
+        (self.wake)();
+    }
+
+    fn note(&self, index: usize, note: impl Into<String>) {
+        self.run.lock().unwrap().items[index].note = note.into();
+        (self.wake)();
+    }
+
+    /// Marks it as running, unless it was cancelled in the meantime.
+    fn begin(&self, index: usize) -> Option<Instant> {
+        let item = &mut self.run.lock().unwrap().items[index];
+        let started = Instant::now();
+        let go = !self.skipping() && !item.cancelling();
+        item.state = if go { State::Running(started) } else { State::Skipped };
+        (self.wake)();
+        go.then_some(started)
+    }
+
+    fn cancelled(&self, index: usize) -> bool {
+        self.skipping() || self.run.lock().unwrap().items[index].cancelling()
+    }
+
+    fn skipping(&self) -> bool {
+        self.skip.load(Ordering::Relaxed)
+    }
+
+    fn work(self, limit: usize) {
+        win::stay_awake(true);
+        let (date, time) = win::now();
+        let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+        let mut log = Log(vec![format!("{pc}, {date} {}", time.replace('-', ":")), String::new()]);
+
+        let jobs: Vec<(usize, Job)> = self.run.lock().unwrap().items.iter().map(|i| i.job.clone()).enumerate().collect();
+        let (mut apps, mut commands) = (Vec::new(), Vec::new());
+        for (index, job) in jobs {
+            match job {
+                Job::App(a) => apps.push((index, a)),
+                Job::Command(c) => commands.push((index, c)),
+            }
+        }
+        self.install_all(apps, limit.max(1));
+        self.run.lock().unwrap().drive_free = true;
+        for (index, command) in commands {
+            self.run_command(index, command);
+        }
+
+        let _ = files::clear(&self.folders.work);
+        let mut run = self.run.lock().unwrap();
+        for item in &run.items {
+            log.add(item);
+        }
+        run.log_elsewhere = log.save(&self.folders, &format!("{pc} {date} {time}.txt"));
+        run.took = run.started.map_or(Duration::ZERO, |s| s.elapsed());
+        run.over = true;
+        drop(run);
+        win::stay_awake(false);
+        (self.wake)();
+    }
+
+    fn install_all(&self, apps: Vec<(usize, App)>, limit: usize) {
+        let (tell, hear): (Sender<News>, Receiver<News>) = channel();
+        let copier = self.clone();
+        let copied = tell.clone();
+        thread::spawn(move || {
+            for (index, app) in apps {
+                if copier.cancelled(index) {
+                    copier.set(index, State::Skipped);
+                } else if let Some(ready) = copier.prepare(index, app) {
+                    let _ = copied.send(News::Ready(ready));
+                }
+            }
+            let _ = copied.send(News::CopiesDone);
+        });
+
+        let mut waiting: VecDeque<Ready> = VecDeque::new();
+        let (mut running, mut one_at_a_time, mut copying) = (0usize, false, true);
+        // Set for every app that ran while another did, since either could own a new entry.
+        let mut crowded: Vec<Arc<AtomicBool>> = Vec::new();
+        loop {
+            let mut i = 0;
+            while i < waiting.len() && running < limit {
+                let app = &waiting[i].app;
+                let solo = !app.shares();
+                if solo && one_at_a_time {
+                    i += 1;
+                    continue;
+                }
+                let ready = waiting.remove(i).unwrap();
+                if self.cancelled(ready.index) {
+                    self.set(ready.index, State::Skipped);
+                    ready.clean();
+                    continue;
+                }
+                let shared_time = Arc::new(AtomicBool::new(running > 0));
+                if running > 0 {
+                    crowded.iter().for_each(|c| c.store(true, Ordering::Relaxed));
+                } else {
+                    crowded.clear();
+                }
+                crowded.push(shared_time.clone());
+                running += 1;
+                one_at_a_time |= solo;
+                let (shared, tell) = (self.clone(), tell.clone());
+                thread::spawn(move || {
+                    let index = ready.index;
+                    shared.install(ready, &shared_time);
+                    let _ = tell.send(News::Finished { index, alone_class: solo });
+                });
+            }
+            if !copying {
+                let from_drive = waiting.iter().any(|r| r.copied.is_none());
+                let mut run = self.run.lock().unwrap();
+                let reading = run.items.iter().any(|i| matches!((&i.job, &i.state), (Job::App(a), State::Running(_) | State::Waiting) if a.from_drive));
+                if run.drive_free == (from_drive || reading) {
+                    run.drive_free = !(from_drive || reading);
+                    drop(run);
+                    (self.wake)();
+                }
+                if running == 0 && waiting.is_empty() {
+                    return;
+                }
+            }
+            match hear.recv() {
+                Ok(News::Ready(r)) => waiting.push_back(r),
+                Ok(News::CopiesDone) => copying = false,
+                Ok(News::Finished { index, alone_class }) => {
+                    running -= 1;
+                    if alone_class {
+                        one_at_a_time = false;
+                    }
+                    // A thread that died without a result still has to end its row.
+                    let mut run = self.run.lock().unwrap();
+                    if !run.items[index].state.over() {
+                        run.items[index].state = State::Failed;
+                        run.items[index].trouble = Some(Trouble::new("PM Installer lost track of it", "An error inside PM Installer ended the part that was watching this install. The install itself may have worked.", "Look for the app in the Start menu. If it isn't there, try again."));
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Copies an app to this PC, or opens it on the drive, checking every file on the way.
+    fn prepare(&self, index: usize, app: App) -> Option<Ready> {
+        self.set(index, State::Copying(0.0));
+        let source = self.folders.app(&app.id);
+        let target = self.folders.work.join(&app.id);
+        let _ = fs::create_dir_all(&self.folders.work);
+        // Room for the copy, the install itself, and some to spare.
+        let free = win::free_space(&self.folders.work);
+        let tight = free < app.size() * 3 + (2 << 30);
+        let from_drive = app.from_drive || tight;
+        if tight && !app.from_drive {
+            self.note(index, format!("Straight from the drive, since this PC has only {} free", files::size_text(free)));
+        }
+        if app.files.is_empty() {
+            self.fail(index, Trouble { what: "No installer on record".into(), ..tasks::no_files() });
+            return None;
+        }
+        let total = app.size().max(1);
+        let mut done = 0u64;
+        let begun = Instant::now();
+        let mut shown = begun;
+        let mut locks = Vec::new();
+        let _ = fs::remove_dir_all(&target);
+        for record in &app.files {
+            let from = source.join(&record.path);
+            if !from.exists() {
+                let _ = fs::remove_dir_all(&target);
+                let trouble = tasks::unreadable(&from, &std::io::ErrorKind::NotFound.into());
+                self.fail(index, Trouble { what: format!("{} is missing from the drive", record.path), ..trouble });
+                return None;
+            }
+            let mut step = |n: u64| {
+                done += n;
+                if shown.elapsed() > Duration::from_millis(150) {
+                    shown = Instant::now();
+                    self.set(index, State::Copying((done as f32 / total as f32).min(1.0)));
+                }
+                !self.cancelled(index)
+            };
+            let result = if from_drive {
+                files::lock(&from).and_then(|f| {
+                    let hash = files::hash(&f, None, &mut step)?;
+                    Ok((hash, f))
+                })
+            } else {
+                let to = target.join(&record.path);
+                files::copy(&from, &to, &mut step).and_then(|hash| Ok((hash, files::lock(&to)?)))
+            };
+            let failed = match result {
+                Ok(((hash, _), lock)) if hash == record.sha256 => {
+                    locks.push(lock);
+                    continue;
+                }
+                Ok(((hash, size), _)) => Trouble { what: format!("{} has changed since it was added", record.path), ..tasks::changed(&from, record, &hash, size) },
+                Err(e) => Trouble { what: format!("Couldn't read {}", record.path), ..tasks::unreadable(&from, &e) }.path("Copying to", &target),
+            };
+            drop(locks);
+            let _ = fs::remove_dir_all(&target);
+            if self.cancelled(index) {
+                self.set(index, State::Skipped);
+            } else {
+                self.fail(index, failed);
+            }
+            return None;
+        }
+        {
+            let mut run = self.run.lock().unwrap();
+            let speed = total as f32 / begun.elapsed().as_secs_f32().max(0.05);
+            run.copy_speed = if run.copy_speed > 0.0 { (run.copy_speed + speed) / 2.0 } else { speed };
+            run.items[index].ready = true;
+        }
+        self.set(index, State::Queued);
+        let base = if from_drive { &source } else { &target };
+        Some(Ready { index, file: base.join(&app.file), app, locks, copied: (!from_drive).then_some(target) })
+    }
+
+    fn install(&self, ready: Ready, crowded: &AtomicBool) {
+        let index = ready.index;
+        let stop = self.run.lock().unwrap().items[index].stop.clone();
+        let Some(started) = self.begin(index) else { return ready.clean() };
+        if !ready.app.silent {
+            self.note(index, "Follow the steps in its own window");
+        }
+        let before = installer::installed();
+        let result = self.attempt(&ready, &stop, &before, started);
+        let app = ready.app.clone();
+        ready.clean();
+
+        let restart = match result {
+            Ok(restart) => restart,
+            Err(trouble) => return self.fail(index, trouble.fact("Ran for", clock(started.elapsed()))),
+        };
+        if restart {
+            self.run.lock().unwrap().restart = true;
+        }
+        // Some installers add their entry a moment after they exit.
+        let mut sure = true;
+        self.note(index, "");
+        if app.kind != Kind::Msix {
+            let patience = Instant::now();
+            loop {
+                let after = installer::installed();
+                let alone = !crowded.load(Ordering::Relaxed);
+                let fresh = installer::new_entry(&before, &after, &app.name, alone);
+                if let (Some(name), true) = (&fresh, alone)
+                    && app.listed_as.is_empty()
+                {
+                    self.run.lock().unwrap().learned.push((app.id.clone(), name.clone()));
+                }
+                if installer::is_installed(&after, &app.name, &app.listed_as) || (app.listed_as.is_empty() && fresh.is_some()) {
+                    break;
+                }
+                if patience.elapsed() > Duration::from_secs(if app.listed_as.is_empty() { 3 } else { 10 }) {
+                    let fresh: Vec<&str> = after.iter().filter(|a| !before.contains(a)).map(String::as_str).collect();
+                    let facts = |t: Trouble| {
+                        let look_for = if app.listed_as.is_empty() { &app.name } else { &app.listed_as };
+                        this_pc(t.fact("Exit code", "0, which means success").fact("Looked for", look_for).fact("New in Windows' app list", if fresh.is_empty() { "nothing".into() } else { fresh.join(", ") }).fact("Ran for", clock(started.elapsed())))
+                    };
+                    if app.listed_as.is_empty() {
+                        sure = false;
+                        self.run.lock().unwrap().items[index].trouble = Some(facts(Trouble::new(
+                            "Not confirmed",
+                            "The installer said it worked, but no app by this name showed up in Windows' list. Some small apps never add themselves. Others are still installing in the background.",
+                            "Look for the app in the Start menu. If it's there, all is well.",
+                        )));
+                        break;
+                    }
+                    return self.fail(index, facts(Trouble::new(
+                        "Windows doesn't list it as installed",
+                        "The installer said it worked, but the app never showed up in Windows' list, where it did before. An antivirus may have removed it, or the installer now uses another name.",
+                        "Look for the app in the Start menu. If it's there, edit the app and correct its name in Windows' app list.",
+                    )));
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+        self.set(index, State::Done { took: started.elapsed(), sure, restart });
+    }
+
+    /// Runs the installer until it's truly over. `Ok(true)` asks for a restart.
+    fn attempt(&self, ready: &Ready, stop: &AtomicBool, before: &[String], started: Instant) -> Result<bool, Trouble> {
+        let dir = ready.file.parent().unwrap_or(Path::new("."));
+        let kind = ready.app.kind;
+        let about = |t: Trouble| t.path("Installer", &ready.file).fact("Type", kind.label());
+        if kind == Kind::Msix {
+            let out = shell::run(&format!("Add-AppxPackage -Path {}", shell::quote(ready.file.display())), &self.folders.work, stop).map_err(|e| about(Trouble::io("PowerShell didn't start", &e)))?;
+            return if out.stopped {
+                Err(about(stopped_halfway()))
+            } else if out.code == 0 {
+                Ok(false)
+            } else {
+                Err(this_pc(about(refused_package(&out.text))))
+            };
+        }
+        let log = self.folders.work.join(format!("{}.log", ready.app.id));
+        let line = installer::command_line(kind, &ready.file, &ready.app.args) + &installer::log_switch(kind, &ready.app.args, &log);
+        let about = |t: Trouble| about(t).fact("Command", &line);
+        let stopped = || stop.load(Ordering::Relaxed);
+        loop {
+            let program = win::Program::start(&line, dir, None).map_err(|e| this_pc(about(Trouble::io("The installer didn't start", &e))))?;
+            let code = loop {
+                if let Some(code) = program.wait(200) {
+                    break code;
+                }
+                if stopped() {
+                    program.stop();
+                    return Err(about(stopped_halfway()));
+                }
+            };
+            // Many installers hand over to a second program and exit at once. Others start the
+            // app they just installed, which never ends, so an app that has appeared is enough.
+            let handed_over = Instant::now();
+            while program.busy() && handed_over.elapsed() < Duration::from_secs(120) {
+                if stopped() {
+                    program.stop();
+                    return Err(about(stopped_halfway()));
+                }
+                let here = |list: &[String]| installer::is_installed(list, &ready.app.name, &ready.app.listed_as);
+                if handed_over.elapsed() > Duration::from_secs(5) && !here(before) && here(&installer::installed()) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+            match installer::verdict(kind, code) {
+                Verdict::Good { restart } => {
+                    let _ = fs::remove_file(&log);
+                    return Ok(restart);
+                }
+                Verdict::Bad(trouble) => {
+                    let end = installer::log_end(&log);
+                    let _ = fs::remove_file(&log);
+                    let trouble = this_pc(about(trouble));
+                    return Err(if end.is_empty() { trouble } else { trouble.fact("End of its log", format!("\n{end}")) });
+                }
+                Verdict::Busy if started.elapsed() > Duration::from_secs(20 * 60) => {
+                    return Err(this_pc(about(Trouble::new(
+                        "Another install never finished",
+                        "Windows installs one package at a time, and a different install has held it up for 20 minutes. It may be Windows Update or a window waiting for an answer.",
+                        "Look for an open installer window. If there is none, restart the PC and try again.",
+                    )))
+                    .fact("Exit code", 1618));
+                }
+                Verdict::Busy => {
+                    self.set(ready.index, State::Waiting);
+                    let pause = Instant::now();
+                    while pause.elapsed() < Duration::from_secs(10) {
+                        if stopped() || self.skipping() {
+                            return Err(about(stopped_halfway()));
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    self.set(ready.index, State::Running(started));
+                }
+            }
+        }
+    }
+
+    fn run_command(&self, index: usize, command: Command) {
+        if !command.intact() {
+            return if self.cancelled(index) { self.set(index, State::Skipped) } else { self.fail(index, Trouble { what: "It has changed since it was saved".into(), ..tasks::changed_command() }) };
+        }
+        let stop = self.run.lock().unwrap().items[index].stop.clone();
+        let Some(started) = self.begin(index) else { return };
+        match shell::run(&command.script, &self.folders.work, &stop) {
+            Err(e) => self.fail(index, Trouble::io("PowerShell didn't start", &e).path("Working folder", &self.folders.work)),
+            Ok(out) => {
+                self.run.lock().unwrap().items[index].output = out.text.clone();
+                if out.stopped {
+                    self.fail(index, Trouble::new("Cancelled", "You cancelled it while it was running.", "Run it again if it still has to be done. Whatever it changed before that stays changed.").fact("Ran for", clock(started.elapsed())));
+                } else if out.code == 0 {
+                    self.set(index, State::Done { took: started.elapsed(), sure: true, restart: false });
+                } else {
+                    self.fail(index, command_failed(out.code, &out.text).fact("Ran for", clock(started.elapsed())));
+                }
+            }
+        }
+    }
+}
+
+fn stopped_halfway() -> Trouble {
+    Trouble::new("Cancelled", "You cancelled it while it was installing.", "Try again to finish it. Parts of the app may be left on this PC until then.")
+}
+
+fn command_failed(code: u32, output: &str) -> Trouble {
+    let message = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let has = |part: &str| output.to_lowercase().contains(part);
+    let (why, fix) = if message.is_empty() {
+        ("It gave no message, only an exit code.".to_owned(), "Edit the command and run its lines one by one in PowerShell to see which one fails.")
+    } else if has("is not recognized") {
+        (format!("PowerShell doesn't know one of the words in it: {message}"), "Check the spelling. The tool may not be installed on this PC.")
+    } else if has("cannot find path") || has("could not find") || has("does not exist") {
+        (format!("Something it needs isn't there: {message}"), "Check the path or name in the command. It may differ on this PC.")
+    } else if has("access") && has("denied") || has("unauthorized") {
+        (format!("Windows denied access: {message}"), "The file or setting may be protected, or in use by another program.")
+    } else {
+        (message.to_owned(), "Find the line that failed in the output, then edit the command.")
+    };
+    Trouble::new("The command failed", why, fix).fact("Exit code", code as i32)
+}
+
+/// Windows' reasons for turning down an MSIX package.
+fn refused_package(text: &str) -> Trouble {
+    let has = |code: &str| text.to_lowercase().contains(&code.to_lowercase());
+    let (why, fix) = if has("0x80073CF3") {
+        ("It needs another package that isn't on this PC, such as a runtime.", "Install the packages it depends on first. The download page usually lists them.")
+    } else if has("0x80073D06") || has("0x80073CFB") {
+        ("The same or a newer version is already installed.", "Remove the installed version first, or keep it.")
+    } else if has("0x800B0109") || has("0x800B0100") {
+        ("Windows doesn't trust the package's signature.", "Download it again from its maker, or install the maker's certificate first.")
+    } else if has("0x80073CFD") {
+        ("It needs a newer version of Windows than this PC has.", "Update Windows, or use an older version of the app.")
+    } else {
+        ("Windows turned the package down.", "Read Windows' message in the details. The code in it can be looked up.")
+    };
+    Trouble::new("Windows refused the package", why, fix).fact("Message", text)
+}
+
+impl Ready {
+    fn clean(self) {
+        drop(self.locks);
+        if let Some(dir) = self.copied {
+            let _ = files::clear(&dir);
+        }
+    }
+}
+
+impl Log {
+    fn add(&mut self, item: &Item) {
+        let result = match &item.state {
+            State::Done { took, sure, restart } => {
+                let word = if *sure { "ok" } else { "NOT CONFIRMED" };
+                format!("{word}, {}{}", clock(*took), if *restart { ", needs a restart" } else { "" })
+            }
+            State::Failed => "FAILED".into(),
+            _ => "cancelled before it started".into(),
+        };
+        self.0.push(format!("{}: {result}", item.job.name()));
+        self.0.extend(item.trouble.iter().flat_map(|t| t.text().lines().map(|l| format!("    {l}")).collect::<Vec<_>>()));
+        self.0.extend(item.output.lines().map(|l| format!("    {l}")));
+    }
+
+    /// Saves beside the exe, or on this PC when the drive is gone or write-protected.
+    fn save(self, folders: &Folders, name: &str) -> Option<PathBuf> {
+        let text = self.0.join("\r\n") + "\r\n";
+        let put = |dir: PathBuf| fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(name), &text)).map(|()| dir);
+        if put(folders.logs()).is_ok() {
+            return None;
+        }
+        put(folders.work.with_file_name("logs")).ok()
+    }
+}
+
+/// `0:07`, `12:40` or `1:02:03`.
+pub fn clock(t: Duration) -> String {
+    let s = t.as_secs();
+    if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+}
+
+#[cfg(all(test, feature = "dev"))]
+mod tests {
+    use super::*;
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+
+    /// Batch files stand in for installers: they sleep, register themselves, and exit with a code.
+    #[test]
+    fn a_whole_run() {
+        let key = format!("Software\\PM Installer Test-{}", std::process::id());
+        unsafe { std::env::set_var("PM_INSTALLER_UNINSTALL_KEY", &key) };
+        let root = std::env::temp_dir().join(format!("pm installer queue-{}", std::process::id()));
+        let _clean = Clean(root.clone(), key.clone());
+        let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
+        let sleep = |s: u32| format!("ping -n {} 127.0.0.1 >nul\r\n", s + 1);
+        let register = |name: &str| format!("reg add \"HKCU\\{key}\\{name}\" /v DisplayName /d \"{name}\" /f >nul\r\n");
+        let app = |name: &str, kind: Kind, body: String, listed_as: &str| {
+            let id = crate::book::new_id(name, [].into_iter());
+            let text = format!("@echo off\r\n{body}");
+            fs::create_dir_all(folders.app(&id)).unwrap();
+            fs::write(folders.app(&id).join("setup.bat"), &text).unwrap();
+            let record = files::Record { path: "setup.bat".into(), size: text.len() as u64, sha256: files::hash_text(&text) };
+            App { id, name: name.into(), file: "setup.bat".into(), kind, args: String::new(), silent: true, from_drive: false, presets: vec![], listed_as: listed_as.into(), usual: 0, files: vec![record] }
+        };
+        let command = |name: &str, script: &str| Command { id: name.into(), name: name.into(), script: script.into(), presets: vec![], sha256: files::hash_text(script), usual: 0 };
+
+        let tampered = app("Tampered", Kind::Nsis, "exit 0".into(), "");
+        fs::write(folders.app("tampered").join("setup.bat"), "@echo off\r\nexit 1").unwrap();
+        let missing = app("Missing", Kind::Nsis, "exit 0".into(), "");
+        fs::remove_file(folders.app("missing").join("setup.bat")).unwrap();
+        let mut from_drive = app("Driven", Kind::Nsis, register("Driven") + "exit 0", "Driven");
+        from_drive.from_drive = true;
+        let busy = root.join("busy.txt");
+        let mut changed = command("Changed", "exit 0");
+        changed.script = "exit 1".into();
+
+        let jobs = vec![
+            Job::App(app("Alpha One", Kind::Nsis, sleep(4) + &register("Alpha One 2.1") + "exit 0", "")),
+            Job::App(app("Beta", Kind::Inno, sleep(4) + &register("Beta") + "exit 0", "Beta 1.0 (x64)")),
+            Job::App(app("Broken", Kind::Unknown, "exit 1603".into(), "")),
+            Job::App(tampered),
+            Job::App(missing),
+            Job::App(app("Liar", Kind::Unknown, "exit 0".into(), "Liar Pro")),
+            Job::App(app("Restarter", Kind::Unknown, register("Restarter") + "exit 3010", "")),
+            Job::App(app("Busy", Kind::Unknown, format!("if exist \"{0}\" goto ok\r\necho x>\"{0}\"\r\nexit 1618\r\n:ok\r\n{1}exit 0", busy.display(), register("Busy")), "Busy")),
+            Job::App(app("Handover", Kind::Unknown, format!("start \"\" /b cmd /c \"ping -n 4 127.0.0.1 >nul & {}\"\r\nexit 0", register("Handover").trim().replace(" >nul", "")), "Handover")),
+            Job::App(app("Stuck", Kind::Nsis, sleep(300), "")),
+            Job::App(from_drive),
+            Job::App(app("Quiet", Kind::Nsis, "exit 0".into(), "")),
+            Job::Command(command("Good", "Write-Output 'all fine'")),
+            Job::Command(command("Bad", "cmd /c exit 5")),
+            Job::Command(changed),
+            Job::Command(command("Never", "exit 0")),
+        ];
+        let started = Instant::now();
+        let queue = Queue::start(jobs, folders.clone(), 4, || {});
+        let (mut most, mut most_solo) = (0, 0);
+        let run = loop {
+            thread::sleep(Duration::from_millis(50));
+            let run = queue.run.lock().unwrap();
+            let live: Vec<&Item> = run.items.iter().filter(|i| matches!(i.state, State::Running(_))).collect();
+            most = most.max(live.len());
+            most_solo = most_solo.max(live.iter().filter(|i| matches!(&i.job, Job::App(a) if a.kind == Kind::Unknown)).count());
+            if started.elapsed() > Duration::from_secs(6) && run.items[9].can_cancel() {
+                drop(run);
+                queue.cancel(9);
+                // One that hasn't started yet just leaves the queue.
+                queue.cancel(15);
+                continue;
+            }
+            if run.over {
+                break run;
+            }
+            assert!(started.elapsed() < Duration::from_secs(100), "never finished");
+        };
+        let results: Vec<String> = run
+            .items
+            .iter()
+            .map(|i| match &i.state {
+                State::Done { sure, restart, .. } => format!("{}: {}{}", i.job.name(), if *sure { "ok" } else { "not confirmed" }, if *restart { ", restart" } else { "" }),
+                State::Failed => format!("{}: {}", i.job.name(), i.trouble.as_ref().unwrap().what),
+                other => format!("{}: {other:?}", i.job.name()),
+            })
+            .collect();
+        println!("{results:#?}\ntook {:?}, at most {most} at once", started.elapsed());
+        let expect = [
+            "Alpha One: ok",
+            "Beta: ok",
+            "Broken: The installer failed",
+            "Tampered: setup.bat has changed since it was added",
+            "Missing: setup.bat is missing from the drive",
+            "Liar: Windows doesn't list it as installed",
+            "Restarter: ok, restart",
+            "Busy: ok",
+            "Handover: ok",
+            "Stuck: Cancelled",
+            "Driven: ok",
+            "Quiet: not confirmed",
+            "Good: ok",
+            "Bad: The command failed",
+            "Changed: It has changed since it was saved",
+            "Never: Skipped",
+        ];
+        assert_eq!(results, expect);
+        assert_eq!(run.items[12].output, "all fine");
+        for item in run.items.iter().filter(|i| i.state == State::Failed || matches!(i.state, State::Done { sure: false, .. })) {
+            let t = item.trouble.as_ref().unwrap();
+            assert!(!t.why.is_empty() && !t.fix.is_empty(), "{} doesn't explain itself: {t:?}", item.job.name());
+        }
+        assert!(run.items[2].trouble.as_ref().unwrap().detail.contains("Exit code: 1603"));
+        assert!(run.copy_speed > 0.0 && run.took > Duration::from_secs(4) && crate::eta::left(&run, 4) == 0.0);
+        assert!(run.restart && run.drive_free && run.good() == 7);
+        assert!((3..=4).contains(&most), "{most} at once");
+        assert_eq!(most_solo, 1, "installers that may use Windows Installer must run alone");
+        assert!(run.log_elsewhere.is_none() && !folders.work.exists(), "copies are deleted");
+        let log = fs::read_dir(folders.logs()).unwrap().next().unwrap().unwrap().path();
+        println!("{}", fs::read_to_string(log).unwrap());
+    }
+
+    /// Leaves nothing behind, even when the test fails.
+    struct Clean(PathBuf, String);
+
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.1);
+        }
+    }
+}

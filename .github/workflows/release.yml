@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - name: Check that the tag is the version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+      - run: cargo test --locked --features dev
+      - run: cargo build --locked --release
+      # The app reads latest.toml to find out about a new version and to check the download.
+      - name: Describe the release
+        run: |
+          mkdir out
+          cp target/release/PMInstaller.exe out/
+          cat > out/latest.toml <<END
+          version = "${GITHUB_REF_NAME#v}"
+          file = "PMInstaller.exe"
+          size = $(stat -c %s out/PMInstaller.exe)
+          sha256 = "$(sha256sum out/PMInstaller.exe | cut -d' ' -f1)"
+          END
+          cat out/latest.toml
+      - name: Publish
+        run: gh release create "$GITHUB_REF_NAME" out/PMInstaller.exe out/latest.toml --title "PM Installer ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

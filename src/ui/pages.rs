@@ -1,0 +1,945 @@
+//! The screens. Everything spans the whole window, and the button that does it is on the right.
+
+use super::{
+    App, Area, Ask, Check, Dialog, EditApp, EditCommand, MARGIN, PICKED, Update, View, key,
+    kit::{self, ACCENT, DANGER, DIM, FAINT, Look, TEXT, body, line, mono, semi},
+};
+use crate::{
+    book, eta,
+    files::{hash_text, size_text},
+    installer::{self, Kind},
+    queue::{Item, Job, State, clock},
+    tasks,
+    trouble::Trouble,
+    update,
+};
+use egui::{Align2, Id, Pos2, Rect, Sense, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+/// Middle of the menu bar and of page titles.
+const HEAD: f32 = MARGIN + kit::TABS_H / 2.0;
+/// Where a page's content starts.
+const TOP: f32 = MARGIN + kit::TABS_H + 20.0;
+/// Buttons inside a tile, all alike.
+const SMALL: Vec2 = vec2(108.0, kit::SMALL_H);
+const PAD: f32 = 16.0;
+const GAP: f32 = 10.0;
+/// A label with its field, and the space to the next.
+const BLOCK: f32 = 80.0;
+
+/// A scrolling area as wide as the page, with the scroll bar in the window's margin.
+fn scroll(ui: &mut Ui, area: Area, name: &str, top: f32, bottom: f32, add: impl FnOnce(&mut Ui)) {
+    let rect = Rect::from_min_max(pos2(area.left - 4.0, top), pos2(area.right + MARGIN - 6.0, bottom));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    egui::ScrollArea::vertical().id_salt(name).auto_shrink(false).show(&mut child, add);
+}
+
+/// The next `height` of a scrolling area, exactly as wide as the page.
+fn row(ui: &mut Ui, area: Area, height: f32) -> Rect {
+    let width = ui.available_width();
+    let rect = ui.allocate_exact_size(vec2(width, height), Sense::hover()).0;
+    Rect::from_x_y_ranges(area.left..=area.right, rect.y_range())
+}
+
+/// Lays `count` tiles out in as many columns as fit. `add` draws one.
+fn grid(ui: &mut Ui, area: Area, count: usize, tall: f32, opened: f64, mut add: impl FnMut(&mut Ui, usize, Rect)) {
+    let whole = area.right - area.left;
+    let columns = (((whole + GAP) / (320.0 + GAP)) as usize).max(1);
+    let wide = (whole - GAP * (columns as f32 - 1.0)) / columns as f32;
+    for first in (0..count).step_by(columns) {
+        let line = row(ui, area, tall + GAP);
+        for i in first..(first + columns).min(count) {
+            let rect = Rect::from_min_size(line.min + vec2((wide + GAP) * (i - first) as f32, 0.0), vec2(wide, tall));
+            if ui.is_rect_visible(rect) {
+                ui.scope(|ui| {
+                    let drop = kit::arrive(ui, opened, i / columns * 2 + i % columns);
+                    add(ui, i, rect.translate(vec2(0.0, drop)));
+                });
+            }
+        }
+    }
+}
+
+fn hovered(ui: &Ui, rect: Rect) -> bool {
+    ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p)) && ui.ctx().layer_id_at(ui.ctx().input(|i| i.pointer.hover_pos()).unwrap_or_default()).is_none_or(|l| l == ui.layer_id())
+}
+
+fn heading(ui: &Ui, area: Area, text: &str) {
+    line(ui, pos2(area.full.center().x, HEAD), Align2::CENTER_CENTER, text, kit::title(), TEXT, area.right - area.left);
+}
+
+fn small(ui: &Ui, right: Pos2, text: &str, look: Look, enabled: bool) -> egui::Response {
+    kit::button(ui, Rect::from_min_size(right - vec2(SMALL.x, SMALL.y / 2.0), SMALL), (text, look, enabled))
+}
+
+fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Preset buttons plus a small box for a new one, on as many lines as they need.
+fn preset_picker(ui: &mut Ui, left: f32, right: f32, y: f32, all: &[String], chosen: &mut Vec<String>, fresh: &mut String) {
+    let places = kit::wrap(ui, left, right, y, all, 130.0, false);
+    for (p, place) in all.iter().zip(&places) {
+        let on = chosen.contains(p);
+        if kit::chip(ui, *place + vec2(0.0, 4.0), p, on).clicked() {
+            if on { chosen.retain(|c| c != p) } else { chosen.push(p.clone()) }
+        }
+    }
+    let r = kit::field(ui, Rect::from_min_size(places[all.len()], vec2(130.0, kit::FIELD_H)), "preset", fresh, "New preset", body(14.0));
+    let name = fresh.trim().to_owned();
+    if r.lost_focus() && !name.is_empty() {
+        if !chosen.contains(&name) {
+            chosen.push(name);
+        }
+        fresh.clear();
+    }
+}
+
+/// Saved presets, then any just typed in.
+fn with_new(mut all: Vec<String>, chosen: &[String]) -> Vec<String> {
+    all.extend(chosen.iter().filter(|c| !all.contains(c)).cloned().collect::<Vec<_>>());
+    all
+}
+
+/// Extra height for presets that don't fit on one line.
+fn extra_lines(ui: &Ui, left: f32, right: f32, presets: &[String]) -> f32 {
+    kit::wrap(ui, left, right, 0.0, presets, 130.0, false)[presets.len()].y
+}
+
+impl App {
+    // ───────────────────────────────────────────────────────── menu
+
+    fn tabs(&mut self, ui: &Ui, area: Area) {
+        const ALL: [View; 3] = [View::Apps, View::Commands, View::Maintenance];
+        let picked = ALL.iter().position(|v| *v == self.view).unwrap_or(0);
+        if let Some(i) = kit::tabs(ui, pos2(area.full.center().x, HEAD), &["Apps", "Commands", "Maintenance"], picked) {
+            self.go(ALL[i]);
+        }
+        if matches!(self.update, Update::Ready(_)) && self.view != View::Maintenance && small(ui, pos2(area.right, HEAD), "Update ready", Look::Glass, true).clicked() {
+            self.go(View::Maintenance);
+        }
+    }
+
+    /// The bottom row of the two lists: add one on the left, install on the right.
+    fn list_buttons(&mut self, ui: &Ui, area: Area, add: &str, empty: bool) -> bool {
+        if empty {
+            return kit::spread(ui, area.left, area.right, area.foot, &[(add, Look::Primary, true)])[0];
+        }
+        let jobs = self.chosen();
+        let apps = jobs.iter().filter(|j| matches!(j, Job::App(_))).count();
+        let waiting = self.held.is_some();
+        let text = match (apps, jobs.len() - apps) {
+            _ if waiting => "Checking antivirus".to_owned(),
+            (0, 0) => "Install".to_owned(),
+            (a, 0) => format!("Install {}", plural(a, "app")),
+            (0, c) => format!("Run {}", plural(c, "command")),
+            (a, c) => format!("Install {a}, run {c}"),
+        };
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(add, Look::Glass, true), (&text, Look::Primary, !jobs.is_empty() && !waiting)]);
+        if clicked[1] {
+            self.install(jobs);
+        }
+        clicked[0]
+    }
+
+    // ───────────────────────────────────────────────────────── apps
+
+    pub(super) fn apps_page(&mut self, ui: &mut Ui, area: Area) {
+        self.tabs(ui, area);
+        let presets = self.book.presets();
+        let mut top = TOP;
+        if !presets.is_empty() {
+            top = self.preset_row(ui, area, &presets) + 16.0;
+        }
+        let mut open = None;
+        let opened = self.opened;
+        if self.book.apps.is_empty() {
+            line(ui, area.full.center(), Align2::CENTER_CENTER, "No apps yet", body(15.0), DIM, 400.0);
+        }
+        scroll(ui, area, "apps", top, area.foot - 12.0, |ui| {
+            grid(ui, area, self.book.apps.len(), 60.0, opened, |ui, i, rect| {
+                let app = &self.book.apps[i];
+                let id = Id::unique(("app", &app.id));
+                let (r, h) = kit::touch(ui, id, rect, &app.name, true);
+                let tick = format!("a:{}", app.id);
+                let on = self.ticked.contains(&tick);
+                kit::tile(ui, rect, h);
+                let mid = rect.center().y;
+                kit::icon(ui, pos2(rect.left() + PAD + 16.0, mid), self.icons.get(&app.id), &app.name);
+                kit::checkbox(ui, id, pos2(rect.right() - PAD - 10.0, mid), on);
+                let (edit, edge) = kit::link(ui, pos2(rect.right() - PAD - 26.0, mid), id.with("edit"), "Edit", if hovered(ui, rect) { 1.0 } else { 0.0 });
+                let (x, wide) = (rect.left() + 62.0, edge - rect.left() - 66.0);
+                let here = installer::is_installed(&self.installed, &app.name, &app.listed_as);
+                line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &app.name, body(15.0), TEXT, wide);
+                line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &if here { "Installed".to_owned() } else { size_text(app.size()) }, body(13.0), DIM, wide);
+                if edit.clicked() {
+                    open = Some(app.clone());
+                } else if r.clicked() && !self.ticked.remove(&tick) {
+                    self.ticked.insert(tick);
+                }
+            });
+        });
+        if let Some(app) = open {
+            return self.open_app(app, false);
+        }
+        if self.list_buttons(ui, area, "Add app", self.book.apps.is_empty()) {
+            let app = book::App {
+                id: String::new(),
+                name: String::new(),
+                file: String::new(),
+                kind: Kind::Unknown,
+                args: String::new(),
+                silent: false,
+                from_drive: false,
+                presets: Vec::new(),
+                listed_as: String::new(),
+                usual: 0,
+                files: Vec::new(),
+            };
+            self.open_app(app, true);
+        }
+    }
+
+    fn open_app(&mut self, app: book::App, new: bool) {
+        self.edit_app = Some(EditApp { app, new, source: None, whole_folder: false, preset: String::new(), storing: None, stop: Arc::default() });
+        self.go(View::EditApp);
+    }
+
+    /// Returns where it ends.
+    fn preset_row(&mut self, ui: &Ui, area: Area, presets: &[String]) -> f32 {
+        let places = kit::wrap(ui, area.left, area.right, TOP - 4.0, presets, 0.0, true);
+        for (p, place) in presets.iter().zip(&places) {
+            let members: Vec<String> = (self.book.apps.iter().filter(|a| a.presets.contains(p)).map(|a| format!("a:{}", a.id)))
+                .chain(self.book.commands.iter().filter(|c| c.presets.contains(p)).map(|c| format!("c:{}", c.id)))
+                .collect();
+            let on = members.iter().all(|m| self.ticked.contains(m));
+            if kit::chip(ui, *place, p, on).clicked() {
+                for m in members {
+                    if on {
+                        self.ticked.remove(&m);
+                    } else {
+                        self.ticked.insert(m);
+                    }
+                }
+            }
+        }
+        places[presets.len() - 1].y + kit::CHIP_H
+    }
+
+    pub(super) fn edit_app_page(&mut self, ui: &mut Ui, area: Area) {
+        let Some(edit) = &self.edit_app else { return self.go(View::Apps) };
+        heading(ui, area, if edit.new { "Add app" } else { "Edit app" });
+        let presets = with_new(self.book.presets(), &edit.app.presets);
+        let storing = edit.storing;
+        let (l, r) = (area.left, area.right);
+        let half = (r - l - 20.0) / 2.0;
+        // The left and right half of the page, or all of it for something that stands alone.
+        let (one, two, all) = ((l, l + half), (r - half, r), (l, r));
+        let presets_in = if edit.app.silent { two } else { all };
+        let more = extra_lines(ui, presets_in.0, presets_in.1, &presets);
+        let opened = self.opened;
+        let mut pick = false;
+
+        scroll(ui, area, "edit-app", TOP, area.foot - 12.0, |ui| {
+            ui.scope(|ui| {
+                let drop = kit::arrive(ui, opened, 0);
+                let edit = self.edit_app.as_mut().unwrap();
+                let from_new_file = edit.source.is_some();
+                let head = if from_new_file { 108.0 } else { 64.0 };
+                let space = row(ui, area, head + 20.0 + 3.0 * BLOCK + more).translate(vec2(0.0, drop));
+                if storing.is_some() {
+                    ui.disable();
+                }
+
+                let file = edit.source.as_ref().and_then(|s| s.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| edit.app.file.clone());
+                let have = !file.is_empty();
+                kit::tile(ui, Rect::from_min_size(space.min, vec2(space.width(), head)), 0.0);
+                let mid = space.top() + 32.0;
+                let b = small(ui, pos2(r - PAD, mid), if have { "Replace" } else { "Choose file" }, if have { Look::Glass } else { Look::Primary }, storing.is_none());
+                pick = b.clicked();
+                let mut x = l + PAD;
+                let mut wide = b.rect.left() - x - 16.0;
+                if have {
+                    kit::icon(ui, pos2(x + 16.0, mid), self.icons.get(if from_new_file { PICKED } else { &edit.app.id }), &edit.app.name);
+                    x += 46.0;
+                    wide -= 46.0;
+                    line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &file, body(15.0), TEXT, wide);
+                    line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, edit.app.kind.label(), body(13.0), DIM, wide);
+                } else {
+                    line(ui, pos2(x, mid), Align2::LEFT_CENTER, "No installer chosen", body(15.0), DIM, wide);
+                }
+                if from_new_file {
+                    let y = mid + 48.0;
+                    line(ui, pos2(l + PAD, y), Align2::LEFT_CENTER, "Copy everything in its folder", body(14.0), TEXT, wide);
+                    if kit::switch(ui, pos2(r - PAD, y), "Copy everything in its folder", edit.whole_folder).clicked() {
+                        edit.whole_folder ^= true;
+                    }
+                }
+
+                let mut y = space.top() + head + 20.0;
+                let below = |(a, b): (f32, f32), y: f32| Rect::from_min_max(pos2(a, y + 22.0), pos2(b, y + 22.0 + kit::FIELD_H));
+                let name_in = if edit.new { all } else { one };
+                kit::label(ui, pos2(name_in.0, y), "Name");
+                kit::field(ui, below(name_in, y), "name", &mut edit.app.name, "", body(15.0));
+                if !edit.new {
+                    kit::label(ui, pos2(two.0, y), "Name in Windows' app list");
+                    kit::field(ui, below(two, y), "listed", &mut edit.app.listed_as, "Filled in by the first install", body(15.0));
+                }
+                y += BLOCK;
+
+                let silent = edit.app.silent;
+                kit::label(ui, pos2(one.0, y), "Installs");
+                if let Some(i) = kit::choice(ui, below(one, y), "how", &["Silently", "In its own window"], !silent as usize) {
+                    edit.app.silent = i == 0;
+                }
+                kit::label(ui, pos2(two.0, y), "Runs from");
+                if let Some(i) = kit::choice(ui, below(two, y), "from", &["A copy on the PC", "The drive"], edit.app.from_drive as usize) {
+                    edit.app.from_drive = i == 1;
+                }
+                y += BLOCK;
+
+                if silent {
+                    kit::label(ui, pos2(one.0, y), "Silent switches");
+                    kit::field(ui, below(one, y), "args", &mut edit.app.args, "", mono(14.0));
+                }
+                kit::label(ui, pos2(presets_in.0, y), "Presets");
+                preset_picker(ui, presets_in.0, presets_in.1, y + 22.0, &presets, &mut edit.app.presets, &mut edit.preset);
+            });
+        });
+        if pick {
+            self.asks.push(Ask::Installer);
+        }
+
+        let edit = self.edit_app.as_ref().unwrap();
+        if let Some(share) = storing {
+            let stopping = edit.stop.load(Ordering::Relaxed);
+            if kit::spread(ui, l, r, area.foot, &[("Cancel", Look::Glass, !stopping)])[0] {
+                edit.stop.store(true, Ordering::Relaxed);
+            }
+            let mid = area.foot + kit::PILL_H / 2.0;
+            let text = line(ui, pos2(r, mid), Align2::RIGHT_CENTER, &format!("Copying {:.0}%", share * 100.0), body(14.0), TEXT, 120.0);
+            kit::dots(ui, pos2(l + 184.0, mid), text.left() - l - 204.0, share);
+            return;
+        }
+        let ready = !edit.app.name.trim().is_empty() && (edit.source.is_some() || !edit.app.file.is_empty());
+        let id = edit.app.id.clone();
+        let cancel = ("Cancel", Look::Glass, true);
+        let save = ("Save", Look::Primary, ready);
+        let [delete, back, test, keep] = if edit.new {
+            let c = kit::spread(ui, l, r, area.foot, &[cancel, save]);
+            [false, c[0], false, c[1]]
+        } else {
+            let c = kit::spread(ui, l, r, area.foot, &[("Delete", Look::Danger, true), cancel, ("Test install", Look::Glass, ready && edit.source.is_none()), save]);
+            [c[0], c[1], c[2], c[3]]
+        };
+        if keep || test {
+            self.save_app(test);
+        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            self.edit_app = None;
+            self.go(View::Apps);
+        } else if delete {
+            self.dialog = Some(Dialog::DeleteApp(id));
+        }
+    }
+
+    fn save_app(&mut self, test: bool) {
+        let edit = self.edit_app.as_mut().unwrap();
+        let mut app = edit.app.clone();
+        app.name = app.name.trim().to_owned();
+        app.args = app.args.trim().to_owned();
+        app.listed_as = app.listed_as.trim().to_owned();
+        let typed = edit.preset.trim();
+        if !typed.is_empty() && !app.presets.iter().any(|p| p == typed) {
+            app.presets.push(typed.to_owned());
+        }
+        if edit.new {
+            app.id = book::new_id(&app.name, self.book.apps.iter().map(|a| a.id.as_str()));
+        }
+        if let Some(source) = edit.source.clone() {
+            edit.storing = Some(0.0);
+            // A different installer takes its own time.
+            app.usual = 0;
+            let (whole, stop, folders) = (edit.whole_folder, edit.stop.clone(), self.folders.clone());
+            self.spawn(move |send| {
+                let mut last = Instant::now();
+                let done = tasks::store(&folders, app, &source, whole, &mut |share| {
+                    if last.elapsed().as_millis() > 100 {
+                        last = Instant::now();
+                        send(super::Msg::Storing(share));
+                    }
+                    !stop.load(Ordering::Relaxed)
+                });
+                send(super::Msg::Stored(done));
+            });
+            return;
+        }
+        self.put(app.clone());
+        self.edit_app = None;
+        if test {
+            // Forgetting the name makes the run find it again.
+            app.listed_as.clear();
+            self.view = View::Apps;
+            self.install(vec![Job::App(app)]);
+        } else {
+            self.go(View::Apps);
+        }
+    }
+
+    // ───────────────────────────────────────────────────────── commands
+
+    pub(super) fn commands_page(&mut self, ui: &mut Ui, area: Area) {
+        self.tabs(ui, area);
+        let empty = self.book.commands.is_empty();
+        if empty {
+            line(ui, area.full.center(), Align2::CENTER_CENTER, "No commands yet", body(15.0), DIM, 400.0);
+        }
+        let (mut open, mut run) = (None, None);
+        let opened = self.opened;
+        scroll(ui, area, "commands", TOP, area.foot - 12.0, |ui| {
+            grid(ui, area, self.book.commands.len(), 60.0, opened, |ui, i, rect| {
+                let command = &self.book.commands[i];
+                let id = Id::unique(("command", &command.id));
+                let (r, h) = kit::touch(ui, id, rect, &command.name, true);
+                kit::tile(ui, rect, h);
+                let tick = format!("c:{}", command.id);
+                let mid = rect.center().y;
+                kit::checkbox(ui, id, pos2(rect.right() - PAD - 10.0, mid), self.ticked.contains(&tick));
+                let (go, edge) = kit::link(ui, pos2(rect.right() - PAD - 26.0, mid), id.with("run"), "Run", 1.0);
+                let (edit, edge) = kit::link(ui, pos2(edge, mid), id.with("edit"), "Edit", if hovered(ui, rect) { 1.0 } else { 0.0 });
+                line(ui, pos2(rect.left() + PAD, mid), Align2::LEFT_CENTER, &command.name, body(15.0), TEXT, edge - rect.left() - PAD - 4.0);
+                if edit.clicked() {
+                    open = Some(command.clone());
+                } else if go.clicked() {
+                    run = Some(command.clone());
+                } else if r.clicked() && !self.ticked.remove(&tick) {
+                    self.ticked.insert(tick);
+                }
+            });
+        });
+        if let Some(command) = open {
+            self.edit_command = Some(EditCommand { command, new: false, preset: String::new() });
+            return self.go(View::EditCommand);
+        }
+        if let Some(command) = run {
+            return self.install(vec![Job::Command(command)]);
+        }
+        if self.list_buttons(ui, area, "Add command", empty && self.ticked.is_empty()) {
+            let command = book::Command { id: String::new(), name: String::new(), script: String::new(), presets: Vec::new(), sha256: String::new(), usual: 0 };
+            self.edit_command = Some(EditCommand { command, new: true, preset: String::new() });
+            self.go(View::EditCommand);
+        }
+    }
+
+    pub(super) fn edit_command_page(&mut self, ui: &mut Ui, area: Area) {
+        let saved = self.book.presets();
+        let Some(edit) = &mut self.edit_command else { return self.go(View::Commands) };
+        let presets = with_new(saved, &edit.command.presets);
+        heading(ui, area, if edit.new { "Add command" } else { "Edit command" });
+        let (l, r) = (area.left, area.right);
+        let half = (r - l - 20.0) / 2.0;
+        kit::label(ui, pos2(l, TOP), "Name");
+        kit::field(ui, Rect::from_min_size(pos2(l, TOP + 22.0), vec2(half, kit::FIELD_H)), "command-name", &mut edit.command.name, "", body(15.0));
+        kit::label(ui, pos2(r - half, TOP), "Presets");
+        preset_picker(ui, r - half, r, TOP + 22.0, &presets, &mut edit.command.presets, &mut edit.preset);
+        let y = TOP + BLOCK + extra_lines(ui, r - half, r, &presets);
+        kit::label(ui, pos2(l, y), "PowerShell");
+        kit::text_box(ui, Rect::from_min_max(pos2(l, y + 22.0), pos2(r, area.foot - 20.0)), "script", &mut edit.command.script, true);
+
+        let ready = !edit.command.name.trim().is_empty() && !edit.command.script.trim().is_empty();
+        let (cancel, save) = (("Cancel", Look::Glass, true), ("Save", Look::Primary, ready));
+        let id = edit.command.id.clone();
+        let [delete, back, keep] = if edit.new {
+            let c = kit::spread(ui, l, r, area.foot, &[cancel, save]);
+            [false, c[0], c[1]]
+        } else {
+            let c = kit::spread(ui, l, r, area.foot, &[("Delete", Look::Danger, true), cancel, save]);
+            [c[0], c[1], c[2]]
+        };
+        if keep {
+            let mut edit = self.edit_command.take().unwrap();
+            edit.command.name = edit.command.name.trim().to_owned();
+            edit.command.sha256 = hash_text(&edit.command.script);
+            let typed = edit.preset.trim().to_owned();
+            if !typed.is_empty() && !edit.command.presets.contains(&typed) {
+                edit.command.presets.push(typed);
+            }
+            if edit.new {
+                edit.command.id = book::new_id(&edit.command.name, self.book.commands.iter().map(|c| c.id.as_str()));
+                self.book.commands.push(edit.command);
+            } else if let Some(old) = self.book.commands.iter_mut().find(|c| c.id == id) {
+                *old = edit.command;
+            }
+            self.save();
+            self.go(View::Commands);
+        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            self.edit_command = None;
+            self.go(View::Commands);
+        } else if delete {
+            self.dialog = Some(Dialog::DeleteCommand(id));
+        }
+    }
+
+    // ───────────────────────────────────────────────────────── maintenance
+
+    pub(super) fn maintenance_page(&mut self, ui: &mut Ui, area: Area) {
+        self.tabs(ui, area);
+        let opened = self.opened;
+        scroll(ui, area, "maintenance", TOP, area.full.bottom() - MARGIN + 8.0, |ui| {
+            for part in 0..3 {
+                ui.scope(|ui| {
+                    let drop = kit::arrive(ui, opened, part * 2);
+                    match part {
+                        0 => self.antivirus_part(ui, area, drop),
+                        1 => self.integrity_part(ui, area, drop),
+                        _ => self.update_part(ui, area, drop),
+                    }
+                });
+            }
+        });
+    }
+
+    fn antivirus_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
+        let status = self.guard.clone();
+        let folders = [self.folders.apps(), self.folders.work.clone()];
+        let text;
+        let (mut why, mut act) = (None, None);
+        let (mut switch, mut list) = (false, false);
+        match &status {
+            None => text = "Checking".into(),
+            Some(g) if g.trouble.is_some() => {
+                let t = g.trouble.as_ref().unwrap();
+                (text, why) = (t.what.clone(), Some(t));
+                act = Some(("Try again", Look::Glass));
+            }
+            Some(g) if g.defender => {
+                let where_to = if g.excluded { "The installer folders are excluded in Windows Defender" } else { "Windows Defender scans the installer folders" };
+                text = where_to.to_owned();
+                act = Some(if g.excluded { ("Remove", Look::Glass) } else { ("Exclude", Look::Primary) });
+                switch = g.excluded;
+            }
+            Some(g) if g.active.is_empty() => text = "No antivirus is on".into(),
+            Some(g) => {
+                text = format!("{} is on. Exclude these folders in its own settings", g.active.join(" and "));
+                list = true;
+            }
+        }
+        let more = if switch { 44.0 } else if list { 72.0 } else { 0.0 };
+        let mut part = Part::new(ui, area, drop, "Antivirus", &text, why, more, act.is_some() as usize);
+        if part.why_clicked {
+            self.dialog = why.cloned().map(Dialog::Trouble);
+        }
+        if let Some((label, look)) = act
+            && part.button(ui, if self.guard_busy { "Working" } else { label }, look, !self.guard_busy)
+        {
+            match &status {
+                Some(g) if g.trouble.is_none() => {
+                    self.asked_guard = true;
+                    self.set_exclusion(!g.excluded, false);
+                }
+                _ => {
+                    self.guard = None;
+                    self.look_around_guard();
+                }
+            }
+        }
+        let y = part.more + 14.0;
+        if switch {
+            let kept = !crate::guard::temporary(&self.folders);
+            const KEEP: &str = "Keep excluded after closing";
+            line(ui, pos2(area.left + PAD + 4.0, y), Align2::LEFT_CENTER, KEEP, body(14.0), TEXT, 300.0);
+            if kit::switch(ui, pos2(area.right - PAD, y), KEEP, kept).clicked() && !self.guard_busy {
+                self.set_exclusion(true, !kept);
+            }
+        }
+        if list {
+            for (i, path) in folders.iter().enumerate() {
+                let y = y + 30.0 * i as f32;
+                let path = path.display().to_string();
+                let (copy, edge) = kit::link(ui, pos2(area.right - PAD + 8.0, y), Id::unique(("copy", &path)), "Copy", 1.0);
+                line(ui, pos2(area.left + PAD + 4.0, y), Align2::LEFT_CENTER, &path, mono(13.0), DIM, edge - area.left - 40.0);
+                if copy.clicked() {
+                    ui.ctx().copy_text(path);
+                    self.say("Copied");
+                }
+            }
+        }
+    }
+
+    fn integrity_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
+        let total = tasks::count(&self.book);
+        let commands = self.book.commands.len();
+        let problems = if let Check::Over(p) = &self.check { p.clone() } else { Vec::new() };
+        let text = match &self.check {
+            Check::Never => format!("{}, {}", plural(total - commands, "file"), plural(commands, "command")),
+            Check::Running(n) => format!("Checking {} of {total}", (n + 1).min(total)),
+            Check::Over(p) if p.is_empty() => "Nothing has changed since it was added".into(),
+            Check::Over(p) => plural(p.len(), "problem"),
+        };
+        let running = matches!(self.check, Check::Running(_));
+        let fixable = problems.iter().any(|p| p.file.is_some());
+        let inside = area.right - area.left - 2.0 * (PAD + 4.0);
+        // Files that are gone or changed for the same reason give it once.
+        let reasons: Vec<&str> = problems.iter().enumerate().map(|(i, p)| if i > 0 && problems[i - 1].trouble.why == p.trouble.why { "" } else { p.trouble.why.as_str() }).collect();
+        let heights: Vec<f32> = reasons.iter().map(|why| if why.is_empty() { 36.0 } else { 44.0 + kit::height(ui, why, body(13.0), inside - 90.0) }).collect();
+        let more = if problems.is_empty() { 0.0 } else { heights.iter().sum::<f32>() + 8.0 };
+        let mut part = Part::new(ui, area, drop, "File integrity", &text, None, more, 1 + fixable as usize);
+        if fixable && part.button(ui, "Copy back", Look::Primary, true) {
+            self.asks.push(Ask::MainFolder);
+        }
+        if part.button(ui, if running { "Checking" } else { "Check" }, Look::Glass, !running && total > 0) {
+            self.check_files();
+        }
+        let mut y = part.more;
+        for ((p, tall), why) in problems.iter().zip(heights).zip(reasons) {
+            let rect = Rect::from_min_size(pos2(area.left + 8.0, y), vec2(area.right - area.left - 16.0, tall));
+            let (r, h) = kit::touch(ui, Id::unique(("problem", &p.name, &p.file)), rect, &p.name, true);
+            ui.painter().rect_filled(rect, 8.0, kit::glass(0.07 * h));
+            let x = area.left + PAD + 4.0;
+            let state = line(ui, pos2(area.right - PAD - 4.0, y + 18.0), Align2::RIGHT_CENTER, &p.trouble.what, body(13.0), DANGER, 90.0);
+            let name = line(ui, pos2(x, y + 18.0), Align2::LEFT_CENTER, &p.name, body(15.0), TEXT, inside * 0.45);
+            if let Some((_, file)) = &p.file {
+                line(ui, pos2(name.right() + 12.0, y + 18.0), Align2::LEFT_CENTER, file, body(13.0), DIM, state.left() - name.right() - 28.0);
+            }
+            kit::words(ui, pos2(x, y + 32.0), why, body(13.0), DIM, inside - 90.0);
+            if r.clicked() {
+                let what = format!("{} {}", p.file.as_ref().map_or(p.name.as_str(), |f| f.1.as_str()), match p.trouble.what.as_str() {
+                    "Changed" => "has changed since it was added",
+                    "Missing" => "is missing from the drive",
+                    _ => "can't be read",
+                });
+                self.dialog = Some(Dialog::Trouble(Trouble { what, ..p.trouble.clone() }));
+            }
+            y += tall;
+        }
+    }
+
+    fn update_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
+        let update = self.update.clone();
+        let (text, why, label, look, enabled) = match &update {
+            Update::Never => ("Not checked for a newer version yet".to_owned(), None, "Check", Look::Glass, true),
+            Update::Checking => ("Looking for a newer version".to_owned(), None, "Checking", Look::Glass, false),
+            Update::Newest => ("This is the newest version".to_owned(), None, "Check", Look::Glass, true),
+            Update::Loading(v, share) => (format!("Downloading version {v}, {:.0}%", share * 100.0), None, "Loading", Look::Glass, false),
+            Update::Ready(v) => (format!("Version {v} is ready and takes over the next time PM Installer opens"), None, "Update now", Look::Primary, !self.working()),
+            Update::Failed(t) => (t.what.clone(), Some(t), "Try again", Look::Glass, true),
+        };
+        let mut part = Part::new(ui, area, drop, &format!("PM Installer {}", update::VERSION), &text, why, 44.0, 1);
+        if part.why_clicked {
+            self.dialog = why.cloned().map(Dialog::Trouble);
+        }
+        if part.button(ui, label, look, enabled) {
+            if matches!(update, Update::Ready(_)) { self.restart_into_update() } else { self.look_for_update(true) }
+        }
+        const AUTO: &str = "Look for updates when it opens";
+        let y = part.more + 14.0;
+        line(ui, pos2(area.left + PAD + 4.0, y), Align2::LEFT_CENTER, AUTO, body(14.0), TEXT, 300.0);
+        if kit::switch(ui, pos2(area.right - PAD, y), AUTO, !self.book.settings.no_auto_update).clicked() {
+            self.book.settings.no_auto_update ^= true;
+            self.save();
+        }
+    }
+
+    // ───────────────────────────────────────────────────────── a run
+
+    pub(super) fn run_page(&mut self, ui: &mut Ui, area: Area) {
+        let Some(queue) = &self.queue else { return self.go(View::Apps) };
+        let run = queue.run.lock().unwrap();
+        let (good, items, over, restart) = (run.good(), run.items.clone(), run.over, run.restart);
+        let took = if over { run.took } else { run.started.map_or(Duration::ZERO, |s| s.elapsed()) };
+        let left = if over { 0.0 } else { eta::left(&run, self.limit) };
+        let (drive_free, elsewhere) = (run.drive_free, run.log_elsewhere.clone());
+        drop(run);
+        let skipping = queue.skipping();
+        let failed: Vec<Job> = items.iter().filter(|i| i.state == State::Failed).map(|i| i.job.clone()).collect();
+        let only_apps = items.iter().all(|i| matches!(i.job, Job::App(_)));
+        // The row of a single item has its name, so the title says how it's going.
+        let title = match &items[..] {
+            [one] => match (&one.state, only_apps) {
+                (State::Done { sure: false, .. }, _) => "Not confirmed",
+                (State::Done { .. }, true) => "Installed",
+                (State::Done { .. }, false) => "Done",
+                (State::Failed, true) => "Not installed",
+                (State::Failed, false) => "Not finished",
+                (State::Skipped, true) => "Not installed",
+                (State::Skipped, false) => "Not run",
+                (_, true) => "Installing",
+                (_, false) => "Running",
+            }
+            .to_owned(),
+            all => format!("{good} of {} {}", all.len(), if only_apps { "installed" } else { "done" }),
+        };
+        let centre = area.full.center().x;
+        let cancelling = !over && items.iter().all(|i| i.state.over() || i.cancelling());
+        let mut under = Vec::new();
+        // The row of a single item shows its time already.
+        if !matches!(&items[..], [Item { state: State::Running(_) | State::Done { sure: true, .. }, .. }]) {
+            under.push(match (over, cancelling) {
+                (true, _) => format!("Took {}", clock(took)),
+                (_, true) => format!("{} so far, cancelling", clock(took)),
+                _ => format!("{} so far, {}", clock(took), eta::left_text(left)),
+            });
+        }
+        if over && restart {
+            under.push("This PC needs a restart".into());
+        }
+        if let (true, Some(dir)) = (over, elsewhere) {
+            under.push(format!("The drive couldn't be written to, so the log is in {}", dir.display()));
+        } else if !over && drive_free {
+            under.push("The drive can be unplugged".into());
+        }
+        let up = ui.ctx().animate_value_with_time(Id::unique("run title"), if under.is_empty() { 0.0 } else { 8.0 }, 0.15);
+        line(ui, pos2(centre, HEAD - up), Align2::CENTER_CENTER, &title, kit::title(), TEXT, area.right - area.left);
+        line(ui, pos2(centre, HEAD + 18.0), Align2::CENTER_CENTER, &under.join(". "), body(14.0), DIM, area.right - area.left);
+        if !over {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+
+        let opened = self.opened;
+        let mut cancel = None;
+        let mut copied = false;
+        scroll(ui, area, "run", TOP, area.foot - 12.0, |ui| {
+            for (i, item) in items.iter().enumerate() {
+                ui.scope(|ui| {
+                    let drop = kit::arrive(ui, opened, i);
+                    match run_row(ui, area, i, item, drop, self.limit, &self.icons, &mut self.opened_row) {
+                        Some(Wish::Cancel) => cancel = Some(i),
+                        Some(Wish::Copied) => copied = true,
+                        None => {}
+                    }
+                });
+            }
+        });
+        if copied {
+            self.say("Copied");
+        }
+        let queue = self.queue.as_ref().unwrap();
+        if let Some(i) = cancel {
+            if items[i].delicate() {
+                self.dialog = Some(Dialog::CancelOne(i));
+            } else {
+                queue.cancel(i);
+            }
+            return;
+        }
+
+        if !over {
+            let waiting = items.iter().any(|i| matches!(i.state, State::Queued | State::Copying(_) | State::Waiting));
+            let several = items.len() > 1;
+            let mut all = vec![("Cancel all", Look::Danger, !cancelling)];
+            if several && waiting && !cancelling {
+                all.push((if skipping { "Skipping" } else { "Skip the rest" }, Look::Glass, !skipping));
+            }
+            // One app has its own Cancel button already.
+            if several {
+                let clicked = kit::spread(ui, area.left, area.right, area.foot, &all);
+                if clicked[0] {
+                    self.dialog = Some(Dialog::CancelAll);
+                } else if clicked.get(1) == Some(&true) {
+                    queue.skip_rest();
+                }
+            }
+            return;
+        }
+        let mut all = vec![("Back", Look::Glass, true)];
+        if restart {
+            all.push(("Restart", if failed.is_empty() { Look::Primary } else { Look::Glass }, true));
+        }
+        if !failed.is_empty() {
+            all.push((if failed.len() == 1 { "Try again" } else { "Retry failed" }, Look::Primary, true));
+        }
+        if all.len() == 1 {
+            all = vec![("OK", Look::Primary, true)];
+        }
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &all);
+        if clicked[0] {
+            self.queue = None;
+            self.go(self.back_to);
+        } else if !failed.is_empty() && clicked.last() == Some(&true) {
+            self.install(failed);
+        } else if restart && clicked[1] {
+            self.dialog = Some(Dialog::Restart);
+        }
+    }
+}
+
+/// One tile of the maintenance page: a title, how it's going, and buttons on the right.
+struct Part {
+    /// Right end and middle of the next button.
+    next: Pos2,
+    /// Where anything below the head goes.
+    more: f32,
+    why_clicked: bool,
+    id: Id,
+}
+
+impl Part {
+    #[allow(clippy::too_many_arguments)]
+    fn new(ui: &mut Ui, area: Area, drop: f32, title: &str, text: &str, why: Option<&Trouble>, more: f32, buttons: usize) -> Part {
+        let left = area.left + PAD + 4.0;
+        let wide = area.right - PAD - buttons as f32 * (SMALL.x + GAP) - left - 10.0;
+        let why_h = why.map_or(0.0, |t| kit::height(ui, &t.why, body(13.0), wide) + 6.0);
+        let head = 76.0 + why_h;
+        let rect = row(ui, area, head + more + GAP).translate(vec2(0.0, drop));
+        let rect = Rect::from_min_max(rect.min, rect.max - vec2(0.0, GAP));
+        kit::tile(ui, rect, 0.0);
+        line(ui, pos2(left, rect.top() + 27.0), Align2::LEFT_CENTER, title, semi(15.0), TEXT, wide);
+        let said = line(ui, pos2(left, rect.top() + 49.0), Align2::LEFT_CENTER, text, body(14.0), if why.is_some() { DANGER } else { DIM }, wide - if why.is_some() { 70.0 } else { 0.0 });
+        let mut why_clicked = false;
+        if let Some(t) = why {
+            why_clicked = kit::link(ui, pos2(said.right() + 74.0, said.center().y), Id::unique(("why", title)), "Details", 1.0).0.clicked();
+            kit::words(ui, pos2(left, rect.top() + 64.0), &t.why, body(13.0), DIM, wide);
+        }
+        Part { next: pos2(area.right - PAD, rect.top() + 38.0), more: rect.top() + head, why_clicked, id: Id::unique(("part", title.split(' ').next())) }
+    }
+
+    /// Adds a button to the left of the ones before it, so the affirmative one goes first.
+    fn button(&mut self, ui: &mut Ui, text: &str, look: Look, enabled: bool) -> bool {
+        let r = ui.push_id(self.id, |ui| small(ui, self.next, text, look, enabled)).inner;
+        self.next.x = r.rect.left() - GAP;
+        r.clicked()
+    }
+}
+
+enum Wish {
+    Cancel,
+    Copied,
+}
+
+/// How a running item is doing against the time it usually takes.
+fn progress(item: &Item, since: Instant, limit: usize) -> String {
+    let (so_far, usual) = (since.elapsed(), eta::usual(&item.job, limit));
+    let usual_text = clock(Duration::from_secs_f32(usual.max(1.0)));
+    let known = match &item.job {
+        Job::App(a) if !a.silent => return clock(so_far),
+        Job::App(a) => a.usual > 0,
+        Job::Command(c) => c.usual > 0,
+    };
+    let late = so_far.as_secs_f32() > usual * 1.5 + 5.0;
+    match (late, known) {
+        (true, true) => format!("{}, longer than the usual {usual_text}", clock(so_far)),
+        (true, false) => format!("{}, longer than expected", clock(so_far)),
+        _ if so_far.as_secs_f32() > usual => format!("{}, usually about {usual_text}", clock(so_far)),
+        _ => format!("{} of about {usual_text}", clock(so_far)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, limit: usize, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
+    let mut wish = None;
+    let trouble = item.trouble.as_ref();
+    let from_drive = matches!(&item.job, Job::App(a) if a.from_drive) || !item.note.is_empty();
+    let mut said = match &item.state {
+        _ if item.cancelling() && !item.state.over() => "Cancelling".into(),
+        State::Queued if item.ready => "Copied, waiting for its turn".into(),
+        State::Queued => "Waiting for its turn".into(),
+        State::Copying(p) if from_drive => format!("Checking, {:.0}%", p * 100.0),
+        State::Copying(p) => format!("Copying to this PC, {:.0}%", p * 100.0),
+        State::Waiting => "Windows is busy with another install. Trying again every 10 seconds".into(),
+        State::Running(since) => progress(item, *since, limit),
+        State::Done { sure: false, .. } | State::Failed => trouble.map(|t| t.what.clone()).unwrap_or_default(),
+        State::Done { took, .. } => format!("Took {}", clock(*took)),
+        State::Skipped => "Cancelled before it started".into(),
+    };
+    if !item.state.over() && !item.note.is_empty() {
+        said += &format!(". {}", item.note);
+    }
+    // Everything known about it, from the reason to what a command printed.
+    let mut detail = trouble.map(|t| t.detail.clone()).unwrap_or_default();
+    if !item.output.is_empty() {
+        detail += &if detail.is_empty() { item.output.clone() } else { format!("\nOutput:\n{}", item.output) };
+    }
+    let open = *opened == Some(index) && !detail.is_empty();
+
+    let (l, r) = (area.left + PAD, area.right - PAD);
+    let x = l + 46.0;
+    let button_left = r - SMALL.x;
+    let why = trouble.map_or("", |t| t.why.as_str());
+    let why_wide = button_left - x - 40.0;
+    let why_h = if why.is_empty() { 0.0 } else { kit::height(ui, why, body(13.0), why_wide) + 4.0 };
+    let head = 60.0 + why_h;
+    let fix = trouble.map_or("", |t| t.fix.as_str());
+    let fix_wide = if fix.is_empty() { 0.0 } else { (r - x) * 0.36 };
+    let box_left = if fix.is_empty() { x } else { x + fix_wide + 20.0 };
+    let more = if open {
+        let text = kit::height(ui, &detail, mono(13.0), r - box_left - 28.0) + 22.0;
+        text.clamp(44.0, 230.0).max(kit::height(ui, fix, body(14.0), fix_wide)) + 26.0 + PAD
+    } else {
+        0.0
+    };
+    let space = row(ui, area, head + more + GAP).translate(vec2(0.0, drop));
+    let rect = Rect::from_min_max(space.min, space.max - vec2(0.0, GAP));
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
+    let busy = matches!(item.state, State::Running(_) | State::Copying(_));
+    kit::tile(ui, rect, 0.0);
+
+    let mid = rect.top() + 30.0;
+    let picture = pos2(l + 16.0, mid);
+    match &item.job {
+        Job::App(a) => kit::icon(ui, picture, icons.get(&a.id), &a.name),
+        Job::Command(_) => {
+            ui.painter().rect_filled(Rect::from_center_size(picture, Vec2::splat(kit::ICON)), 8.0, kit::glass(0.10));
+            line(ui, picture, Align2::CENTER_CENTER, ">_", mono(13.0), DIM, kit::ICON);
+        }
+    }
+
+    // Right side: what can be done about it, or how it ended.
+    let mut edge = r;
+    let key = ("run", index, key(&item.job));
+    if !item.state.over() {
+        if ui.push_id(key, |ui| small(ui, pos2(r, mid), "Cancel", Look::Glass, item.can_cancel())).inner.clicked() {
+            wish = Some(Wish::Cancel);
+        }
+        edge = button_left;
+    } else if !detail.is_empty() {
+        if ui.push_id(key, |ui| small(ui, pos2(r, mid), if open { "Hide" } else if trouble.is_some() { "Details" } else { "Output" }, Look::Glass, true)).inner.clicked() {
+            *opened = if open { None } else { Some(index) };
+        }
+        edge = button_left;
+    }
+    let mark = pos2(if edge < r { edge - 24.0 } else { r - 12.0 }, mid);
+    match item.state {
+        State::Done { sure: true, .. } => kit::tick(ui.painter(), mark, ACCENT),
+        State::Done { .. } | State::Skipped => kit::dash(ui.painter(), mark, DIM),
+        State::Failed => kit::cross(ui.painter(), mark, DANGER),
+        _ => {}
+    }
+
+    // Left side: its name and how it's going. The dots fill what's left between the two.
+    let quiet = matches!(item.state, State::Queued | State::Skipped);
+    let wide = mark.x - 24.0 - x;
+    let name = line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, item.job.name(), body(15.0), if quiet { DIM } else { TEXT }, if busy { wide * 0.55 } else { wide });
+    let ink = if item.state == State::Failed { DANGER } else if quiet { FAINT } else { DIM };
+    let text = line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &said, body(13.0), ink, wide);
+    if !why.is_empty() {
+        kit::words(ui, pos2(x, mid + 23.0), why, body(13.0), DIM, why_wide);
+    }
+    let dots = (area.full.center().x - 20.0).max(name.right() + 20.0).max(text.right() + 20.0);
+    match item.state {
+        State::Running(_) => kit::wave(ui, pos2(dots, mid), (edge - 20.0 - dots).max(0.0), index),
+        State::Copying(p) => kit::dots(ui, pos2(dots, mid), (edge - 20.0 - dots).max(0.0), p),
+        _ => {}
+    }
+
+    if open {
+        let top = rect.top() + head + 2.0;
+        if !fix.is_empty() {
+            kit::label(ui, pos2(x, top), "What to do");
+            kit::words(ui, pos2(x, top + 22.0), fix, body(14.0), TEXT, fix_wide);
+        }
+        kit::label(ui, pos2(box_left, top), if trouble.is_some() { "Details" } else { "Output" });
+        if kit::link(ui, pos2(r + 8.0, top + 8.0), Id::unique(("copy-row", index)), "Copy", 1.0).0.clicked() {
+            let all = trouble.map(|t| format!("{}\n{}\n", item.job.name(), Trouble { detail: detail.clone(), ..t.clone() }.text())).unwrap_or_else(|| detail.clone());
+            ui.ctx().copy_text(all);
+            wish = Some(Wish::Copied);
+        }
+        kit::text_box(ui, Rect::from_min_max(pos2(box_left, top + 24.0), pos2(r, rect.bottom() - PAD)), &format!("detail-{index}"), &mut detail, false);
+    }
+    wish
+}

@@ -1,6 +1,6 @@
 //! The theme and every control. Screens take all colours, sizes and fonts from here.
 
-use crate::raster::BACKDROP;
+use crate::{raster::BACKDROP, specs::Glyph};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Id, Mesh, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder, Vec2,
     WidgetInfo,
@@ -329,7 +329,7 @@ pub fn choice(ui: &Ui, rect: Rect, name: &str, options: &[&str], picked: usize) 
 /// Where each chip goes, in centred lines no wider than the space given. The last place is for
 /// a field that follows them, `extra` wide.
 pub fn wrap(ui: &Ui, left: f32, right: f32, y: f32, names: &[String], extra: f32, centred: bool) -> Vec<Pos2> {
-    let widths = names.iter().map(|n| galley(ui.painter(), n, semi(13.0), TEXT).size().x + 28.0).chain((extra > 0.0).then_some(extra));
+    let widths = names.iter().map(|n| chip_width(ui, n)).chain((extra > 0.0).then_some(extra));
     let mut lines: Vec<Vec<f32>> = vec![vec![]];
     let long = |line: &[f32]| line.iter().sum::<f32>() + 8.0 * line.len().saturating_sub(1) as f32;
     for w in widths {
@@ -349,9 +349,19 @@ pub fn wrap(ui: &Ui, left: f32, right: f32, y: f32, names: &[String], extra: f32
     places
 }
 
+/// How wide a chip with this text is.
+pub fn chip_width(ui: &Ui, text: &str) -> f32 {
+    galley(ui.painter(), text, semi(13.0), TEXT).size().x + 28.0
+}
+
 pub fn chip(ui: &Ui, at: Pos2, text: &str, on: bool) -> Response {
+    chip_of(ui, at, chip_width(ui, text), text, on)
+}
+
+/// A chip whose text changes but whose size doesn't.
+pub fn chip_of(ui: &Ui, at: Pos2, width: f32, text: &str, on: bool) -> Response {
     let g = galley(ui.painter(), text, semi(13.0), TEXT);
-    let rect = Rect::from_min_size(at, vec2(g.size().x + 28.0, CHIP_H));
+    let rect = Rect::from_min_size(at, vec2(width, CHIP_H));
     let id = ui.scope_id().with(("chip", text));
     let (r, h) = touch(ui, id, rect, text, true);
     let sel = ui.ctx().animate_value_with_time(id.with("on"), if on { 1.0 } else { 0.0 }, HOVER);
@@ -390,6 +400,76 @@ pub fn icon(ui: &Ui, centre: Pos2, picture: Option<&Option<TextureHandle>>, name
             ui.painter().rect_filled(rect, 8.0, glass(0.10));
             let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
             line(ui, centre, Align2::CENTER_CENTER, &letter, semi(15.0), DIM, ICON);
+        }
+    }
+}
+
+/// What a part of the PC looks like, drawn in lines, the size of an app icon.
+pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
+    let p = ui.painter();
+    p.rect_filled(Rect::from_center_size(centre, Vec2::splat(ICON)), 8.0, glass(0.10));
+    let pen = Stroke::new(1.5, mix(DIM, TEXT, 0.45));
+    let frame = |w: f32, h: f32, dy: f32, r: f32| _ = p.rect_stroke(Rect::from_center_size(centre + vec2(0.0, dy), vec2(w, h)), r, pen, StrokeKind::Middle);
+    let path = |points: &[(f32, f32)]| _ = p.add(Shape::line(points.iter().map(|(x, y)| centre + vec2(*x, *y)).collect(), pen));
+    let dot = |x: f32, y: f32| _ = p.circle_filled(centre + vec2(x, y), 1.3, pen.color);
+    match part {
+        Glyph::Processor => {
+            frame(12.0, 12.0, 0.0, 2.0);
+            frame(5.0, 5.0, 0.0, 0.5);
+            for i in [-3.0, 0.0, 3.0] {
+                for (a, b) in [((i, -6.0), (i, -9.0)), ((i, 6.0), (i, 9.0)), ((-6.0, i), (-9.0, i)), ((6.0, i), (9.0, i))] {
+                    path(&[a, b]);
+                }
+            }
+        }
+        Glyph::Memory => {
+            frame(20.0, 9.0, -1.5, 1.5);
+            for x in [-5.5, 0.0, 5.5] {
+                path(&[(x, -4.0), (x, 1.0)]);
+            }
+            for x in [-7.5, -2.5, 2.5, 7.5] {
+                path(&[(x, 3.0), (x, 6.5)]);
+            }
+        }
+        Glyph::Storage => {
+            frame(18.0, 14.0, 0.0, 2.5);
+            path(&[(-9.0, 2.0), (9.0, 2.0)]);
+            dot(5.0, 4.6);
+        }
+        Glyph::Graphics => {
+            frame(17.0, 10.0, -1.0, 1.5);
+            p.circle_stroke(centre + vec2(1.5, -1.0), 2.7, pen);
+            path(&[(-10.5, -8.0), (-8.5, -8.0), (-8.5, 7.5)]);
+            path(&[(-5.0, 4.0), (-5.0, 6.5), (2.0, 6.5), (2.0, 4.0)]);
+        }
+        Glyph::Screen => {
+            frame(18.0, 12.0, -2.0, 2.0);
+            path(&[(0.0, 4.0), (0.0, 7.5)]);
+            path(&[(-4.5, 7.5), (4.5, 7.5)]);
+        }
+        Glyph::Windows => {
+            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
+                p.rect_filled(Rect::from_center_size(centre + vec2(x, y), Vec2::splat(6.8)), 0.8, pen.color);
+            }
+        }
+        Glyph::Pc => {
+            frame(12.0, 18.0, 0.0, 2.0);
+            path(&[(-3.0, -5.5), (3.0, -5.5)]);
+            path(&[(-3.0, -2.5), (3.0, -2.5)]);
+            dot(0.0, 5.0);
+        }
+        Glyph::Battery => {
+            p.rect_stroke(Rect::from_center_size(centre - vec2(1.0, 0.0), vec2(17.0, 10.0)), 2.0, pen, StrokeKind::Middle);
+            path(&[(9.8, -2.2), (9.8, 2.2)]);
+            p.rect_filled(Rect::from_min_size(centre + vec2(-7.0, -2.5), vec2(7.0, 5.0)), 0.8, pen.color);
+        }
+        Glyph::Network => {
+            frame(7.0, 6.0, -5.5, 1.0);
+            path(&[(0.0, -2.5), (0.0, 0.5)]);
+            path(&[(-6.0, 3.5), (-6.0, 0.5), (6.0, 0.5), (6.0, 3.5)]);
+            for x in [-6.0, 6.0] {
+                p.rect_stroke(Rect::from_center_size(centre + vec2(x, 5.8), vec2(6.0, 4.6)), 1.0, pen, StrokeKind::Middle);
+            }
         }
     }
 }
@@ -509,11 +589,17 @@ pub fn wave(ui: &Ui, left: Pos2, width: f32, seed: usize) {
 
 /// A share that is really known, in the same dots.
 pub fn dots(ui: &Ui, left: Pos2, width: f32, share: f32) {
+    dots_in(ui, left, width, share, ACCENT);
+}
+
+pub fn dots_in(ui: &Ui, left: Pos2, width: f32, share: f32, full: Color32) {
     let n = (width / 9.0) as usize;
+    // From one end to the other, whatever the width.
+    let step = (width - 8.0) / n.saturating_sub(1).max(1) as f32;
     for k in 0..n {
         let q = (share * n as f32 - k as f32).clamp(0.0, 1.0);
-        let colour = Color32::from_rgb((38.0 + 33.0 * q) as u8, (70.0 + 128.0 * q) as u8, (150.0 + 105.0 * q) as u8);
-        ui.painter().circle_filled(left + vec2(4.0 + k as f32 * 9.0, 0.0), 1.2 + 1.9 * q, colour);
+        let colour = mix(Color32::from_rgb(38, 70, 150), full, q);
+        ui.painter().circle_filled(left + vec2(4.0 + k as f32 * step, 0.0), 1.2 + 1.9 * q, colour);
     }
 }
 
@@ -533,6 +619,11 @@ impl Toasts {
     pub fn say(&mut self, ctx: &Context, text: impl Into<String>) {
         self.0 = Some((text.into(), ctx.input(|i| i.time)));
         ctx.request_repaint();
+    }
+
+    #[cfg(test)]
+    pub fn shows(&self, text: &str) -> bool {
+        self.0.as_ref().is_some_and(|t| t.0 == text)
     }
 
     pub fn show(&mut self, ctx: &Context, bottom: Pos2, width: f32) {

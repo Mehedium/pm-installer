@@ -1,6 +1,6 @@
 [package]
 name = "pm-installer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Installs a list of apps from a flash drive on a fresh Windows PC"
 repository = "https://github.com/Mehedium/pm-installer"
@@ -43,6 +43,7 @@ features = [
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_TpmBaseServices",
     "Win32_UI_WindowsAndMessaging",
 ]
 

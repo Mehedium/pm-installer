@@ -4,7 +4,12 @@ use crate::win::Program;
 use std::{
     fs, io,
     path::Path,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 pub struct Output {
@@ -36,6 +41,17 @@ pub fn run(script: &str, work: &Path, stop: &AtomicBool) -> io::Result<Output> {
     let result = run_in(script, &dir, stop);
     let _ = crate::files::clear(&dir);
     result
+}
+
+/// Stops it when it takes longer than `limit`.
+pub fn run_within(script: &str, work: &Path, limit: Duration) -> io::Result<Output> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let bell = stop.clone();
+    thread::spawn(move || {
+        thread::sleep(limit);
+        bell.store(true, Ordering::Relaxed);
+    });
+    run(script, work, &stop)
 }
 
 fn run_in(script: &str, dir: &Path, stop: &AtomicBool) -> io::Result<Output> {

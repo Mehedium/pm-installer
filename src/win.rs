@@ -1,5 +1,6 @@
 //! The few Windows calls the standard library doesn't cover.
 
+use crate::pc::Disk;
 use std::{ffi::OsStr, io, mem, os::windows::ffi::OsStrExt, path::Path, ptr};
 use windows_sys::Win32::{
     Foundation::*,
@@ -7,11 +8,12 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{
         IO::DeviceIoControl,
-        Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty},
+        Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty},
         JobObjects::*,
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::*,
+        TpmBaseServices::{TPM_DEVICE_INFO, Tbsi_GetDeviceInfo},
     },
 };
 
@@ -110,38 +112,58 @@ pub fn first_copy() -> bool {
     }
 }
 
-fn memory_gb() -> f64 {
+/// All memory and what's free of it, in bytes.
+pub fn memory() -> (u64, u64) {
     unsafe {
         let mut m: MEMORYSTATUSEX = mem::zeroed();
         m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         GlobalMemoryStatusEx(&mut m);
-        m.ullTotalPhys as f64 / (1u64 << 30) as f64
+        (m.ullTotalPhys, m.ullAvailPhys)
     }
 }
 
-/// Whether the Windows drive is a spinning hard disk.
-fn hard_disk() -> bool {
+/// The version of the security chip Windows 11 asks for.
+pub fn tpm() -> &'static str {
+    unsafe {
+        let mut info: TPM_DEVICE_INFO = mem::zeroed();
+        info.structVersion = 1;
+        match Tbsi_GetDeviceInfo(size_of::<TPM_DEVICE_INFO>() as u32, (&raw mut info).cast()) {
+            0 if info.tpmVersion == 2 => "2.0",
+            0 => "1.2",
+            _ => "None, or turned off",
+        }
+    }
+}
+
+/// The kind of disk Windows is on.
+pub fn disk() -> Disk {
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     unsafe {
         let disk = CreateFileW(wide(format!("\\\\.\\{drive}")).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut());
         if disk == INVALID_HANDLE_VALUE {
-            return false;
+            return Disk::Ssd;
         }
-        let ask = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceSeekPenaltyProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
-        let mut answer: DEVICE_SEEK_PENALTY_DESCRIPTOR = mem::zeroed();
-        let mut len = 0;
-        let ok = DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, (&raw const ask).cast(), size_of_val(&ask) as u32, (&raw mut answer).cast(), size_of_val(&answer) as u32, &mut len, ptr::null_mut());
+        let about: Option<STORAGE_DEVICE_DESCRIPTOR> = ask_disk(disk, StorageDeviceProperty);
+        let seeks: Option<DEVICE_SEEK_PENALTY_DESCRIPTOR> = ask_disk(disk, StorageDeviceSeekPenaltyProperty);
         CloseHandle(disk);
-        ok != 0 && answer.IncursSeekPenalty
+        if about.is_some_and(|a| [BusTypeMmc, BusTypeSd].contains(&a.BusType)) {
+            Disk::Emmc
+        } else if seeks.is_some_and(|s| s.IncursSeekPenalty) {
+            Disk::Hdd
+        } else {
+            Disk::Ssd
+        }
     }
 }
 
-/// How many installs this PC can take at once.
-pub fn install_limit() -> usize {
-    match memory_gb() {
-        gb if gb <= 5.0 || hard_disk() => 1,
-        gb if gb <= 9.0 => 2,
-        _ => 4,
+/// `T` has to be the plain data Windows answers this question with.
+unsafe fn ask_disk<T>(disk: HANDLE, question: STORAGE_PROPERTY_ID) -> Option<T> {
+    unsafe {
+        let ask = STORAGE_PROPERTY_QUERY { PropertyId: question, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+        let mut answer: T = mem::zeroed();
+        let mut len = 0;
+        let ok = DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, (&raw const ask).cast(), size_of_val(&ask) as u32, (&raw mut answer).cast(), size_of::<T>() as u32, &mut len, ptr::null_mut());
+        (ok != 0).then_some(answer)
     }
 }
 
@@ -175,7 +197,7 @@ pub fn version() -> String {
     // Windows 11 still calls itself 10 here. Its builds start at 22000.
     let build = get("CurrentBuild");
     let name = if build.parse::<u32>().is_ok_and(|b| b >= 22000) { "11" } else { "10" };
-    format!("Windows {name} build {build}, {:.0} GB memory", memory_gb())
+    format!("Windows {name} build {build}, {:.0} GB memory", memory().0 as f64 / (1u64 << 30) as f64)
 }
 
 /// Waits until another program has ended, for ten seconds at most.

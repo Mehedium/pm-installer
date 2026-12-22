@@ -276,12 +276,12 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "26-update-ready", normal, 1.0, None, f, |a| {
         tick(a, &home);
-        a.update = Update::Ready("0.4.0".into());
+        a.update = Update::Ready("0.5.0".into());
     });
     shoot(dir, "27-maintenance-update", normal, 1.0, None, f, |a| {
         a.view = View::Maintenance;
         a.check = Check::Over(vec![]);
-        a.update = Update::Ready("0.4.0".into());
+        a.update = Update::Ready("0.5.0".into());
     });
     shoot(dir, "28-maintenance-failed", normal, 1.0, None, f, |a| {
         a.view = View::Maintenance;
@@ -312,7 +312,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "32-smallest-apps", (760, 560), 1.0, None, f, |a| {
         tick(a, &home);
-        a.update = Update::Ready("0.4.0".into());
+        a.update = Update::Ready("0.5.0".into());
     });
     shoot(dir, "33-smallest-finished", (760, 560), 1.0, None, f, |a| {
         let j = |i: usize| Job::App(a.book.apps[i].clone());
@@ -348,6 +348,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     shoot(dir, "38-long-run-over", normal, 1.0, None, f, |a| long_run(a, true));
     shoot(dir, "39-maintenance-shop", normal, 1.0, None, f, |a| {
         a.book.shop = shop();
+        a.records = 214;
         a.view = View::Maintenance;
     });
     let edit_shop = |a: &mut App, shop: Shop, logo: bool| {
@@ -371,8 +372,29 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "43-smallest-maintenance", (760, 560), 1.0, None, f, |a| {
         a.book.shop = shop();
+        a.records = 214;
         a.view = View::Maintenance;
     });
+    let specs = |a: &mut App| {
+        a.specs = crate::specs::sample();
+        a.view = View::Specs;
+    };
+    shoot(dir, "44-specs", normal, 1.0, None, f, specs);
+    shoot(dir, "45-wide-specs", (1920, 1040), 1.0, None, f, specs);
+    shoot(dir, "46-smallest-specs", (760, 560), 1.0, None, f, specs);
+    shoot(dir, "47-specs-reading", normal, 1.0, None, f, |a| {
+        a.reading_specs = true;
+        a.view = View::Specs;
+    });
+    shoot(dir, "48-smallest-commands", (760, 560), 1.0, Some(Pos2::new(200.0, 166.0)), f, |a| {
+        a.ticked.extend(a.book.commands.iter().map(|c| format!("c:{}", c.id)));
+        a.view = View::Commands;
+    });
+    shoot(dir, "49-commands-empty", normal, 1.0, None, f, |a| {
+        a.book = book::Book::default();
+        a.view = View::Commands;
+    });
+    shoot(dir, "50-tall-specs", (1000, 1400), 1.0, None, f, specs);
 }
 
 #[cfg(test)]
@@ -476,7 +498,9 @@ mod tests {
 
     /// The tile at the bottom left of a list, and the middle of the bottom row of buttons.
     const LAST: (f32, f32) = (200.0, 560.0);
-    const ALL: (f32, f32) = (500.0, 632.0);
+    const FOOT: f32 = 632.0;
+    /// "Select all", behind the two presets of the app list or alone above the commands.
+    const ALL: [(f32, f32); 2] = [(573.0, 104.0), (500.0, 104.0)];
 
     #[test]
     fn long_lists_can_be_reached_to_the_end() {
@@ -515,14 +539,75 @@ mod tests {
         app.ticked.insert("c:show-file-extensions".into());
         app.ticked.insert("a:app-7".into());
         hand.wait(&mut app);
-        hand.click(&mut app, ALL.0, ALL.1);
+        hand.click(&mut app, ALL[0].0, ALL[0].1);
         assert_eq!(app.ticked.len(), 121, "every app, and the command from before");
-        hand.click(&mut app, ALL.0, ALL.1);
+        hand.click(&mut app, ALL[0].0, ALL[0].1);
         assert_eq!(app.ticked.iter().collect::<Vec<_>>(), ["c:show-file-extensions"], "only this list is cleared");
         app.go(View::Commands);
         hand.wait(&mut app);
-        hand.click(&mut app, ALL.0, ALL.1);
+        hand.click(&mut app, ALL[1].0, ALL[1].1);
         assert_eq!(app.ticked.len(), app.book.commands.len());
+    }
+
+    #[test]
+    fn the_specs_page_opens_and_closes() {
+        let (mut app, mut hand, _) = long_app("specs page");
+        app.go(View::Commands);
+        app.specs = crate::specs::sample();
+        hand.wait(&mut app);
+        let first = (200.0, 166.0);
+        hand.click(&mut app, first.0, first.1);
+        assert!(app.view == View::Specs && !app.reading_specs, "what was read before is shown at once");
+        assert!(app.ticked.is_empty(), "it isn't something to install");
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.toasts.shows("Copied"));
+        hand.click(&mut app, 108.0, FOOT);
+        assert_eq!(app.view, View::Commands);
+
+        // When Windows doesn't answer there's nothing to show but the reason.
+        app.specs.clear();
+        app.reading_specs = true;
+        app.go(View::Specs);
+        app.tx.send(crate::ui::Msg::Specs(Err(Trouble::new("Windows didn't answer", "", "")))).unwrap();
+        hand.wait(&mut app);
+        assert!(app.view == View::Commands && app.dialog.is_some() && !app.reading_specs);
+    }
+
+    #[test]
+    fn the_estimate_follows_what_is_ticked() {
+        let (mut app, mut hand, _) = long_app("estimate");
+        app.pc = crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd);
+        hand.wait(&mut app);
+        assert!(app.estimate.is_none(), "nothing is ticked");
+        let mut after = |app: &mut App, ids: &[usize]| {
+            app.ticked = ids.iter().map(|i| format!("a:app-{i}")).collect();
+            hand.wait(app);
+            app.estimate.as_ref().unwrap().1
+        };
+        let (one, three) = (after(&mut app, &[2]), after(&mut app, &[1, 2, 3]));
+        assert!(one > 3.0 && three > one, "{one} and {three}");
+        app.pc = crate::pc::tests::pc("Intel Celeron", 2, 1100, 4.0, crate::pc::Disk::Hdd);
+        app.estimate = None;
+        assert!(after(&mut app, &[1, 2, 3]) > three * 1.5, "a weak PC takes longer");
+    }
+
+    #[test]
+    fn installs_are_recorded_once_the_drive_is_back() {
+        let (mut app, mut hand, base) = long_app("records");
+        let done = State::Done { took: Duration::from_secs(20), sure: true, restart: false };
+        let items = vec![Item { state: done, ..Item::new(Job::App(app.book.apps[0].clone())) }];
+        app.pc = crate::pc::tests::pc("Intel Celeron", 2, 1100, 4.0, crate::pc::Disk::Hdd);
+        app.queue = Some(Queue::pretend(Run { items, over: true, unsaved: "one,install\r\n".into(), copy_speed: 31.4e6, copied: (50e6, 1.6), ..Run::default() }));
+        app.settled = false;
+        app.view = View::Run;
+        hand.wait(&mut app);
+        assert_eq!((app.unsaved.as_str(), app.book.settings.drive_speed), ("one,install\r\n", 31));
+        assert!(app.book.apps[0].usual < 12, "20 seconds on this PC are {} on a good one", app.book.apps[0].usual);
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        app.leave();
+        let text = std::fs::read_to_string(crate::stats::file(&app.folders)).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+        assert!(app.unsaved.is_empty() && text.ends_with("Whole run s\r\none,install\r\n"), "{text}");
     }
 
     #[test]
@@ -531,7 +616,7 @@ mod tests {
         app.open_shop();
         hand.wait(&mut app);
         let (save, cancel) = (892.0, 108.0);
-        hand.click(&mut app, save, ALL.1);
+        hand.click(&mut app, save, FOOT);
         assert_eq!(app.view, View::EditShop, "it needs a name first");
         hand.click(&mut app, 200.0, 218.0);
         hand.frame(&mut app, Event::Text("A shop".into()));
@@ -540,12 +625,12 @@ mod tests {
         // A drive that can't be written to loses nothing.
         std::fs::create_dir_all(base.join("drive")).unwrap();
         std::fs::write(base.join("drive\\shop"), "in the way").unwrap();
-        hand.click(&mut app, save, ALL.1);
+        hand.click(&mut app, save, FOOT);
         assert!(app.view == View::EditShop && app.edit_shop.as_ref().unwrap().logo.is_some());
         app.troubles.clear();
         app.dialog = None;
         std::fs::remove_file(base.join("drive\\shop")).unwrap();
-        hand.click(&mut app, save, ALL.1);
+        hand.click(&mut app, save, FOOT);
         assert_eq!(app.view, View::Maintenance);
         assert_eq!(std::fs::read(base.join("drive\\shop\\logo.png")).unwrap(), [2]);
         let (saved, trouble) = book::Book::load(&app.folders);
@@ -555,7 +640,7 @@ mod tests {
         hand.wait(&mut app);
         hand.click(&mut app, 200.0, 218.0);
         hand.frame(&mut app, Event::Text(" typed by mistake".into()));
-        hand.click(&mut app, cancel, ALL.1);
+        hand.click(&mut app, cancel, FOOT);
         assert_eq!((app.view, app.book.shop.name.as_str()), (View::Maintenance, "A shop"));
         let _ = std::fs::remove_dir_all(base);
     }

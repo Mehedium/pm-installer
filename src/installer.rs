@@ -185,6 +185,44 @@ fn names(root: HKEY, path: &str, view: u32) -> Vec<String> {
         .collect()
 }
 
+/// Where Windows says an app went, and its version. Empty for what it doesn't say.
+pub fn place(name: &str, listed_as: &str) -> (String, String) {
+    #[cfg(feature = "dev")]
+    if let Ok(path) = std::env::var("PM_INSTALLER_UNINSTALL_KEY") {
+        return place_in(HKEY_CURRENT_USER, &path, 0, name, listed_as).unwrap_or_default();
+    }
+    const LIST: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY), (HKEY_CURRENT_USER, 0)]
+        .into_iter()
+        .find_map(|(root, view)| place_in(root, LIST, view, name, listed_as))
+        .unwrap_or_default()
+}
+
+fn place_in(root: HKEY, path: &str, view: u32, name: &str, listed_as: &str) -> Option<(String, String)> {
+    let list = RegKey::predef(root).open_subkey_with_flags(path, KEY_READ | view).ok()?;
+    let key = list.enum_keys().flatten().filter_map(|key| list.open_subkey_with_flags(key, KEY_READ | view).ok()).find(|key| {
+        let here: String = key.get_value("DisplayName").unwrap_or_default();
+        is_installed(&[here], name, listed_as)
+    })?;
+    let text = |value: &str| key.get_value::<String, _>(value).unwrap_or_default().trim().to_owned();
+    let given = text("InstallLocation").trim_matches('"').trim_end_matches('\\').to_owned();
+    // Many only give away their folder through their icon or their uninstaller.
+    let folder = if given.is_empty() { [text("DisplayIcon"), text("UninstallString")].iter().find_map(|line| folder_in(line)).unwrap_or_default() } else { given };
+    Some((folder, text("DisplayVersion")))
+}
+
+/// The folder of the program a line starts with, such as `"C:\App\uninstall.exe" /S`.
+fn folder_in(line: &str) -> Option<String> {
+    let file = match line.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => &line[..line.to_lowercase().find(".exe").filter(|i| line.is_char_boundary(*i)).map_or(line.rfind(',').unwrap_or(line.len()), |i| i + 4)],
+    };
+    let (folder, _) = file.rsplit_once('\\')?;
+    // Windows Installer keeps icons and its own program in these.
+    let lower = folder.to_lowercase();
+    (!lower.contains("\\windows\\installer") && !lower.ends_with("\\system32") && !lower.contains("\\package cache")).then(|| folder.to_owned())
+}
+
 /// Whether `installed` holds this app. Version numbers change, so only the name's words count.
 pub fn is_installed(installed: &[String], name: &str, listed_as: &str) -> bool {
     let key = words(if listed_as.is_empty() { name } else { listed_as });
@@ -232,6 +270,17 @@ mod tests {
         assert_eq!(sniff(b"MZ .wixburn InstallShield"), Kind::Burn);
         assert_eq!(sniff(b"MZ nothing here"), Kind::Unknown);
         assert!(find(b"aab", b"ab") && !find(b"aa", b"ab"));
+    }
+
+    #[test]
+    fn finds_the_folder_in_a_line() {
+        let folder = |line: &str| folder_in(line).unwrap_or_default();
+        assert_eq!(folder("\"C:\\Program Files\\7-Zip\\Uninstall.exe\" /S"), "C:\\Program Files\\7-Zip");
+        assert_eq!(folder("C:\\Program Files\\VideoLAN\\VLC\\vlc.exe,0"), "C:\\Program Files\\VideoLAN\\VLC");
+        assert_eq!(folder("C:\\Apps\\A B\\icon.ico,0"), "C:\\Apps\\A B");
+        assert_eq!(folder("MsiExec.exe /X{1234}"), "");
+        assert_eq!(folder("C:\\Windows\\Installer\\{12}\\app.exe"), "");
+        assert_eq!(folder(""), "");
     }
 
     #[test]

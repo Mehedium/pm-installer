@@ -8,8 +8,11 @@ pub mod shots;
 use crate::{
     book::{self, Book, Folders},
     eta, guard, icons, installer,
-    queue::{Job, Queue, State},
+    pc::Pc,
+    queue::{Job, Queue, Setup, State},
     shop::{self, Card, Logo, Places, Shop},
+    specs::{self, Block},
+    stats,
     tasks::{self, Problem},
     trouble::Trouble,
     update, win,
@@ -36,6 +39,7 @@ pub enum View {
     EditApp,
     EditCommand,
     EditShop,
+    Specs,
     Run,
 }
 
@@ -63,6 +67,9 @@ enum Msg {
     Logo(Result<(Logo, Option<ColorImage>), Trouble>),
     /// Whether the shop's details are on this PC now.
     Placed(Result<bool, Trouble>),
+    Specs(Result<Vec<Block>, Trouble>),
+    /// How many installs are on record.
+    Records(usize),
 }
 
 /// How far the search for a newer version is.
@@ -158,7 +165,15 @@ pub struct App {
     asked_guard: bool,
     held: Option<Vec<Job>>,
     check: Check,
-    limit: usize,
+    pc: Pc,
+    /// What's in this PC, once someone has asked.
+    specs: Vec<Block>,
+    reading_specs: bool,
+    records: usize,
+    /// Installs that couldn't be recorded because the drive was gone.
+    unsaved: String,
+    /// How long the ticked ones will take, and which ones those were.
+    estimate: Option<(BTreeSet<String>, f32)>,
     update: Update,
     /// The user is waiting for the answer, so a failure has to be shown.
     update_asked: bool,
@@ -223,7 +238,12 @@ impl App {
             asked_guard: false,
             held: None,
             check: Check::Never,
-            limit: win::install_limit(),
+            pc: Pc::here(),
+            specs: Vec::new(),
+            reading_specs: false,
+            records: 0,
+            unsaved: String::new(),
+            estimate: None,
             update: Update::Never,
             update_asked: false,
             busy_flag: Arc::default(),
@@ -246,6 +266,7 @@ impl App {
         let folders = self.folders.clone();
         self.spawn(move |send| {
             send(Msg::Installed(installer::installed()));
+            send(Msg::Records(stats::count(&folders)));
             if guard::temporary(&folders) {
                 let _ = guard::clear(&folders);
             }
@@ -377,6 +398,7 @@ impl App {
     }
 
     fn save(&mut self) -> bool {
+        self.estimate = None;
         match self.book.save(&self.folders) {
             Ok(()) => true,
             Err(e) => {
@@ -410,6 +432,7 @@ impl App {
 
     fn leave(&mut self) {
         self.dialog = None;
+        self.record();
         if !guard::temporary(&self.folders) {
             self.quit = true;
             return;
@@ -417,6 +440,37 @@ impl App {
         self.closing = true;
         let folders = self.folders.clone();
         self.spawn(move |send| send(Msg::Cleared(guard::clear(&folders))));
+    }
+
+    /// Writes down installs that are still waiting for the drive.
+    fn record(&mut self) {
+        if !self.unsaved.is_empty() && stats::add(&self.folders, &self.unsaved).is_ok() {
+            self.unsaved.clear();
+        }
+    }
+
+    /// Seconds for everything that's ticked, on this PC.
+    fn estimate(&mut self, jobs: &[Job]) -> f32 {
+        match &self.estimate {
+            Some((ticked, seconds)) if *ticked == self.ticked => *seconds,
+            _ => {
+                let seconds = eta::before(jobs, self.pc.limit(), self.pc.slowness(), self.drive_speed());
+                self.estimate = Some((self.ticked.clone(), seconds));
+                seconds
+            }
+        }
+    }
+
+    /// Bytes a second, as measured last time.
+    fn drive_speed(&self) -> f32 {
+        self.book.settings.drive_speed as f32 * 1e6
+    }
+
+    fn read_specs(&mut self) {
+        if !std::mem::replace(&mut self.reading_specs, true) {
+            let work = self.folders.work.clone();
+            self.spawn(move |send| send(Msg::Specs(specs::read(&work))));
+        }
     }
 
     fn receive(&mut self) {
@@ -514,6 +568,27 @@ impl App {
                         Err(why) => self.complain(why),
                     }
                 }
+                Msg::Specs(result) => {
+                    self.reading_specs = false;
+                    match result {
+                        Ok(specs) => {
+                            if self.specs.is_empty() && self.view == View::Specs {
+                                self.opened = ctx_time(&self.ctx);
+                            }
+                            self.specs = specs;
+                        }
+                        // Nobody is waiting for it any more.
+                        Err(_) if self.view != View::Specs => {}
+                        Err(why) => {
+                            // Without anything to show there's no page to stay on.
+                            if self.specs.is_empty() {
+                                self.go(View::Commands);
+                            }
+                            self.complain(why);
+                        }
+                    }
+                }
+                Msg::Records(n) => self.records = n,
                 Msg::Checked(n) => self.check = Check::Running(n),
                 Msg::Result(problems) => self.check = Check::Over(problems),
                 Msg::Restored(result, problems) => {
@@ -540,6 +615,8 @@ impl App {
             return;
         }
         let learned = run.learned.clone();
+        let copy_speed = run.measured().then_some(run.copy_speed);
+        self.unsaved += &run.unsaved;
         let no_card = run.no_card.clone();
         let mut times = Vec::new();
         for item in &run.items {
@@ -557,14 +634,20 @@ impl App {
         self.settled = true;
         self.troubles.extend(no_card);
         self.busy_flag.store(false, Ordering::Relaxed);
+        self.record();
+        self.estimate = None;
+        if let Some(copy_speed) = copy_speed {
+            self.book.settings.drive_speed = (copy_speed / 1e6).round().max(1.0) as u32;
+        }
         if !learned.is_empty() || !times.is_empty() {
             for (job, took) in times {
-                let usual = match &job {
-                    Job::App(done) => self.book.apps.iter_mut().find(|a| a.id == done.id).map(|a| &mut a.usual),
-                    Job::Command(done) => self.book.commands.iter_mut().find(|c| c.id == done.id).map(|c| &mut c.usual),
+                // How long a command takes hardly depends on the PC.
+                let (usual, slowness) = match &job {
+                    Job::App(done) => (self.book.apps.iter_mut().find(|a| a.id == done.id).map(|a| &mut a.usual), self.pc.slowness()),
+                    Job::Command(done) => (self.book.commands.iter_mut().find(|c| c.id == done.id).map(|c| &mut c.usual), 1.0),
                 };
                 if let Some(usual) = usual {
-                    *usual = eta::learn(*usual, took);
+                    *usual = eta::learn(*usual, took, slowness);
                 }
             }
             for (id, name) in learned {
@@ -575,7 +658,11 @@ impl App {
             // With the drive already pulled out this can't be saved, and that's fine.
             let _ = self.book.save(&self.folders);
         }
-        self.spawn(|send| send(Msg::Installed(installer::installed())));
+        let folders = self.folders.clone();
+        self.spawn(move |send| {
+            send(Msg::Records(stats::count(&folders)));
+            send(Msg::Installed(installer::installed()));
+        });
     }
 
     fn put(&mut self, app: book::App) {
@@ -612,7 +699,8 @@ impl App {
         }
         let shop = &self.book.shop;
         let card = (has_apps && !self.testing && !shop.paused && !shop.is_empty()).then(|| (Card::new(shop, &self.folders), Places::here()));
-        self.queue = Some(Queue::start(jobs, self.folders.clone(), self.limit, card, move || ctx.request_repaint()));
+        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), card };
+        self.queue = Some(Queue::start(jobs, self.folders.clone(), setup, move || ctx.request_repaint()));
         self.settled = false;
         self.busy_flag.store(true, Ordering::Relaxed);
         self.opened_row = None;
@@ -719,6 +807,7 @@ impl App {
             View::EditApp => self.edit_app_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
             View::EditShop => self.edit_shop_page(ui, area),
+            View::Specs => self.specs_page(ui, area),
             View::Run => self.run_page(ui, area),
         }
         let ctx = ui.ctx().clone();

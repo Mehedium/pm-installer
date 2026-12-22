@@ -105,7 +105,9 @@ pub fn stays_inside(path: &str) -> bool {
 
 pub fn size_text(bytes: u64) -> String {
     let mb = bytes as f64 / 1_048_576.0;
-    if mb >= 1000.0 {
+    if mb >= 1_024_000.0 {
+        format!("{:.1} TB", mb / 1_048_576.0)
+    } else if mb >= 1000.0 {
         format!("{:.1} GB", mb / 1024.0)
     } else if mb >= 1.0 {
         format!("{mb:.0} MB")

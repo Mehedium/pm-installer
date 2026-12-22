@@ -9,7 +9,8 @@ use crate::{
     files::{hash_text, size_text},
     installer::{self, Kind},
     queue::{Item, Job, State, clock},
-    tasks,
+    specs::{self, Block, Row},
+    stats, tasks,
     trouble::Trouble,
     update,
 };
@@ -141,9 +142,9 @@ impl App {
         }
     }
 
-    /// The bottom row of the two lists: add one on the left, install on the right, and tick all
-    /// of this list, `ids`, in between.
-    fn list_buttons(&mut self, ui: &Ui, area: Area, add: &str, ids: Vec<String>, empty: bool) -> bool {
+    /// The bottom row of the two lists: add one on the left, install on the right, and how long
+    /// that will take in between.
+    fn list_buttons(&mut self, ui: &Ui, area: Area, add: &str, empty: bool) -> bool {
         if empty {
             return kit::spread(ui, area.left, area.right, area.foot, &[(add, Look::Primary, true)])[0];
         }
@@ -157,24 +158,51 @@ impl App {
             (0, c) => format!("Run {}", plural(c, "command")),
             (a, c) => format!("Install {a}, run {c}"),
         };
-        let every = ids.iter().all(|id| self.ticked.contains(id));
-        let mut all = vec![(add, Look::Glass, true)];
-        if !ids.is_empty() {
-            all.push((if every { "Unselect all" } else { "Select all" }, Look::Glass, !waiting));
+        // Commands that never ran could take any time.
+        if !waiting && (apps > 0 || !jobs.is_empty() && jobs.iter().all(|j| matches!(j, Job::Command(c) if c.usual > 0))) {
+            let time = eta::text(self.estimate(&jobs));
+            let time = time[..1].to_uppercase() + &time[1..] + " on this PC";
+            line(ui, pos2(area.full.center().x, area.foot + kit::PILL_H / 2.0), Align2::CENTER_CENTER, &time, body(14.0), DIM, area.right - area.left - 440.0);
         }
-        all.push((&text, Look::Primary, !jobs.is_empty() && !waiting));
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &all);
-        if clicked[clicked.len() - 1] {
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(add, Look::Glass, true), (&text, Look::Primary, !jobs.is_empty() && !waiting)]);
+        if clicked[1] {
             self.testing = false;
             self.install(jobs);
-        } else if !ids.is_empty() && clicked[1] {
-            if every {
-                self.ticked.retain(|t| !ids.contains(t));
-            } else {
-                self.ticked.extend(ids);
-            }
         }
         clicked[0]
+    }
+
+    /// The row above a list: presets, then one that ticks all of it. Returns where the list
+    /// starts.
+    fn pick_row(&mut self, ui: &Ui, area: Area, presets: &[String], ids: &[String]) -> f32 {
+        let wide = if ids.is_empty() { 0.0 } else { kit::chip_width(ui, "Unselect all") };
+        let places = kit::wrap(ui, area.left, area.right, TOP - 4.0, presets, wide, true);
+        for (p, place) in presets.iter().zip(&places) {
+            let members: Vec<String> = (self.book.apps.iter().filter(|a| a.presets.contains(p)).map(|a| format!("a:{}", a.id)))
+                .chain(self.book.commands.iter().filter(|c| c.presets.contains(p)).map(|c| format!("c:{}", c.id)))
+                .collect();
+            let on = members.iter().all(|m| self.ticked.contains(m));
+            if kit::chip(ui, *place, p, on).clicked() {
+                for m in members {
+                    if on {
+                        self.ticked.remove(&m);
+                    } else {
+                        self.ticked.insert(m);
+                    }
+                }
+            }
+        }
+        if !ids.is_empty() {
+            let every = ids.iter().all(|id| self.ticked.contains(id));
+            if kit::chip_of(ui, places[presets.len()], wide, if every { "Unselect all" } else { "Select all" }, false).clicked() {
+                if every {
+                    self.ticked.retain(|t| !ids.contains(t));
+                } else {
+                    self.ticked.extend(ids.iter().cloned());
+                }
+            }
+        }
+        places.last().map_or(TOP, |p| p.y + kit::CHIP_H + 16.0)
     }
 
     // ───────────────────────────────────────────────────────── apps
@@ -182,10 +210,8 @@ impl App {
     pub(super) fn apps_page(&mut self, ui: &mut Ui, area: Area) {
         self.tabs(ui, area);
         let presets = self.book.presets();
-        let mut top = TOP;
-        if !presets.is_empty() {
-            top = self.preset_row(ui, area, &presets) + 16.0;
-        }
+        let ids: Vec<String> = self.book.apps.iter().map(|a| format!("a:{}", a.id)).collect();
+        let top = self.pick_row(ui, area, &presets, &ids);
         let mut open = None;
         let opened = self.opened;
         if self.book.apps.is_empty() {
@@ -217,7 +243,7 @@ impl App {
         if let Some(app) = open {
             return self.open_app(app, false);
         }
-        if self.list_buttons(ui, area, "Add app", self.book.apps.iter().map(|a| format!("a:{}", a.id)).collect(), self.book.apps.is_empty()) {
+        if self.list_buttons(ui, area, "Add app", self.book.apps.is_empty()) {
             let app = book::App {
                 id: String::new(),
                 name: String::new(),
@@ -238,27 +264,6 @@ impl App {
     fn open_app(&mut self, app: book::App, new: bool) {
         self.edit_app = Some(EditApp { app, new, source: None, whole_folder: false, preset: String::new(), storing: None, stop: Arc::default() });
         self.go(View::EditApp);
-    }
-
-    /// Returns where it ends.
-    fn preset_row(&mut self, ui: &Ui, area: Area, presets: &[String]) -> f32 {
-        let places = kit::wrap(ui, area.left, area.right, TOP - 4.0, presets, 0.0, true);
-        for (p, place) in presets.iter().zip(&places) {
-            let members: Vec<String> = (self.book.apps.iter().filter(|a| a.presets.contains(p)).map(|a| format!("a:{}", a.id)))
-                .chain(self.book.commands.iter().filter(|c| c.presets.contains(p)).map(|c| format!("c:{}", c.id)))
-                .collect();
-            let on = members.iter().all(|m| self.ticked.contains(m));
-            if kit::chip(ui, *place, p, on).clicked() {
-                for m in members {
-                    if on {
-                        self.ticked.remove(&m);
-                    } else {
-                        self.ticked.insert(m);
-                    }
-                }
-            }
-        }
-        places[presets.len() - 1].y + kit::CHIP_H
     }
 
     pub(super) fn edit_app_page(&mut self, ui: &mut Ui, area: Area) {
@@ -425,15 +430,23 @@ impl App {
 
     pub(super) fn commands_page(&mut self, ui: &mut Ui, area: Area) {
         self.tabs(ui, area);
-        let empty = self.book.commands.is_empty();
-        if empty {
-            line(ui, area.full.center(), Align2::CENTER_CENTER, "No commands yet", body(15.0), DIM, 400.0);
-        }
-        let (mut open, mut run) = (None, None);
+        let ids: Vec<String> = self.book.commands.iter().map(|c| format!("c:{}", c.id)).collect();
+        let top = self.pick_row(ui, area, &[], &ids);
+        let (mut open, mut run, mut specs) = (None, None, false);
         let opened = self.opened;
-        scroll(ui, area, "commands", TOP, area.foot - 12.0, |ui| {
-            grid(ui, area, self.book.commands.len(), 60.0, opened, |ui, i, rect| {
-                let command = &self.book.commands[i];
+        scroll(ui, area, "commands", top, area.foot - 12.0, |ui| {
+            grid(ui, area, 1 + self.book.commands.len(), 60.0, opened, |ui, i, rect| {
+                // The first one is built in, and has a page of its own instead of an output.
+                let Some(command) = i.checked_sub(1).map(|i| &self.book.commands[i]) else {
+                    let id = Id::unique("open specs");
+                    let (r, h) = kit::touch(ui, id, rect, "PC specs", true);
+                    kit::tile(ui, rect, h);
+                    let mid = rect.center().y;
+                    let (go, edge) = kit::link(ui, pos2(rect.right() - PAD + 8.0, mid), id.with("go"), "Open", 1.0);
+                    line(ui, pos2(rect.left() + PAD, mid), Align2::LEFT_CENTER, "PC specs", body(15.0), TEXT, edge - rect.left() - PAD);
+                    specs = r.clicked() || go.clicked();
+                    return;
+                };
                 let id = Id::unique(("command", &command.id));
                 let (r, h) = kit::touch(ui, id, rect, &command.name, true);
                 kit::tile(ui, rect, h);
@@ -452,6 +465,12 @@ impl App {
                 }
             });
         });
+        if specs {
+            if self.specs.is_empty() {
+                self.read_specs();
+            }
+            return self.go(View::Specs);
+        }
         if let Some(command) = open {
             self.edit_command = Some(EditCommand { command, new: false, preset: String::new() });
             return self.go(View::EditCommand);
@@ -459,7 +478,7 @@ impl App {
         if let Some(command) = run {
             return self.install(vec![Job::Command(command)]);
         }
-        if self.list_buttons(ui, area, "Add command", self.book.commands.iter().map(|c| format!("c:{}", c.id)).collect(), empty && self.ticked.is_empty()) {
+        if self.list_buttons(ui, area, "Add command", self.book.commands.is_empty() && self.ticked.is_empty()) {
             let command = book::Command { id: String::new(), name: String::new(), script: String::new(), presets: Vec::new(), sha256: String::new(), usual: 0 };
             self.edit_command = Some(EditCommand { command, new: true, preset: String::new() });
             self.go(View::EditCommand);
@@ -515,19 +534,64 @@ impl App {
         }
     }
 
+    // ───────────────────────────────────────────────────────── PC specs
+
+    pub(super) fn specs_page(&mut self, ui: &mut Ui, area: Area) {
+        heading(ui, area, "PC specs");
+        let known = !self.specs.is_empty();
+        if !known {
+            kit::wave(ui, area.full.center() - vec2(99.0, 0.0), 198.0, 0);
+        }
+        let opened = self.opened;
+        scroll(ui, area, "specs", TOP, area.foot - 12.0, |ui| {
+            let whole = area.right - area.left;
+            let columns = (((whole + GAP) / (340.0 + GAP)) as usize).clamp(1, 4);
+            let wide = (whole - GAP * (columns as f32 - 1.0)) / columns as f32;
+            // Each one goes to the shortest column, so they all end at about the same height.
+            let mut ends = vec![0f32; columns];
+            let places: Vec<(usize, f32, f32)> = self.specs.iter().map(|b| {
+                let column = (0..columns).fold(0, |best, i| if ends[i] < ends[best] - 1.0 { i } else { best });
+                let (top, tall) = (ends[column], spec_tile(ui, Rect::from_min_size(Pos2::ZERO, vec2(wide, 0.0)), b, false));
+                ends[column] += tall + GAP;
+                (column, top, tall)
+            }).collect();
+            let space = row(ui, area, ends.into_iter().fold(0.0, f32::max));
+            for (i, (block, (column, top, tall))) in self.specs.iter().zip(places).enumerate() {
+                let rect = Rect::from_min_size(space.min + vec2((wide + GAP) * column as f32, top), vec2(wide, tall));
+                if ui.is_rect_visible(rect) {
+                    ui.scope(|ui| {
+                        let drop = kit::arrive(ui, opened, i);
+                        spec_tile(ui, rect.translate(vec2(0.0, drop)), block, true);
+                    });
+                }
+            }
+        });
+        let again = if self.reading_specs { "Reading" } else { "Read again" };
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), (again, Look::Glass, !self.reading_specs), ("Copy", Look::Primary, known)]);
+        if clicked[2] {
+            ui.ctx().copy_text(specs::text(&self.specs));
+            self.say("Copied");
+        } else if clicked[1] {
+            self.read_specs();
+        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+            self.go(View::Commands);
+        }
+    }
+
     // ───────────────────────────────────────────────────────── maintenance
 
     pub(super) fn maintenance_page(&mut self, ui: &mut Ui, area: Area) {
         self.tabs(ui, area);
         let opened = self.opened;
         scroll(ui, area, "maintenance", TOP, area.full.bottom() - MARGIN + 8.0, |ui| {
-            for part in 0..4 {
+            for part in 0..5 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
                     match part {
                         0 => self.antivirus_part(ui, area, drop),
                         1 => self.integrity_part(ui, area, drop),
                         2 => self.shop_part(ui, area, drop),
+                        3 => self.records_part(ui, area, drop),
                         _ => self.update_part(ui, area, drop),
                     }
                 });
@@ -722,6 +786,17 @@ impl App {
         }
     }
 
+    fn records_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
+        let file = stats::file(&self.folders);
+        let some = self.records > 0;
+        let text = if some { format!("{} on record. They stay on this drive", plural(self.records, "install")) } else { "No installs on record yet".to_owned() };
+        let mut part = Part::new(ui, area, drop, "Install data", &text, None, 0.0, some as usize);
+        if some && part.button(ui, "Show file", Look::Glass, true) {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+        }
+    }
+
     fn update_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
         let update = self.update.clone();
         let (text, why, label, look, enabled) = match &update {
@@ -752,10 +827,11 @@ impl App {
 
     pub(super) fn run_page(&mut self, ui: &mut Ui, area: Area) {
         let Some(queue) = &self.queue else { return self.go(View::Apps) };
+        let slowness = self.pc.slowness();
         let run = queue.run.lock().unwrap();
         let (good, items, over, restart) = (run.good(), run.items.clone(), run.over, run.restart);
         let took = if over { run.took } else { run.started.map_or(Duration::ZERO, |s| s.elapsed()) };
-        let left = if over { 0.0 } else { eta::left(&run, self.limit) };
+        let left = if over { 0.0 } else { eta::left(&run, self.pc.limit(), slowness) };
         let (drive_free, elsewhere) = (run.drive_free, run.log_elsewhere.clone());
         drop(run);
         let skipping = queue.skipping();
@@ -785,7 +861,7 @@ impl App {
             under.push(match (over, cancelling) {
                 (true, _) => format!("Took {}", clock(took)),
                 (_, true) => format!("{} so far, cancelling", clock(took)),
-                _ => format!("{} so far, {}", clock(took), eta::left_text(left)),
+                _ => format!("{} so far, {} left", clock(took), eta::text(left)),
             });
         }
         if over && restart {
@@ -826,7 +902,7 @@ impl App {
                 let item = &items[i];
                 let space = ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, place);
-                    match run_row(ui, area, i, item, drop, self.limit, &self.icons, &mut self.opened_row) {
+                    match run_row(ui, area, i, item, drop, slowness, &self.icons, &mut self.opened_row) {
                         Some(Wish::Cancel) => cancel = Some(i),
                         Some(Wish::Copied) => copied = true,
                         None => {}
@@ -893,6 +969,61 @@ impl App {
     }
 }
 
+/// One part of the PC. Returns how tall it is, and only draws it when `draw` is set.
+fn spec_tile(ui: &Ui, rect: Rect, block: &Block, draw: bool) -> f32 {
+    /// Where the values start, so they line up.
+    const VALUES: f32 = 104.0;
+    let (l, r) = (rect.left() + PAD, rect.right() - PAD);
+    if draw {
+        kit::tile(ui, rect, 0.0);
+        let mid = rect.top() + 32.0;
+        kit::part_icon(ui, pos2(l + 16.0, mid), block.glyph);
+        let (x, wide) = (l + 46.0, r - l - 46.0);
+        if block.name.is_empty() {
+            line(ui, pos2(x, mid), Align2::LEFT_CENTER, block.title, body(15.0), TEXT, wide);
+        } else {
+            line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &block.name, body(15.0), TEXT, wide);
+            line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, block.title, body(13.0), DIM, wide);
+        }
+    }
+    let mut y = rect.top() + 64.0;
+    for (i, row) in block.rows.iter().enumerate() {
+        y += match row {
+            Row::Name(name) => {
+                let gap = if i > 0 { 12.0 } else { 0.0 };
+                if draw {
+                    line(ui, pos2(l, y + gap), Align2::LEFT_TOP, name, semi(13.0), TEXT, r - l);
+                }
+                gap + 24.0
+            }
+            Row::Fact(what, value) => {
+                let tall = kit::height(ui, value, body(13.0), r - l - VALUES);
+                if draw {
+                    line(ui, pos2(l, y), Align2::LEFT_TOP, what, body(13.0), DIM, VALUES - 8.0);
+                    kit::words(ui, pos2(l + VALUES, y), value, body(13.0), TEXT, r - l - VALUES);
+                }
+                tall + 7.0
+            }
+            Row::Bar { left, right, share, tight } => {
+                if draw {
+                    let said = line(ui, pos2(r, y + 2.0), Align2::RIGHT_TOP, right, body(13.0), if *tight { DANGER } else { DIM }, (r - l) * 0.7);
+                    line(ui, pos2(l, y + 2.0), Align2::LEFT_TOP, left, body(13.0), TEXT, said.left() - l - 12.0);
+                    kit::dots_in(ui, pos2(l - 1.0, y + 28.0), r - l + 2.0, *share, if *tight { DANGER } else { ACCENT });
+                }
+                42.0
+            }
+            Row::Warning(text) => {
+                let tall = kit::height(ui, text, body(13.0), r - l);
+                if draw {
+                    kit::words(ui, pos2(l, y), text, body(13.0), DANGER, r - l);
+                }
+                tall + 7.0
+            }
+        };
+    }
+    y - rect.top() + if block.rows.is_empty() { 0.0 } else { PAD - 7.0 }
+}
+
 /// One tile of the maintenance page: a title, how it's going, and buttons on the right.
 struct Part {
     /// Right end and middle of the next button.
@@ -937,8 +1068,8 @@ enum Wish {
 }
 
 /// How a running item is doing against the time it usually takes.
-fn progress(item: &Item, since: Instant, limit: usize) -> String {
-    let (so_far, usual) = (since.elapsed(), eta::usual(&item.job, limit));
+fn progress(item: &Item, since: Instant, slowness: f32) -> String {
+    let (so_far, usual) = (since.elapsed(), eta::usual(&item.job, slowness));
     let usual_text = clock(Duration::from_secs_f32(usual.max(1.0)));
     let known = match &item.job {
         Job::App(a) if !a.silent => return clock(so_far),
@@ -955,7 +1086,7 @@ fn progress(item: &Item, since: Instant, limit: usize) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, limit: usize, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
+fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, slowness: f32, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
     let mut wish = None;
     let trouble = item.trouble.as_ref();
     let from_drive = matches!(&item.job, Job::App(a) if a.from_drive) || !item.note.is_empty();
@@ -966,7 +1097,7 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, limit:
         State::Copying(p) if from_drive => format!("Checking, {:.0}%", p * 100.0),
         State::Copying(p) => format!("Copying to this PC, {:.0}%", p * 100.0),
         State::Waiting => "Windows is busy with another install. Trying again every 10 seconds".into(),
-        State::Running(since) => progress(item, *since, limit),
+        State::Running(since) => progress(item, *since, slowness),
         State::Done { sure: false, .. } | State::Failed => trouble.map(|t| t.what.clone()).unwrap_or_default(),
         State::Done { took, .. } => format!("Took {}", clock(*took)),
         State::Skipped => "Cancelled before it started".into(),

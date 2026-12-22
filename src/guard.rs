@@ -4,16 +4,7 @@
 //! first, so if the app is killed the next start on that PC still removes them.
 
 use crate::{book::Folders, shell, trouble::Trouble};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
-};
+use std::{fs, path::PathBuf, time::Duration};
 
 /// Windows sometimes never answers on a PC that was just set up.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -50,13 +41,7 @@ fn power(f: &Folders, script: &str) -> Result<String, Trouble> {
 }
 
 fn power_within(f: &Folders, script: &str, limit: Duration) -> Result<String, Trouble> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let bell = stop.clone();
-    thread::spawn(move || {
-        thread::sleep(limit);
-        bell.store(true, Ordering::Relaxed);
-    });
-    match shell::run(script, &f.work, &stop) {
+    match shell::run_within(script, &f.work, limit) {
         Ok(out) if out.stopped => Err(Trouble::new(
             "Windows Defender didn't answer",
             format!("Windows gave no reply in {} seconds. That's common in the first minutes after Windows was set up or started.", limit.as_secs()),

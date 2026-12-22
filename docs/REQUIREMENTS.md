@@ -17,6 +17,7 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
     apps\          one folder per app
     logs\          one file per run, plus a backup of apps.toml
     shop\          the shop's logo
+    stats\         installs.csv, one line per install
 
 One folder, copied anywhere, on any drive letter.
 
@@ -24,7 +25,7 @@ One folder, copied anywhere, on any drive letter.
 
 1. Tick apps and install them all.
 2. Add, edit and delete apps inside the app. The user supplies every installer file.
-3. Presets such as Home and Office tick a set of apps. One button ticks or unticks the whole list.
+3. Presets such as Home and Office tick a set of apps. One button above the list ticks or unticks all of it.
 4. Silent switches are filled in for installer types the app recognises. Anything else opens its own window.
 5. By default an app is copied to the PC first, then installed. Any app can be set to install straight from the drive. The app also does that by itself when disk space is low.
 6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed.
@@ -39,10 +40,12 @@ One folder, copied anywhere, on any drive letter.
 ## Install queue
 
 1. Inno Setup and NSIS installers, which are known to be safe together, run side by side. MSI, installers that may contain an MSI, and installers that open a window run one at a time.
-2. At most 1 install at a time with 4 GB RAM or a hard disk, 2 with 8 GB, 4 above that.
+2. At most 1 install at a time with 4 GB RAM, a hard disk or eMMC storage, 2 with 8 GB, 4 above that.
 3. If Windows reports another install running (1618), wait and retry.
 4. Success needs a good exit code and the app showing up in Windows' list of installed apps. When that can't be checked, the result says so.
-5. Every app shows its icon, its elapsed time and an estimate from how long it took before, never an invented percentage. The whole run shows the same.
+5. Every app shows its icon, its elapsed time and an estimate, never an invented percentage. The whole run shows the same, and its estimate is there before it starts.
+   - Estimates come from how long each app took before. Those times are kept as what a good PC would need, so a time from a slow laptop doesn't spoil the next estimate.
+   - What this PC needs depends on its processor, memory and the disk Windows is on.
 6. Installers are told not to restart the PC. One "restart needed" notice at the end.
 7. Every install has a Cancel button, and the whole run has one too. Stopping one doesn't lose the rest. If it's an installer that Windows may not undo cleanly, the app asks first.
 
@@ -57,6 +60,19 @@ One folder, copied anywhere, on any drive letter.
 1. PowerShell commands are saved once with a name, then run with a click. There is no live console.
 2. They can be ticked to run after the apps.
 3. The result shows the real exit code and output.
+
+## PC specs
+
+1. The first entry on the Commands page shows what's in the PC: processor, memory, disks, graphics, screen, Windows, make and serial number, battery and network.
+2. It only reads, works without internet, and answers in a few seconds.
+3. What Windows doesn't know is left out. What's wrong is in red: a disk that's nearly full or failing, a missing driver, Windows not activated, a worn battery.
+4. All of it can be copied as text.
+
+## Install data
+
+1. Every install and command adds one line to `stats\installs.csv`: what kind of PC, where the app went, how long it took against the estimate, and how it ended.
+2. It never leaves the drive, and holds no names of people or PCs, no serial numbers and no addresses.
+3. If the drive is gone when a run ends, the lines are written once it's back, as long as the app is still open.
 
 ## Shop details
 

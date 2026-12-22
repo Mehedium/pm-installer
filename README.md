@@ -9,7 +9,7 @@ Windows 10 and 11, 64-bit. One exe, about 7 MB, and nothing to install first.
 | | |
 |---|---|
 | ![The app list](docs/screenshots/apps.png) | ![A run in progress](docs/screenshots/installing.png) |
-| ![A finished run with an error explained](docs/screenshots/finished.png) | ![Editing an app](docs/screenshots/edit.png) |
+| ![A finished run with an error explained](docs/screenshots/finished.png) | ![What is in the PC](docs/screenshots/specs.png) |
 
 ## Start
 
@@ -23,11 +23,12 @@ Windows asks for administrator rights each time, because installers need them. T
 
 - **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
 - **A queue that knows Windows.** Installers that are safe together run side by side, the rest take turns. How many depends on the PC's memory and disk.
-- **Elapsed and estimated time.** Estimates come from how long each app took before. Any install can be cancelled.
+- **Elapsed and estimated time,** shown before you press Install as well. Estimates come from how long each app took before, adjusted to the PC's processor, memory and disk. Any install can be cancelled.
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
 - **Proof that it worked.** An app counts as installed when Windows lists it, not only when its installer says so.
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
 - **PowerShell commands** can be saved and run after the apps.
+- **PC specs** on one page: processor, memory, each disk with its health and free space, graphics, Windows, serial number, battery wear and network. Problems such as a missing driver or a failing disk stand out. Copy puts it all on the clipboard as text.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run.
 
 ## Installers that ask questions
@@ -47,13 +48,23 @@ Fill in the name, phone, website and logo under Maintenance, Shop details. After
 
 Nothing runs in the background. "Try on this PC" shows what a customer gets, and "Remove from this PC" takes all of it away.
 
+## Install data
+
+Every install adds a line to `stats\installs.csv` on the drive, which Excel can open. It holds:
+
+- the PC's make, model, processor, memory, kind of disk and Windows version
+- the app, its installer type and size, and the folder it was installed to
+- the estimate, the real copy and install times, and the result with its exit code
+
+It's there to make estimates and installs better later. It stays on the drive and isn't sent anywhere. Names of people and PCs, serial numbers and network addresses are left out. To start over, delete the file.
+
 ## Antivirus
 
 Antivirus programs sometimes delete installers from the drive or in the middle of a copy. PM Installer can exclude its own `apps` folder and its copy folder from Windows Defender. It asks first, and takes the exclusion out again when it closes, unless you choose to keep it. Files in an excluded folder aren't scanned at all, so only add installers you trust.
 
 ## Updates
 
-It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; `apps`, `apps.toml`, `logs` and `shop` are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
+It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; `apps`, `apps.toml`, `logs`, `shop` and `stats` are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
 
 That check is the only time it goes online. It sends nothing about you or the PC.
 
@@ -64,6 +75,7 @@ That check is the only time it goes online. It sends nothing about you or the PC
     apps\          your installers
     logs\          one file per run
     shop\          your logo, if you added one
+    stats\         a line for every install
 
 To move to another drive, copy the folder.
 
@@ -75,7 +87,7 @@ You need [Rust](https://rustup.rs) with the MSVC tools and a Windows SDK.
 
 `demo.ps1` opens it with dummy data: the installers, antivirus and restart are all pretend. `cargo test --features dev` runs the tests. The rules the app follows are in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
-To release, set the version in `Cargo.toml`, then push a tag such as `v0.2.0`. A workflow tests, builds and publishes it.
+To release, set the version in `Cargo.toml`, then push a tag such as `v0.4.0`. A workflow tests, builds and publishes it.
 
 ## Licence
 

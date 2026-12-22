@@ -26,6 +26,9 @@ pub struct Settings {
     pub main_folder: String,
     /// Look for a new version only when asked.
     pub no_auto_update: bool,
+    /// How fast this drive was last time, in megabytes a second. 0 until it's known.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub drive_speed: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -213,7 +216,7 @@ mod tests {
     fn sample() -> Book {
         let script = "Write-Output 'hi'\nexit 3\n".to_owned();
         Book {
-            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true },
+            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true, drive_speed: 31 },
             shop: Shop { name: "The \"shop\"".into(), phone: "01700-000000".into(), ..Shop::default() },
             apps: vec![App {
                 id: "7-zip".into(),

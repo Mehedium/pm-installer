@@ -2,10 +2,12 @@
 
 use crate::{
     book::{App, Command, Folders},
-    files,
+    eta, files,
     installer::{self, Kind, Verdict},
+    pc::Pc,
     shell,
     shop::{Card, Places},
+    stats::{self, Facts},
     tasks,
     trouble::{Trouble, this_pc},
     win,
@@ -73,11 +75,12 @@ pub struct Item {
     pub note: String,
     /// Copied and checked, waiting for its turn to install.
     pub ready: bool,
+    pub facts: Facts,
 }
 
 impl Item {
     pub fn new(job: Job) -> Item {
-        Item { job, state: State::Queued, stop: Arc::default(), output: String::new(), trouble: None, note: String::new(), ready: false }
+        Item { job, state: State::Queued, stop: Arc::default(), output: String::new(), trouble: None, note: String::new(), ready: false, facts: Facts::default() }
     }
 
     pub fn can_cancel(&self) -> bool {
@@ -110,13 +113,24 @@ pub struct Run {
     pub started: Option<Instant>,
     /// How long all of it took, once it's over.
     pub took: Duration,
-    /// Bytes a second, as measured in this run.
+    /// Bytes a second, as measured in this run, or the last one until then.
     pub copy_speed: f32,
+    /// Bytes read from the drive so far, and the seconds that took.
+    pub copied: (f32, f32),
+    /// How long the estimate said it would take, in seconds.
+    pub expected: f32,
+    /// Lines for the record of installs that couldn't be written yet.
+    pub unsaved: String,
 }
 
 impl Run {
     pub fn good(&self) -> usize {
         self.items.iter().filter(|i| matches!(i.state, State::Done { sure: true, .. })).count()
+    }
+
+    /// Enough was read from the drive to know its speed.
+    pub fn measured(&self) -> bool {
+        self.copied.0 > 8e6
     }
 }
 
@@ -125,13 +139,24 @@ pub struct Queue {
     skip: Arc<AtomicBool>,
 }
 
+/// What a run needs to know besides its jobs.
+#[derive(Clone)]
+pub struct Setup {
+    pub pc: Pc,
+    /// Bytes a second last time, or 0.
+    pub copy_speed: f32,
+    /// Left on this PC once something has been installed.
+    pub card: Option<(Card, Places)>,
+}
+
 impl Queue {
-    /// `card` is left on this PC once something has been installed.
-    pub fn start(jobs: Vec<Job>, folders: Folders, limit: usize, card: Option<(Card, Places)>, wake: impl Fn() + Send + Sync + 'static) -> Queue {
-        let items = jobs.into_iter().map(Item::new).collect();
-        let run = Arc::new(Mutex::new(Run { items, started: Some(Instant::now()), ..Run::default() }));
+    pub fn start(jobs: Vec<Job>, folders: Folders, setup: Setup, wake: impl Fn() + Send + Sync + 'static) -> Queue {
+        let (limit, slowness, copy_speed) = (setup.pc.limit(), setup.pc.slowness(), setup.copy_speed);
+        let expected = eta::before(&jobs, limit, slowness, copy_speed);
+        let items = jobs.into_iter().map(|job| Item { facts: Facts { expected: eta::usual(&job, slowness), ..Facts::default() }, ..Item::new(job) }).collect();
+        let run = Arc::new(Mutex::new(Run { items, started: Some(Instant::now()), copy_speed, expected, ..Run::default() }));
         let skip = Arc::new(AtomicBool::new(false));
-        let shared = Shared { run: run.clone(), skip: skip.clone(), folders, card, wake: Arc::new(wake) };
+        let shared = Shared { run: run.clone(), skip: skip.clone(), folders, setup, wake: Arc::new(wake) };
         thread::spawn(move || shared.work(limit));
         Queue { run, skip }
     }
@@ -177,7 +202,7 @@ struct Shared {
     run: Arc<Mutex<Run>>,
     skip: Arc<AtomicBool>,
     folders: Folders,
-    card: Option<(Card, Places)>,
+    setup: Setup,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -213,6 +238,10 @@ impl Shared {
     fn note(&self, index: usize, note: impl Into<String>) {
         self.run.lock().unwrap().items[index].note = note.into();
         (self.wake)();
+    }
+
+    fn learn(&self, index: usize, fact: impl FnOnce(&mut Facts)) {
+        fact(&mut self.run.lock().unwrap().items[index].facts);
     }
 
     /// Marks it as running, unless it was cancelled in the meantime.
@@ -254,7 +283,7 @@ impl Shared {
         }
 
         let installed = self.run.lock().unwrap().items.iter().any(|i| matches!((&i.job, &i.state), (Job::App(_), State::Done { .. })));
-        let card = self.card.as_ref().filter(|_| installed).map(|(card, places)| card.put(places, &self.folders.work));
+        let card = self.setup.card.as_ref().filter(|_| installed).map(|(card, places)| card.put(places, &self.folders.work));
 
         let _ = files::clear(&self.folders.work);
         let mut run = self.run.lock().unwrap();
@@ -271,6 +300,10 @@ impl Shared {
         }
         run.log_elsewhere = log.save(&self.folders, &format!("{pc} {date} {time}.txt"));
         run.took = run.started.map_or(Duration::ZERO, |s| s.elapsed());
+        let rows = stats::rows(&run, &self.setup.pc, &format!("{date} {}", time.replace('-', ":")));
+        if !rows.is_empty() && stats::add(&self.folders, &rows).is_err() {
+            run.unsaved = rows;
+        }
         run.over = true;
         drop(run);
         win::stay_awake(false);
@@ -427,9 +460,14 @@ impl Shared {
         }
         {
             let mut run = self.run.lock().unwrap();
-            let speed = total as f32 / begun.elapsed().as_secs_f32().max(0.05);
-            run.copy_speed = if run.copy_speed > 0.0 { (run.copy_speed + speed) / 2.0 } else { speed };
+            run.copied.0 += total as f32;
+            run.copied.1 += begun.elapsed().as_secs_f32();
+            // Small files say little about the drive.
+            if run.copy_speed == 0.0 || run.measured() {
+                run.copy_speed = run.copied.0 / run.copied.1.max(0.05);
+            }
             run.items[index].ready = true;
+            (run.items[index].facts.copied, run.items[index].facts.straight) = (begun.elapsed(), from_drive);
         }
         self.set(index, State::Queued);
         let base = if from_drive { &source } else { &target };
@@ -445,6 +483,7 @@ impl Shared {
         }
         let before = installer::installed();
         let result = self.attempt(&ready, &stop, &before, started);
+        self.learn(index, |f| (f.ran, f.beside) = (started.elapsed(), crowded.load(Ordering::Relaxed)));
         let app = ready.app.clone();
         ready.clean();
 
@@ -457,6 +496,7 @@ impl Shared {
         }
         // Some installers add their entry a moment after they exit.
         let mut sure = true;
+        let mut listed_as = app.listed_as.clone();
         self.note(index, "");
         if app.kind != Kind::Msix {
             let patience = Instant::now();
@@ -470,6 +510,7 @@ impl Shared {
                     self.run.lock().unwrap().learned.push((app.id.clone(), name.clone()));
                 }
                 if installer::is_installed(&after, &app.name, &app.listed_as) || (app.listed_as.is_empty() && fresh.is_some()) {
+                    listed_as = fresh.unwrap_or(listed_as);
                     break;
                 }
                 if patience.elapsed() > Duration::from_secs(if app.listed_as.is_empty() { 3 } else { 10 }) {
@@ -496,7 +537,12 @@ impl Shared {
                 thread::sleep(Duration::from_millis(500));
             }
         }
-        self.set(index, State::Done { took: started.elapsed(), sure, restart });
+        let took = started.elapsed();
+        if sure && app.kind != Kind::Msix {
+            let place = installer::place(&app.name, &listed_as);
+            self.learn(index, |f| (f.ran, f.folder, f.version) = (took, place.0, place.1));
+        }
+        self.set(index, State::Done { took, sure, restart });
     }
 
     /// Runs the installer until it's truly over. `Ok(true)` asks for a restart.
@@ -543,6 +589,7 @@ impl Shared {
                 }
                 thread::sleep(Duration::from_millis(300));
             }
+            self.learn(ready.index, |f| f.code = Some(code));
             match installer::verdict(kind, code) {
                 Verdict::Good { restart } => {
                     let _ = fs::remove_file(&log);
@@ -587,6 +634,7 @@ impl Shared {
             Err(e) => self.fail(index, Trouble::io("PowerShell didn't start", &e).path("Working folder", &self.folders.work)),
             Ok(out) => {
                 self.run.lock().unwrap().items[index].output = out.text.clone();
+                self.learn(index, |f| (f.ran, f.code) = (started.elapsed(), Some(out.code)));
                 if out.stopped {
                     self.fail(index, Trouble::new("Cancelled", "You cancelled it while it was running.", "Run it again if it still has to be done. Whatever it changed before that stays changed.").fact("Ran for", clock(started.elapsed())));
                 } else if out.code == 0 {
@@ -692,7 +740,7 @@ mod tests {
         let _clean = Clean(root.clone(), key.clone());
         let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
         let sleep = |s: u32| format!("ping -n {} 127.0.0.1 >nul\r\n", s + 1);
-        let register = |name: &str| format!("reg add \"HKCU\\{key}\\{name}\" /v DisplayName /d \"{name}\" /f >nul\r\n");
+        let register = |name: &str| format!("reg add \"HKCU\\{key}\\{name}\" /v DisplayName /d \"{name}\" /f >nul\r\nreg add \"HKCU\\{key}\\{name}\" /v InstallLocation /d \"C:\\Apps\\{name}\" /f >nul\r\n");
         let app = |name: &str, kind: Kind, body: String, listed_as: &str| {
             let id = crate::book::new_id(name, [].into_iter());
             let text = format!("@echo off\r\n{body}");
@@ -732,7 +780,7 @@ mod tests {
             Job::Command(command("Never", "exit 0")),
         ];
         let started = Instant::now();
-        let queue = Queue::start(jobs, folders.clone(), 4, Some((card(&folders), pretend_pc(&root, &key))), || {});
+        let queue = Queue::start(jobs, folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
         let (mut most, mut most_solo) = (0, 0);
         let run = loop {
             thread::sleep(Duration::from_millis(50));
@@ -787,18 +835,25 @@ mod tests {
             assert!(!t.why.is_empty() && !t.fix.is_empty(), "{} doesn't explain itself: {t:?}", item.job.name());
         }
         assert!(run.items[2].trouble.as_ref().unwrap().detail.contains("Exit code: 1603"));
-        assert!(run.copy_speed > 0.0 && run.took > Duration::from_secs(4) && crate::eta::left(&run, 4) == 0.0);
+        assert!(run.copy_speed > 0.0 && run.took > Duration::from_secs(4) && crate::eta::left(&run, 4, 1.0) == 0.0);
         assert!(run.restart && run.drive_free && run.good() == 7);
         assert!((3..=4).contains(&most), "{most} at once");
         assert_eq!(most_solo, 1, "installers that may use Windows Installer must run alone");
         assert!(run.log_elsewhere.is_none() && !folders.work.exists(), "copies are deleted");
         assert!(run.no_card.is_none() && pretend_pc(&root, &key).used(), "the shop's card is left behind");
+        let record = fs::read_to_string(stats::file(&folders)).unwrap();
+        println!("{record}");
+        assert_eq!(stats::count(&folders), 15, "all but the one that never started");
+        for part in ["Alpha One,NSIS,no,no,0.0,", ",yes,installed,0,,C:\\Apps\\Alpha One 2.1,", "Broken,Unknown type,", "failed,1603,The installer failed,", "Driven,NSIS,no,yes,", "Stuck,NSIS,", "cancelled,,Cancelled,", "Bad,Command,,,,,3.0,"] {
+            assert!(record.contains(part), "no {part}");
+        }
         let log = fs::read_dir(folders.logs()).unwrap().next().unwrap().unwrap().path();
         println!("{}", fs::read_to_string(log).unwrap());
     }
 
-    fn card(folders: &Folders) -> Card {
-        Card::new(&crate::shop::Shop { name: "A shop".into(), ..Default::default() }, folders)
+    fn setup(folders: &Folders, places: Places) -> Setup {
+        let card = Card::new(&crate::shop::Shop { name: "A shop".into(), ..Default::default() }, folders);
+        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, card: Some((card, places)) }
     }
 
     fn pretend_pc(root: &Path, key: &str) -> Places {
@@ -814,7 +869,7 @@ mod tests {
         let script = "exit 0".to_owned();
         let missing = App { id: "missing".into(), name: "Missing".into(), file: "setup.exe".into(), kind: Kind::Nsis, args: String::new(), silent: true, from_drive: false, presets: vec![], listed_as: String::new(), usual: 0, files: vec![files::Record { path: "setup.exe".into(), size: 1, sha256: String::new() }] };
         let command = Command { id: "good".into(), name: "Good".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 };
-        let queue = Queue::start(vec![Job::App(missing), Job::Command(command)], folders.clone(), 4, Some((card(&folders), pretend_pc(&root, &key))), || {});
+        let queue = Queue::start(vec![Job::App(missing), Job::Command(command)], folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
         let started = Instant::now();
         while !queue.run.lock().unwrap().over {
             assert!(started.elapsed() < Duration::from_secs(60), "never finished");

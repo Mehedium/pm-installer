@@ -17,6 +17,7 @@ mod net;
 mod queue;
 mod raster;
 mod shell;
+mod shop;
 mod tasks;
 mod trouble;
 mod ui;
@@ -153,6 +154,7 @@ impl Host {
             let dialog = if demo::on() { dialog.set_directory(demo::downloads()) } else { dialog };
             let path = match ask {
                 ui::Ask::Installer => dialog.add_filter("Installers", &["exe", "msi", "msix", "appx", "msixbundle", "appxbundle", "bat", "cmd"]).pick_file(),
+                ui::Ask::Logo => dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "gif", "ico"]).pick_file(),
                 ui::Ask::MainFolder => dialog.set_title("PM Installer folder on the main PC").set_directory(self.app.main_folder()).pick_folder(),
             };
             if let Some(path) = path {

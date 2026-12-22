@@ -1,12 +1,13 @@
 //! Development only: draws every screen with sample data, without a window, and saves pictures.
 
-use super::{App, Check, Dialog, EditApp, EditCommand, Update, View};
+use super::{App, Check, Dialog, EditApp, EditCommand, EditShop, LOGO, Update, View};
 use crate::{
     Painter, book,
     files::{Record, hash_text},
     guard,
     installer::Kind,
     queue::{Item, Job, Queue, Run, State},
+    shop::{Card, Logo, Shop},
     tasks::{self, Problem},
     trouble::{Trouble, exit_code},
 };
@@ -53,6 +54,32 @@ fn sample(root: &book::Folders) -> book::Book {
             command("Set the time zone", "Set-TimeZone 'Nowhere Standard Time'"),
         ],
         settings: book::Settings::default(),
+        shop: Default::default(),
+    }
+}
+
+/// A list far longer than any window.
+fn lengthen(app: &mut App) {
+    let base = app.book.apps.clone();
+    app.book.apps = (1..=120)
+        .map(|n| {
+            let like = &base[(n - 1) % base.len()];
+            let icon = app.icons.get(&like.id).cloned().flatten();
+            let id = format!("app-{n}");
+            app.icons.insert(id.clone(), icon);
+            book::App { id, name: format!("{} {n}", like.name), ..like.clone() }
+        })
+        .collect();
+}
+
+fn shop() -> Shop {
+    Shop {
+        name: "Your shop".into(),
+        phone: "01700-000000".into(),
+        website: "example.com".into(),
+        address: "12 Example Road".into(),
+        hours: "10 to 8, closed on Fridays".into(),
+        ..Shop::default()
     }
 }
 
@@ -249,12 +276,12 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "26-update-ready", normal, 1.0, None, f, |a| {
         tick(a, &home);
-        a.update = Update::Ready("0.3.0".into());
+        a.update = Update::Ready("0.4.0".into());
     });
     shoot(dir, "27-maintenance-update", normal, 1.0, None, f, |a| {
         a.view = View::Maintenance;
         a.check = Check::Over(vec![]);
-        a.update = Update::Ready("0.3.0".into());
+        a.update = Update::Ready("0.4.0".into());
     });
     shoot(dir, "28-maintenance-failed", normal, 1.0, None, f, |a| {
         a.view = View::Maintenance;
@@ -285,7 +312,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "32-smallest-apps", (760, 560), 1.0, None, f, |a| {
         tick(a, &home);
-        a.update = Update::Ready("0.3.0".into());
+        a.update = Update::Ready("0.4.0".into());
     });
     shoot(dir, "33-smallest-finished", (760, 560), 1.0, None, f, |a| {
         let j = |i: usize| Job::App(a.book.apps[i].clone());
@@ -298,12 +325,60 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         let states = vec![(j(0), done(41, ""), ""), (j(2), ago(12), ""), (j(3), State::Copying(0.43), ""), (j(6), State::Waiting, "")];
         run(a, false, false, states);
     });
+    shoot(dir, "36-many-apps", normal, 1.0, None, f, |a| {
+        lengthen(a);
+        a.ticked.extend(a.book.apps.iter().map(|app| format!("a:{}", app.id)));
+    });
+    let long_run = |a: &mut App, over: bool| {
+        lengthen(a);
+        let states = a.book.apps.iter().enumerate().map(|(i, app)| {
+            let (state, said) = match i {
+                _ if over && i == 70 => (State::Failed, "1603"),
+                _ if over || i < 57 => (done(9 + i as u64 % 40, ""), ""),
+                57 | 58 => (ago(12), ""),
+                59 => (State::Copying(0.43), ""),
+                _ => (State::Queued, ""),
+            };
+            (Job::App(app.clone()), state, said)
+        });
+        let states = states.collect();
+        run(a, over, false, states);
+    };
+    shoot(dir, "37-long-run", normal, 1.0, None, f, |a| long_run(a, false));
+    shoot(dir, "38-long-run-over", normal, 1.0, None, f, |a| long_run(a, true));
+    shoot(dir, "39-maintenance-shop", normal, 1.0, None, f, |a| {
+        a.book.shop = shop();
+        a.view = View::Maintenance;
+    });
+    let edit_shop = |a: &mut App, shop: Shop, logo: bool| {
+        let picture = Path::new(env!("CARGO_MANIFEST_DIR")).join("branding\\ico\\pm-installer-app.ico");
+        let icon = if logo { crate::icons::read(&picture, a.icon_side, &std::env::temp_dir()) } else { None };
+        a.icons.insert(LOGO.into(), icon.map(|i| a.ctx.load_texture("logo", i, egui::TextureOptions::LINEAR)));
+        a.edit_shop = Some(EditShop { shop, logo: None, here: false, busy: false });
+        a.view = View::EditShop;
+    };
+    if std::env::var("PM_INSTALLER_ONLY").is_ok_and(|only| only.split(',').any(|n| n == "card")) {
+        let logo = |file: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("branding").join(file)).unwrap();
+        let logo = Logo { ico: logo("ico\\pm-installer-app.ico"), png: logo("png\\pm-installer-app-1024.png") };
+        std::fs::write(dir.join("logo.png"), &logo.png).unwrap();
+        std::fs::write(dir.join("contact.html"), Card::new(&Shop { email: "hello@example.com".into(), ..shop() }, f).with(Some(logo)).html()).unwrap();
+    }
+    shoot(dir, "40-shop", normal, 1.0, None, f, |a| edit_shop(a, shop(), true));
+    shoot(dir, "41-shop-empty", normal, 1.0, None, f, |a| edit_shop(a, Shop::default(), false));
+    shoot(dir, "42-smallest-shop", (760, 560), 1.0, None, f, |a| {
+        edit_shop(a, shop(), true);
+        a.edit_shop.as_mut().unwrap().here = true;
+    });
+    shoot(dir, "43-smallest-maintenance", (760, 560), 1.0, None, f, |a| {
+        a.book.shop = shop();
+        a.view = View::Maintenance;
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Modifiers, PointerButton};
+    use egui::{Key, Modifiers, PointerButton};
 
     /// A mouse for an app with no window.
     struct Hand(Context, f64);
@@ -322,6 +397,18 @@ mod tests {
             }
             for pressed in [true, false] {
                 self.frame(app, Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+        }
+
+        fn press(&mut self, app: &mut App, key: Key) {
+            self.frame(app, Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            self.wait(app);
+        }
+
+        /// Long enough for anything that moves to arrive.
+        fn wait(&mut self, app: &mut App) {
+            for _ in 0..30 {
+                self.frame(app, Event::PointerGone);
             }
         }
 
@@ -375,5 +462,134 @@ mod tests {
         hand.click(&mut app, 108.0, 632.0);
         hand.answer(&mut app, right);
         assert!(stopping(&app)[3], "Cancel all");
+    }
+
+    fn long_app(name: &str) -> (App, Hand, PathBuf) {
+        let base = std::env::temp_dir().join(format!("pm installer {name}-{}", std::process::id()));
+        let folders = book::Folders { root: base.join("drive"), work: base.join("work") };
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, folders.clone());
+        app.book = sample(&folders);
+        lengthen(&mut app);
+        (app, Hand(ctx, 0.0), base)
+    }
+
+    /// The tile at the bottom left of a list, and the middle of the bottom row of buttons.
+    const LAST: (f32, f32) = (200.0, 560.0);
+    const ALL: (f32, f32) = (500.0, 632.0);
+
+    #[test]
+    fn long_lists_can_be_reached_to_the_end() {
+        let (mut app, mut hand, _) = long_app("long list");
+        let tick = |app: &App| app.ticked.iter().cloned().collect::<Vec<_>>();
+        hand.wait(&mut app);
+        hand.press(&mut app, Key::End);
+        hand.click(&mut app, LAST.0, LAST.1);
+        assert_eq!(tick(&app), ["a:app-119"]);
+
+        // Editing an app and coming back doesn't lose the place.
+        app.edit_app = Some(EditApp { app: app.book.apps[118].clone(), new: false, source: None, whole_folder: false, preset: String::new(), storing: None, stop: Arc::default() });
+        app.go(View::EditApp);
+        hand.wait(&mut app);
+        hand.press(&mut app, Key::Escape);
+        assert_eq!(app.view, View::Apps);
+        hand.click(&mut app, LAST.0, LAST.1);
+        assert!(app.ticked.is_empty(), "the same tile is still there");
+
+        // A question in front keeps the page still.
+        app.dialog = Some(Dialog::DeleteApp("app-1".into()));
+        hand.press(&mut app, Key::Home);
+        assert!(app.dialog.is_some());
+        app.dialog = None;
+        hand.wait(&mut app);
+        hand.click(&mut app, LAST.0, LAST.1);
+        assert_eq!(tick(&app), ["a:app-119"]);
+        hand.press(&mut app, Key::PageUp);
+        hand.click(&mut app, LAST.0, LAST.1);
+        assert!(!app.ticked.contains("a:app-117") && app.ticked.len() == 2, "a page further up: {:?}", app.ticked);
+    }
+
+    #[test]
+    fn select_all_and_unselect_all() {
+        let (mut app, mut hand, _) = long_app("select all");
+        app.ticked.insert("c:show-file-extensions".into());
+        app.ticked.insert("a:app-7".into());
+        hand.wait(&mut app);
+        hand.click(&mut app, ALL.0, ALL.1);
+        assert_eq!(app.ticked.len(), 121, "every app, and the command from before");
+        hand.click(&mut app, ALL.0, ALL.1);
+        assert_eq!(app.ticked.iter().collect::<Vec<_>>(), ["c:show-file-extensions"], "only this list is cleared");
+        app.go(View::Commands);
+        hand.wait(&mut app);
+        hand.click(&mut app, ALL.0, ALL.1);
+        assert_eq!(app.ticked.len(), app.book.commands.len());
+    }
+
+    #[test]
+    fn shop_details_are_typed_and_saved() {
+        let (mut app, mut hand, base) = long_app("shop page");
+        app.open_shop();
+        hand.wait(&mut app);
+        let (save, cancel) = (892.0, 108.0);
+        hand.click(&mut app, save, ALL.1);
+        assert_eq!(app.view, View::EditShop, "it needs a name first");
+        hand.click(&mut app, 200.0, 218.0);
+        hand.frame(&mut app, Event::Text("A shop".into()));
+        app.edit_shop.as_mut().unwrap().logo = Some(Logo { ico: vec![1], png: vec![2] });
+
+        // A drive that can't be written to loses nothing.
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        std::fs::write(base.join("drive\\shop"), "in the way").unwrap();
+        hand.click(&mut app, save, ALL.1);
+        assert!(app.view == View::EditShop && app.edit_shop.as_ref().unwrap().logo.is_some());
+        app.troubles.clear();
+        app.dialog = None;
+        std::fs::remove_file(base.join("drive\\shop")).unwrap();
+        hand.click(&mut app, save, ALL.1);
+        assert_eq!(app.view, View::Maintenance);
+        assert_eq!(std::fs::read(base.join("drive\\shop\\logo.png")).unwrap(), [2]);
+        let (saved, trouble) = book::Book::load(&app.folders);
+        assert!(trouble.is_none() && saved.shop == Shop { name: "A shop".into(), ..Shop::default() });
+
+        app.open_shop();
+        hand.wait(&mut app);
+        hand.click(&mut app, 200.0, 218.0);
+        hand.frame(&mut app, Event::Text(" typed by mistake".into()));
+        hand.click(&mut app, cancel, ALL.1);
+        assert_eq!((app.view, app.book.shop.name.as_str()), (View::Maintenance, "A shop"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_long_run_stays_with_what_is_going_on() {
+        let (mut app, mut hand, base) = long_app("long run");
+        let items = app.book.apps.iter().map(|a| Item::new(Job::App(book::App { kind: Kind::Nsis, ..a.clone() }))).collect();
+        app.queue = Some(Queue::pretend(Run { items, started: Some(Instant::now()), ..Run::default() }));
+        app.settled = false;
+        app.view = View::Run;
+        let set = |app: &App, i: usize, state: State| app.queue.as_ref().unwrap().run.lock().unwrap().items[i].state = state;
+        let done = || State::Done { took: Duration::from_secs(4), sure: true, restart: false };
+        let (button, middle, first) = (902.0, 341.0, 122.0);
+
+        for row in [80, 81] {
+            (0..row).for_each(|i| set(&app, i, done()));
+            set(&app, row, State::Running(Instant::now()));
+            hand.wait(&mut app);
+            hand.click(&mut app, button, middle);
+            assert!(app.queue.as_ref().unwrap().run.lock().unwrap().items[row].cancelling(), "row {row} is in the middle");
+        }
+
+        // When it's over, the one that failed is on top with its details open.
+        {
+            let mut run = app.queue.as_ref().unwrap().run.lock().unwrap();
+            run.items.iter_mut().for_each(|i| i.state = done());
+            (run.items[90].state, run.items[90].trouble) = (State::Failed, Some(exit_code(Kind::Nsis, 1).fact("Exit code", 1)));
+            run.over = true;
+        }
+        hand.wait(&mut app);
+        assert_eq!(app.opened_row, Some(90));
+        hand.click(&mut app, button, first);
+        assert_eq!(app.opened_row, None, "its button is at the top of the page");
+        let _ = std::fs::remove_dir_all(base);
     }
 }

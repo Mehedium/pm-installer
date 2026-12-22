@@ -93,11 +93,17 @@ pub fn install(ctx: &Context) {
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
             w.fg_stroke.color = TEXT;
         }
-        v.widgets.inactive.bg_fill = glass(0.2);
-        v.widgets.hovered.bg_fill = glass(0.3);
-        v.widgets.active.bg_fill = glass(0.4);
+        // Scroll bars.
+        v.widgets.inactive.bg_fill = glass(0.4);
+        v.widgets.hovered.bg_fill = glass(0.55);
+        v.widgets.active.bg_fill = glass(0.7);
         s.spacing.scroll = egui::style::ScrollStyle::floating();
         s.spacing.scroll.fade.strength = 0.0;
+        // Always in sight when there's more than fits, and wider under the mouse.
+        s.spacing.scroll.floating_width = 4.0;
+        s.spacing.scroll.dormant_handle_opacity = 1.0;
+        s.spacing.scroll.active_handle_opacity = 1.0;
+        s.spacing.scroll.handle_min_length = 40.0;
         s.spacing.scroll.foreground_color = false;
         s.spacing.item_spacing = Vec2::ZERO;
         s.interaction.selectable_labels = false;

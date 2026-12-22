@@ -1,6 +1,6 @@
 //! `apps.toml`: the list of apps and commands, and the folders beside the exe.
 
-use crate::{files, installer::Kind, trouble::Trouble};
+use crate::{files, installer::Kind, shop::Shop, trouble::Trouble};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -12,6 +12,7 @@ use std::{
 #[serde(default)]
 pub struct Book {
     pub settings: Settings,
+    pub shop: Shop,
     #[serde(rename = "app")]
     pub apps: Vec<App>,
     #[serde(rename = "command")]
@@ -213,6 +214,7 @@ mod tests {
         let script = "Write-Output 'hi'\nexit 3\n".to_owned();
         Book {
             settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true },
+            shop: Shop { name: "The \"shop\"".into(), phone: "01700-000000".into(), ..Shop::default() },
             apps: vec![App {
                 id: "7-zip".into(),
                 name: "7-Zip".into(),

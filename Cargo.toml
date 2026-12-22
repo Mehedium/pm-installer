@@ -1,6 +1,6 @@
 [package]
 name = "pm-installer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Installs a list of apps from a flash drive on a fresh Windows PC"
 repository = "https://github.com/Mehedium/pm-installer"

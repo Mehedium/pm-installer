@@ -4,7 +4,9 @@ use crate::{
     book::{App, Command, Folders},
     files,
     installer::{self, Kind, Verdict},
-    shell, tasks,
+    shell,
+    shop::{Card, Places},
+    tasks,
     trouble::{Trouble, this_pc},
     win,
 };
@@ -103,6 +105,8 @@ pub struct Run {
     pub learned: Vec<(String, String)>,
     /// Where the log ended up, if not on the drive.
     pub log_elsewhere: Option<PathBuf>,
+    /// Why the shop's details couldn't be left on this PC.
+    pub no_card: Option<Trouble>,
     pub started: Option<Instant>,
     /// How long all of it took, once it's over.
     pub took: Duration,
@@ -122,11 +126,12 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn start(jobs: Vec<Job>, folders: Folders, limit: usize, wake: impl Fn() + Send + Sync + 'static) -> Queue {
+    /// `card` is left on this PC once something has been installed.
+    pub fn start(jobs: Vec<Job>, folders: Folders, limit: usize, card: Option<(Card, Places)>, wake: impl Fn() + Send + Sync + 'static) -> Queue {
         let items = jobs.into_iter().map(Item::new).collect();
         let run = Arc::new(Mutex::new(Run { items, started: Some(Instant::now()), ..Run::default() }));
         let skip = Arc::new(AtomicBool::new(false));
-        let shared = Shared { run: run.clone(), skip: skip.clone(), folders, wake: Arc::new(wake) };
+        let shared = Shared { run: run.clone(), skip: skip.clone(), folders, card, wake: Arc::new(wake) };
         thread::spawn(move || shared.work(limit));
         Queue { run, skip }
     }
@@ -172,6 +177,7 @@ struct Shared {
     run: Arc<Mutex<Run>>,
     skip: Arc<AtomicBool>,
     folders: Folders,
+    card: Option<(Card, Places)>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -247,10 +253,21 @@ impl Shared {
             self.run_command(index, command);
         }
 
+        let installed = self.run.lock().unwrap().items.iter().any(|i| matches!((&i.job, &i.state), (Job::App(_), State::Done { .. })));
+        let card = self.card.as_ref().filter(|_| installed).map(|(card, places)| card.put(places, &self.folders.work));
+
         let _ = files::clear(&self.folders.work);
         let mut run = self.run.lock().unwrap();
         for item in &run.items {
             log.add(item);
+        }
+        match card {
+            Some(Ok(())) => log.0.push("Shop details: left on this PC".into()),
+            Some(Err(trouble)) => {
+                log.0.extend(trouble.text().lines().map(str::to_owned));
+                run.no_card = Some(trouble);
+            }
+            None => {}
         }
         run.log_elsewhere = log.save(&self.folders, &format!("{pc} {date} {time}.txt"));
         run.took = run.started.map_or(Duration::ZERO, |s| s.elapsed());
@@ -715,7 +732,7 @@ mod tests {
             Job::Command(command("Never", "exit 0")),
         ];
         let started = Instant::now();
-        let queue = Queue::start(jobs, folders.clone(), 4, || {});
+        let queue = Queue::start(jobs, folders.clone(), 4, Some((card(&folders), pretend_pc(&root, &key))), || {});
         let (mut most, mut most_solo) = (0, 0);
         let run = loop {
             thread::sleep(Duration::from_millis(50));
@@ -775,8 +792,37 @@ mod tests {
         assert!((3..=4).contains(&most), "{most} at once");
         assert_eq!(most_solo, 1, "installers that may use Windows Installer must run alone");
         assert!(run.log_elsewhere.is_none() && !folders.work.exists(), "copies are deleted");
+        assert!(run.no_card.is_none() && pretend_pc(&root, &key).used(), "the shop's card is left behind");
         let log = fs::read_dir(folders.logs()).unwrap().next().unwrap().unwrap().path();
         println!("{}", fs::read_to_string(log).unwrap());
+    }
+
+    fn card(folders: &Folders) -> Card {
+        Card::new(&crate::shop::Shop { name: "A shop".into(), ..Default::default() }, folders)
+    }
+
+    fn pretend_pc(root: &Path, key: &str) -> Places {
+        Places::pretend(&root.join("this pc"), &format!("{key} shop"))
+    }
+
+    #[test]
+    fn no_card_when_nothing_was_installed() {
+        let key = format!("Software\\PM Installer Test nothing-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("pm installer nothing-{}", std::process::id()));
+        let _clean = Clean(root.clone(), key.clone());
+        let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
+        let script = "exit 0".to_owned();
+        let missing = App { id: "missing".into(), name: "Missing".into(), file: "setup.exe".into(), kind: Kind::Nsis, args: String::new(), silent: true, from_drive: false, presets: vec![], listed_as: String::new(), usual: 0, files: vec![files::Record { path: "setup.exe".into(), size: 1, sha256: String::new() }] };
+        let command = Command { id: "good".into(), name: "Good".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 };
+        let queue = Queue::start(vec![Job::App(missing), Job::Command(command)], folders.clone(), 4, Some((card(&folders), pretend_pc(&root, &key))), || {});
+        let started = Instant::now();
+        while !queue.run.lock().unwrap().over {
+            assert!(started.elapsed() < Duration::from_secs(60), "never finished");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let run = queue.run.lock().unwrap();
+        assert!(run.items[0].state == State::Failed && matches!(run.items[1].state, State::Done { .. }));
+        assert!(run.no_card.is_none() && !pretend_pc(&root, &key).used());
     }
 
     /// Leaves nothing behind, even when the test fails.
@@ -785,7 +831,9 @@ mod tests {
     impl Drop for Clean {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
-            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.1);
+            for key in [self.1.clone(), format!("{} shop", self.1)] {
+                let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(key);
+            }
         }
     }
 }

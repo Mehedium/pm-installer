@@ -1,7 +1,7 @@
 //! The screens. Everything spans the whole window, and the button that does it is on the right.
 
 use super::{
-    App, Area, Ask, Check, Dialog, EditApp, EditCommand, MARGIN, PICKED, Update, View, key,
+    App, Area, Ask, Check, Dialog, EditApp, EditCommand, LOGO, MARGIN, PICKED, Update, View, key,
     kit::{self, ACCENT, DANGER, DIM, FAINT, Look, TEXT, body, line, mono, semi},
 };
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
     trouble::Trouble,
     update,
 };
-use egui::{Align2, Id, Pos2, Rect, Sense, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Align, Align2, Id, Key, Pos2, Rect, Sense, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2};
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::Ordering},
@@ -36,7 +36,23 @@ fn scroll(ui: &mut Ui, area: Area, name: &str, top: f32, bottom: f32, add: impl 
     let rect = Rect::from_min_max(pos2(area.left - 4.0, top), pos2(area.right + MARGIN - 6.0, bottom));
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    egui::ScrollArea::vertical().id_salt(name).auto_shrink(false).show(&mut child, add);
+    egui::ScrollArea::vertical().id_salt(name).auto_shrink(false).show(&mut child, |ui| {
+        add(ui);
+        if ui.ctx().text_edit_focused() {
+            return;
+        }
+        // Page Up, Page Down, Home and End, for lists too long for the wheel.
+        let page = (bottom - top - 60.0).max(60.0);
+        let pressed = |key| ui.input(|i| i.key_pressed(key));
+        let all = ui.min_rect();
+        if pressed(Key::Home) {
+            ui.scroll_to_rect(Rect::from_min_size(all.min, Vec2::ZERO), Some(Align::Min));
+        } else if pressed(Key::End) {
+            ui.scroll_to_rect(Rect::from_min_size(all.left_bottom(), Vec2::ZERO), Some(Align::Max));
+        } else if pressed(Key::PageDown) || pressed(Key::PageUp) {
+            ui.scroll_with_delta(vec2(0.0, if pressed(Key::PageUp) { page } else { -page }));
+        }
+    });
 }
 
 /// The next `height` of a scrolling area, exactly as wide as the page.
@@ -125,8 +141,9 @@ impl App {
         }
     }
 
-    /// The bottom row of the two lists: add one on the left, install on the right.
-    fn list_buttons(&mut self, ui: &Ui, area: Area, add: &str, empty: bool) -> bool {
+    /// The bottom row of the two lists: add one on the left, install on the right, and tick all
+    /// of this list, `ids`, in between.
+    fn list_buttons(&mut self, ui: &Ui, area: Area, add: &str, ids: Vec<String>, empty: bool) -> bool {
         if empty {
             return kit::spread(ui, area.left, area.right, area.foot, &[(add, Look::Primary, true)])[0];
         }
@@ -140,9 +157,22 @@ impl App {
             (0, c) => format!("Run {}", plural(c, "command")),
             (a, c) => format!("Install {a}, run {c}"),
         };
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(add, Look::Glass, true), (&text, Look::Primary, !jobs.is_empty() && !waiting)]);
-        if clicked[1] {
+        let every = ids.iter().all(|id| self.ticked.contains(id));
+        let mut all = vec![(add, Look::Glass, true)];
+        if !ids.is_empty() {
+            all.push((if every { "Unselect all" } else { "Select all" }, Look::Glass, !waiting));
+        }
+        all.push((&text, Look::Primary, !jobs.is_empty() && !waiting));
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &all);
+        if clicked[clicked.len() - 1] {
+            self.testing = false;
             self.install(jobs);
+        } else if !ids.is_empty() && clicked[1] {
+            if every {
+                self.ticked.retain(|t| !ids.contains(t));
+            } else {
+                self.ticked.extend(ids);
+            }
         }
         clicked[0]
     }
@@ -187,7 +217,7 @@ impl App {
         if let Some(app) = open {
             return self.open_app(app, false);
         }
-        if self.list_buttons(ui, area, "Add app", self.book.apps.is_empty()) {
+        if self.list_buttons(ui, area, "Add app", self.book.apps.iter().map(|a| format!("a:{}", a.id)).collect(), self.book.apps.is_empty()) {
             let app = book::App {
                 id: String::new(),
                 name: String::new(),
@@ -339,7 +369,7 @@ impl App {
         };
         if keep || test {
             self.save_app(test);
-        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.edit_app = None;
             self.go(View::Apps);
         } else if delete {
@@ -384,6 +414,7 @@ impl App {
             // Forgetting the name makes the run find it again.
             app.listed_as.clear();
             self.view = View::Apps;
+            self.testing = true;
             self.install(vec![Job::App(app)]);
         } else {
             self.go(View::Apps);
@@ -428,7 +459,7 @@ impl App {
         if let Some(command) = run {
             return self.install(vec![Job::Command(command)]);
         }
-        if self.list_buttons(ui, area, "Add command", empty && self.ticked.is_empty()) {
+        if self.list_buttons(ui, area, "Add command", self.book.commands.iter().map(|c| format!("c:{}", c.id)).collect(), empty && self.ticked.is_empty()) {
             let command = book::Command { id: String::new(), name: String::new(), script: String::new(), presets: Vec::new(), sha256: String::new(), usual: 0 };
             self.edit_command = Some(EditCommand { command, new: true, preset: String::new() });
             self.go(View::EditCommand);
@@ -476,7 +507,7 @@ impl App {
             }
             self.save();
             self.go(View::Commands);
-        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.edit_command = None;
             self.go(View::Commands);
         } else if delete {
@@ -490,12 +521,13 @@ impl App {
         self.tabs(ui, area);
         let opened = self.opened;
         scroll(ui, area, "maintenance", TOP, area.full.bottom() - MARGIN + 8.0, |ui| {
-            for part in 0..3 {
+            for part in 0..4 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
                     match part {
                         0 => self.antivirus_part(ui, area, drop),
                         1 => self.integrity_part(ui, area, drop),
+                        2 => self.shop_part(ui, area, drop),
                         _ => self.update_part(ui, area, drop),
                     }
                 });
@@ -618,6 +650,78 @@ impl App {
         }
     }
 
+    fn shop_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
+        let shop = &self.book.shop;
+        let empty = shop.is_empty();
+        let text = if empty { "Not filled in".to_owned() } else { [&shop.name, &shop.phone, &shop.website].into_iter().filter(|t| !t.is_empty()).map(String::as_str).collect::<Vec<_>>().join(", ") };
+        let mut part = Part::new(ui, area, drop, "Shop details", &text, None, if empty { 0.0 } else { 44.0 }, 1);
+        if part.button(ui, if empty { "Fill in" } else { "Edit" }, Look::Glass, true) {
+            self.open_shop();
+        }
+        if !empty {
+            const LEAVE: &str = "Leave them on each PC after an install";
+            let y = part.more + 14.0;
+            line(ui, pos2(area.left + PAD + 4.0, y), Align2::LEFT_CENTER, LEAVE, body(14.0), TEXT, 400.0);
+            if kit::switch(ui, pos2(area.right - PAD, y), LEAVE, !self.book.shop.paused).clicked() {
+                self.book.shop.paused ^= true;
+                self.save();
+            }
+        }
+    }
+
+    pub(super) fn edit_shop_page(&mut self, ui: &mut Ui, area: Area) {
+        let Some(edit) = &mut self.edit_shop else { return self.go(View::Maintenance) };
+        heading(ui, area, "Shop details");
+        let opened = self.opened;
+        let (l, r) = (area.left, area.right);
+        let half = (r - l - 20.0) / 2.0;
+        let picture = self.icons.get(LOGO);
+        let mut pick = false;
+        scroll(ui, area, "edit-shop", TOP, area.foot - 12.0, |ui| {
+            ui.scope(|ui| {
+                let drop = kit::arrive(ui, opened, 0);
+                let space = row(ui, area, 84.0 + 3.0 * BLOCK).translate(vec2(0.0, drop));
+                kit::tile(ui, Rect::from_min_size(space.min, vec2(space.width(), 64.0)), 0.0);
+                let mid = space.top() + 32.0;
+                // One that isn't read yet counts too.
+                let have = !matches!(picture, Some(None));
+                let b = small(ui, pos2(r - PAD, mid), if have { "Replace" } else { "Choose file" }, Look::Glass, !edit.busy);
+                pick = b.clicked();
+                if have {
+                    kit::icon(ui, pos2(l + PAD + 16.0, mid), picture, "");
+                }
+                let x = l + PAD + if have { 46.0 } else { 0.0 };
+                line(ui, pos2(x, mid), Align2::LEFT_CENTER, if have { "Logo" } else { "No logo chosen" }, body(15.0), if have { TEXT } else { DIM }, b.rect.left() - x - 16.0);
+
+                let shop = &mut edit.shop;
+                let fields = [("Name", &mut shop.name), ("Phone", &mut shop.phone), ("Website", &mut shop.website), ("Email", &mut shop.email), ("Address", &mut shop.address), ("Opening hours", &mut shop.hours)];
+                for (i, (name, value)) in fields.into_iter().enumerate() {
+                    let left = if i % 2 == 0 { l } else { r - half };
+                    let y = space.top() + 84.0 + BLOCK * (i / 2) as f32;
+                    kit::label(ui, pos2(left, y), name);
+                    kit::field(ui, Rect::from_min_size(pos2(left, y + 22.0), vec2(half, kit::FIELD_H)), name, value, "", body(15.0));
+                }
+            });
+        });
+        let ready = !edit.shop.is_empty() && !edit.busy;
+        let here = edit.here;
+        let clicked = kit::spread(ui, l, r, area.foot, &[("Cancel", Look::Glass, true), (if here { "Remove from this PC" } else { "Try on this PC" }, Look::Glass, if here { !edit.busy } else { ready }), ("Save", Look::Primary, ready)]);
+        if pick {
+            self.asks.push(Ask::Logo);
+        }
+        if clicked[2] {
+            if self.save_shop() {
+                self.edit_shop = None;
+                self.go(View::Maintenance);
+            }
+        } else if clicked[1] {
+            self.try_shop(!here);
+        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+            self.edit_shop = None;
+            self.go(View::Maintenance);
+        }
+    }
+
     fn update_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
         let update = self.update.clone();
         let (text, why, label, look, enabled) = match &update {
@@ -702,18 +806,40 @@ impl App {
         let opened = self.opened;
         let mut cancel = None;
         let mut copied = false;
+        // In the end, whatever needs attention comes first.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        if over {
+            order.sort_by_key(|i| items[*i].trouble.is_none());
+        }
+        // A long list keeps the install that's going on in view. It only moves when the next one
+        // starts, and not while someone reads an error.
+        let going = |s: fn(&State) -> bool| items.iter().position(|i| s(&i.state));
+        let target = match self.opened_row {
+            Some(row) => Some(row),
+            None if over => None,
+            None => going(|s| matches!(s, State::Running(_) | State::Waiting)).or_else(|| going(|s| matches!(s, State::Copying(_)))),
+        };
+        let follow = target.filter(|t| self.followed != Some((over, *t)));
+        let reading = self.opened_row.is_some();
         scroll(ui, area, "run", TOP, area.foot - 12.0, |ui| {
-            for (i, item) in items.iter().enumerate() {
-                ui.scope(|ui| {
-                    let drop = kit::arrive(ui, opened, i);
+            for (place, i) in order.into_iter().enumerate() {
+                let item = &items[i];
+                let space = ui.scope(|ui| {
+                    let drop = kit::arrive(ui, opened, place);
                     match run_row(ui, area, i, item, drop, self.limit, &self.icons, &mut self.opened_row) {
                         Some(Wish::Cancel) => cancel = Some(i),
                         Some(Wish::Copied) => copied = true,
                         None => {}
                     }
                 });
+                if follow == Some(i) {
+                    ui.scroll_to_rect(space.response.rect, if reading { None } else { Some(Align::Center) });
+                }
             }
         });
+        if let Some(row) = follow {
+            self.followed = Some((over, row));
+        }
         if copied {
             self.say("Copied");
         }

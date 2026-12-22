@@ -7,6 +7,7 @@ use crate::{
     book::{App, Book, Command, Folders, Settings, new_id},
     files,
     installer::Kind,
+    shop::Shop,
 };
 use std::{
     env, fs, io,
@@ -170,18 +171,27 @@ pub fn set_up() -> io::Result<()> {
         sha256: files::hash_text(script),
         usual: 0,
     };
+    let shop = Shop {
+        name: "Your shop".into(),
+        phone: "01700-000000".into(),
+        website: "example.com".into(),
+        address: "12 Example Road".into(),
+        hours: "10 to 8, closed on Fridays".into(),
+        ..Shop::default()
+    };
     let commands = vec![
         command("Show the Windows version", "(Get-CimInstance Win32_OperatingSystem).Caption", &["Home", "Office"]),
         command("Show free disk space", "Get-PSDrive C | Format-List Used, Free", &[]),
         command("Command that fails", "Get-Item 'C:\\no such file'", &["Problems"]),
     ];
-    Book { settings: Settings { main_folder: main.to_string_lossy().into_owned(), ..Settings::default() }, apps, commands }.save(&folders)?;
+    Book { settings: Settings { main_folder: main.to_string_lossy().into_owned(), ..Settings::default() }, shop, apps, commands }.save(&folders)?;
     installer(&downloads().join("Paint Tool setup.exe"), 12)?;
     register("VLC media player");
     unsafe {
         env::set_var("PM_INSTALLER_ROOT", &folders.root);
         env::set_var("PM_INSTALLER_WORK", &folders.work);
         env::set_var("PM_INSTALLER_UNINSTALL_KEY", KEY);
+        env::set_var("PM_INSTALLER_PC", place().join("this PC"));
     }
     Ok(())
 }
@@ -193,4 +203,5 @@ pub fn clear() {
     }
     let _ = fs::remove_file(place().join("excluded"));
     let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(KEY);
+    let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(format!("{KEY} PC"));
 }

@@ -16,6 +16,7 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
     apps.toml      the list of apps and commands
     apps\          one folder per app
     logs\          one file per run, plus a backup of apps.toml
+    shop\          the shop's logo
 
 One folder, copied anywhere, on any drive letter.
 
@@ -23,10 +24,17 @@ One folder, copied anywhere, on any drive letter.
 
 1. Tick apps and install them all.
 2. Add, edit and delete apps inside the app. The user supplies every installer file.
-3. Presets such as Home and Office tick a set of apps.
+3. Presets such as Home and Office tick a set of apps. One button ticks or unticks the whole list.
 4. Silent switches are filled in for installer types the app recognises. Anything else opens its own window.
 5. By default an app is copied to the PC first, then installed. Any app can be set to install straight from the drive. The app also does that by itself when disk space is low.
 6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed.
+
+## Long lists
+
+1. A list can hold hundreds of apps. Only what's in view is drawn.
+2. The scroll bar is in sight whenever there's more than fits. Page Up, Page Down, Home and End work too.
+3. A run keeps the install that's going on in view. When it ends, whatever needs attention comes first.
+4. Going back to a list returns to the same place in it.
 
 ## Install queue
 
@@ -49,6 +57,13 @@ One folder, copied anywhere, on any drive letter.
 1. PowerShell commands are saved once with a name, then run with a click. There is no live console.
 2. They can be ticked to run after the apps.
 3. The result shows the real exit code and output.
+
+## Shop details
+
+1. The shop's name, phone, website, email, address, hours and logo are filled in once and kept on the drive.
+2. After a run that installed an app, the PC gets a contact card that works offline, with a shortcut on the desktop and in the Start menu, and the support lines under Settings, System, About. One switch turns this off.
+3. Support lines filled in by the PC's maker are never replaced.
+4. Nothing runs in the background, and all of it can be removed from the same page. A test install leaves nothing.
 
 ## File protection
 

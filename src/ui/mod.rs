@@ -9,11 +9,12 @@ use crate::{
     book::{self, Book, Folders},
     eta, guard, icons, installer,
     queue::{Job, Queue, State},
+    shop::{self, Card, Logo, Places, Shop},
     tasks::{self, Problem},
     trouble::Trouble,
     update, win,
 };
-use egui::{ColorImage, Context, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
+use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -34,6 +35,7 @@ pub enum View {
     Maintenance,
     EditApp,
     EditCommand,
+    EditShop,
     Run,
 }
 
@@ -41,6 +43,7 @@ pub enum View {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Ask {
     Installer,
+    Logo,
     MainFolder,
 }
 
@@ -57,6 +60,9 @@ enum Msg {
     Result(Vec<Problem>),
     Restored(Result<usize, Trouble>, Vec<Problem>),
     Update(Update),
+    Logo(Result<(Logo, Option<ColorImage>), Trouble>),
+    /// Whether the shop's details are on this PC now.
+    Placed(Result<bool, Trouble>),
 }
 
 /// How far the search for a newer version is.
@@ -101,6 +107,15 @@ struct EditCommand {
     preset: String,
 }
 
+struct EditShop {
+    shop: Shop,
+    /// One that was just picked.
+    logo: Option<Logo>,
+    /// The details are on this PC already.
+    here: bool,
+    busy: bool,
+}
+
 enum Check {
     Never,
     Running(usize),
@@ -126,12 +141,17 @@ pub struct App {
     icon_side: usize,
     edit_app: Option<EditApp>,
     edit_command: Option<EditCommand>,
+    edit_shop: Option<EditShop>,
     queue: Option<Queue>,
     settled: bool,
+    /// This run is a test of one app, most likely on the shop's own PC.
+    testing: bool,
     /// Where to go once a run is dismissed.
     back_to: View,
     /// The row of a run that shows its details.
     opened_row: Option<usize>,
+    /// The row of a run that was last scrolled to, and whether the run was over then.
+    followed: Option<(bool, usize)>,
     installed: Vec<String>,
     guard: Option<guard::Status>,
     guard_busy: bool,
@@ -168,6 +188,9 @@ const MARGIN: f32 = 28.0;
 /// The app list's key for the installer that was just picked.
 const PICKED: &str = "?picked";
 
+/// And for the shop's logo.
+const LOGO: &str = "?logo";
+
 impl App {
     pub fn new(ctx: &Context, folders: Folders) -> App {
         kit::install(ctx);
@@ -187,10 +210,13 @@ impl App {
             icon_side: 0,
             edit_app: None,
             edit_command: None,
+            edit_shop: None,
             queue: None,
             settled: true,
+            testing: false,
             back_to: View::Apps,
             opened_row: None,
+            followed: None,
             installed: Vec::new(),
             guard: None,
             guard_busy: false,
@@ -465,6 +491,29 @@ impl App {
                         self.complain(why);
                     }
                 }
+                Msg::Logo(result) => {
+                    let Some(edit) = &mut self.edit_shop else { continue };
+                    edit.busy = false;
+                    match result {
+                        Ok((logo, picture)) => {
+                            edit.logo = Some(logo);
+                            let picture = picture.map(|i| self.ctx.load_texture(LOGO, i, TextureOptions::LINEAR));
+                            self.icons.insert(LOGO.into(), picture);
+                        }
+                        Err(why) => self.complain(why),
+                    }
+                }
+                Msg::Placed(result) => {
+                    let Some(edit) = &mut self.edit_shop else { continue };
+                    edit.busy = false;
+                    match result {
+                        Ok(here) => {
+                            edit.here = here;
+                            self.say(if here { "It's on this PC now" } else { "Removed from this PC" });
+                        }
+                        Err(why) => self.complain(why),
+                    }
+                }
                 Msg::Checked(n) => self.check = Check::Running(n),
                 Msg::Result(problems) => self.check = Check::Over(problems),
                 Msg::Restored(result, problems) => {
@@ -491,6 +540,7 @@ impl App {
             return;
         }
         let learned = run.learned.clone();
+        let no_card = run.no_card.clone();
         let mut times = Vec::new();
         for item in &run.items {
             if let State::Done { took, sure, .. } = item.state {
@@ -505,6 +555,7 @@ impl App {
         self.opened_row = self.opened_row.or(run.items.iter().position(|i| i.trouble.is_some() || (alone && !i.output.is_empty())));
         drop(run);
         self.settled = true;
+        self.troubles.extend(no_card);
         self.busy_flag.store(false, Ordering::Relaxed);
         if !learned.is_empty() || !times.is_empty() {
             for (job, took) in times {
@@ -559,10 +610,13 @@ impl App {
         if self.view != View::Run {
             self.back_to = if self.view == View::EditApp { View::Apps } else { self.view };
         }
-        self.queue = Some(Queue::start(jobs, self.folders.clone(), self.limit, move || ctx.request_repaint()));
+        let shop = &self.book.shop;
+        let card = (has_apps && !self.testing && !shop.paused && !shop.is_empty()).then(|| (Card::new(shop, &self.folders), Places::here()));
+        self.queue = Some(Queue::start(jobs, self.folders.clone(), self.limit, card, move || ctx.request_repaint()));
         self.settled = false;
         self.busy_flag.store(true, Ordering::Relaxed);
         self.opened_row = None;
+        self.followed = None;
         self.go(View::Run);
     }
 
@@ -601,6 +655,19 @@ impl App {
                     send(Msg::Detected(found, win::product_name(&path).filter(|n| n != "PM Installer").or(stem)));
                 });
             }
+            Ask::Logo => {
+                let Some(edit) = &mut self.edit_shop else { return };
+                edit.busy = true;
+                let (side, work) = (self.icon_side, self.folders.work.clone());
+                self.spawn(move |send| {
+                    send(Msg::Logo(Logo::from_picture(&path, &work).map(|logo| {
+                        let file = work.join("logo.ico");
+                        let picture = std::fs::create_dir_all(&work).and_then(|()| std::fs::write(&file, &logo.ico)).ok().and_then(|()| icons::read(&file, side, &work));
+                        let _ = std::fs::remove_file(&file);
+                        (logo, picture)
+                    })));
+                });
+            }
             Ask::MainFolder => {
                 let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Running(0)) else { return };
                 self.book.settings.main_folder = path.to_string_lossy().into_owned();
@@ -633,6 +700,10 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.receive();
         self.fit_icons();
+        if self.dialog.is_some() {
+            // The page behind a question stays where it is.
+            ui.input_mut(|i| [Key::Home, Key::End, Key::PageUp, Key::PageDown].map(|key| i.consume_key(Modifiers::NONE, key)));
+        }
         let full = ui.ctx().viewport_rect();
         let area = Area { full, left: MARGIN, right: full.right() - MARGIN, foot: full.bottom() - MARGIN - kit::PILL_H };
         if self.closing {
@@ -647,6 +718,7 @@ impl App {
             View::Maintenance => self.maintenance_page(ui, area),
             View::EditApp => self.edit_app_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
+            View::EditShop => self.edit_shop_page(ui, area),
             View::Run => self.run_page(ui, area),
         }
         let ctx = ui.ctx().clone();
@@ -773,6 +845,46 @@ impl App {
         }
         self.relaunch = true;
         self.close();
+    }
+
+    fn open_shop(&mut self) {
+        let logo = shop::logo_file(&self.folders);
+        self.icons.remove(LOGO);
+        if logo.exists() {
+            self.read_icons(vec![(LOGO.into(), logo)]);
+        } else {
+            self.icons.insert(LOGO.into(), None);
+        }
+        self.edit_shop = Some(EditShop { shop: self.book.shop.clone(), logo: None, here: Places::here().used(), busy: false });
+        self.go(View::EditShop);
+    }
+
+    /// Saves what was typed. False if the drive refused.
+    fn save_shop(&mut self) -> bool {
+        let Some(edit) = &mut self.edit_shop else { return false };
+        self.book.shop = edit.shop.clone().trimmed();
+        if let Some(Err(why)) = edit.logo.as_ref().map(|logo| logo.save(&self.folders)) {
+            self.complain(why);
+            return false;
+        }
+        self.save()
+    }
+
+    /// Puts what's typed on this very PC and shows the card, or takes it away again.
+    fn try_shop(&mut self, put: bool) {
+        let Some(edit) = &mut self.edit_shop else { return };
+        edit.busy = true;
+        let card = Card::new(&edit.shop, &self.folders).with(edit.logo.clone());
+        let work = self.folders.work.clone();
+        self.spawn(move |send| {
+            let places = Places::here();
+            let result = if put { card.put(&places, &work) } else { places.clear() };
+            if put && result.is_ok() {
+                // Explorer opens it without this app's administrator rights.
+                let _ = std::process::Command::new("explorer.exe").arg(places.card()).spawn();
+            }
+            send(Msg::Placed(result.map(|()| put)));
+        });
     }
 
     fn delete_app(&mut self, id: &str) {

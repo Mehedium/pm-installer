@@ -26,9 +26,26 @@ Windows asks for administrator rights each time, because installers need them. T
 - **Elapsed and estimated time.** Estimates come from how long each app took before. Any install can be cancelled.
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
 - **Proof that it worked.** An app counts as installed when Windows lists it, not only when its installer says so.
-- **Presets** such as Home and Office tick a set of apps.
+- **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
 - **PowerShell commands** can be saved and run after the apps.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run.
+
+## Installers that ask questions
+
+A silent install asks nothing and takes the installer's own default choices. To make a different choice every time, add it to the silent switches, such as `/COMPONENTS=` for Inno Setup or a property for an MSI. Its maker's site lists what it accepts.
+
+To choose on the spot, set the app to install "In its own window". Its normal window opens and the queue waits for the answer. Silent Inno Setup and NSIS installs carry on in the meantime.
+
+## Your shop's details
+
+<img src="docs/screenshots/contact.png" width="420" alt="The contact card a customer sees">
+
+Fill in the name, phone, website and logo under Maintenance, Shop details. After an install, each PC then gets:
+
+- a contact card with your logo, on the desktop and in the Start menu. It's one web page in `C:\ProgramData\Shop details` that opens without internet.
+- your name, phone, hours and website in Windows, under Settings, System, About. If the PC's maker already filled those in, theirs stay.
+
+Nothing runs in the background. "Try on this PC" shows what a customer gets, and "Remove from this PC" takes all of it away.
 
 ## Antivirus
 
@@ -36,7 +53,7 @@ Antivirus programs sometimes delete installers from the drive or in the middle o
 
 ## Updates
 
-It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; `apps`, `apps.toml` and `logs` are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
+It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; `apps`, `apps.toml`, `logs` and `shop` are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
 
 That check is the only time it goes online. It sends nothing about you or the PC.
 
@@ -46,6 +63,7 @@ That check is the only time it goes online. It sends nothing about you or the PC
     apps.toml      your apps, commands and settings
     apps\          your installers
     logs\          one file per run
+    shop\          your logo, if you added one
 
 To move to another drive, copy the folder.
 

@@ -11,9 +11,11 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
+    strategy:
+      matrix:
+        run: [cargo test --locked --features dev, cargo build --locked]
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
         shell: bash
-      - run: cargo test --locked --features dev
-      - run: cargo build --locked
+      - run: ${{ matrix.run }}

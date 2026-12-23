@@ -209,6 +209,7 @@ pub struct Found {
     pub silent: bool,
     /// It runs as it is, without installing anything.
     pub portable: bool,
+    /// What the program calls itself.
     pub name: Option<String>,
     /// Its icon as a file, and as a picture `side` pixels wide.
     pub ico: Option<Vec<u8>>,
@@ -228,9 +229,8 @@ pub fn look(zip: &Path, wanted: Option<&str>, side: usize, work: &Path) -> Resul
         let (kind, args, silent) = installer::detect(&file).map_err(|e| Trouble::io("Couldn't read the file in the zip", &e).fact("File", &inside))?;
         let named = run.parts().1.to_lowercase();
         let portable = kind == Kind::Unknown && named.ends_with(".exe") && args.is_empty() && !named.contains("setup") && !named.contains("install");
-        let stem = zip.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " "));
         // Only dummy installers carry this app's own name.
-        let name = win::product_name(&file).filter(|n| n != "PM Installer").or(stem);
+        let name = win::product_name(&file).filter(|n| n != "PM Installer");
         Ok(Found { inside: inside.clone(), kind, args, silent, portable, name, ico: icons::ico(&file, work), picture: icons::read(&file, side, work), list: Vec::new() })
     });
     let _ = files::clear(&dir);
@@ -427,7 +427,7 @@ pub mod tests {
         make(&zip, &[("My Tool/tool.exe", b"MZ just a program"), ("My Tool/tool.dll", b"MZ")]);
         let found = look(&zip, None, 32, &dir).unwrap();
         assert!(found.portable && found.inside == "My Tool\\tool.exe" && found.list.len() == 1);
-        assert_eq!(found.name.as_deref(), Some("My Tool"));
+        assert!(found.name.is_none(), "a file with nothing to say has no name");
         make(&zip, &[("tool.exe", b"MZ Nullsoft.NSIS.exehead"), ("other.bat", b"exit")]);
         let found = look(&zip, None, 32, &dir).unwrap();
         assert!(!found.portable && found.kind == Kind::Nsis && found.args == "/S" && found.silent);

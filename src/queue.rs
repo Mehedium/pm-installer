@@ -625,6 +625,10 @@ impl Shared {
         let dir = ready.file.parent().unwrap_or(Path::new("."));
         let kind = ready.app.kind;
         let about = |t: Trouble| t.path("Installer", &ready.file).fact("Type", ready.app.type_text());
+        #[cfg(feature = "dev")]
+        if crate::demo::on() && !crate::demo::pretend(&ready.file) {
+            return Err(about(Trouble::new("The demo only runs its own installers", "This one is real and would change this PC.", "Add it in the real PM Installer to install it.")));
+        }
         if kind == Kind::Msix {
             let out = shell::run(&format!("Add-AppxPackage -Path {}", shell::quote(ready.file.display())), &self.folders.work, stop).map_err(|e| about(Trouble::io("PowerShell didn't start", &e)))?;
             return if out.stopped {

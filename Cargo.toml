@@ -1,6 +1,6 @@
 [package]
 name = "pm-installer"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Installs a list of apps from a flash drive on a fresh Windows PC"
 repository = "https://github.com/Mehedium/pm-installer"
@@ -23,6 +23,7 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4.8", default-features = false }
 rfd = { version = "0.18", default-features = false }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "1"
 sha2 = "0.11"
 winreg = "0.56"

@@ -1,6 +1,6 @@
 //! Development only: draws every screen with sample data, without a window, and saves pictures.
 
-use super::{App, Check, Dialog, EditApp, EditCommand, EditShop, LOGO, Update, View};
+use super::{App, Check, Dialog, EditApp, EditCommand, EditShop, LOGO, Update, View, links::Row};
 use crate::{
     Painter, book,
     files::{Record, hash_text},
@@ -9,6 +9,7 @@ use crate::{
     logs,
     queue::{Item, Job, Queue, Run, State},
     shop::{Card, Logo, Shop},
+    source::{Offer, Step},
     tasks::{self, Problem},
     trouble::{Trouble, exit_code},
     zips,
@@ -317,7 +318,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "31-storing", normal, 1.0, None, f, |a| {
         let mut e = edit(a, 1);
-        e.storing = Some(0.43);
+        e.step = Some(Step::Storing(0.43));
         a.edit_app = Some(e);
         a.view = View::EditApp;
     });
@@ -479,6 +480,79 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     shoot(dir, "65-4k-apps", (3840, 2080), 1.0, None, f, |a| tick(a, &home));
     shoot(dir, "66-4k-300", (1264, 640), 3.0, None, f, |a| tick(a, &home));
     shoot(dir, "67-wide-logs", (1920, 1040), 1.0, None, f, some_logs);
+
+    // Download links.
+    let linked = |a: &mut App| {
+        let links = [("google-chrome", "https://dl.google.com/chrome/install/googlechromestandaloneenterprise64.msi", "143.0.7499.110"), ("7-zip", "https://github.com/ip7z/7zip", "24.08"), ("firefox", "https://download.mozilla.org/?product=firefox-msi-latest-ssl&os=win64&lang=en-US", ""), ("anydesk", "https://download.anydesk.com/AnyDesk.exe", "9.0.4"), ("zoom", "https://zoom.us/client/latest/ZoomInstallerFull.msi?archType=x64", "6.2.11"), ("notepad", "https://github.com/notepad-plus-plus/notepad-plus-plus", "8.7")];
+        for (id, link, version) in links {
+            let app = a.book.apps.iter_mut().find(|app| app.id == id).unwrap();
+            (app.link, app.version) = (link.into(), version.into());
+        }
+    };
+    let link_page = |a: &mut App, step: Option<Step>| {
+        linked(a);
+        let mut e = edit(a, 1);
+        e.step = step;
+        a.edit_app = Some(e);
+        a.view = View::EditApp;
+    };
+    let new_link = |a: &mut App| {
+        let app = book::App { link: "github.com/ip7z/7zip".into(), ..book::App::default() };
+        a.edit_app = Some(EditApp::new(app, true));
+        a.view = View::EditApp;
+    };
+    shoot(dir, "68-link-edit", normal, 1.0, None, f, |a| link_page(a, None));
+    shoot(dir, "69-link-new", normal, 1.0, None, f, new_link);
+    shoot(dir, "70-link-looking", normal, 1.0, None, f, |a| link_page(a, Some(Step::Looking)));
+    shoot(dir, "71-link-loading", normal, 1.0, None, f, |a| link_page(a, Some(Step::Loading(77 << 20, 180 << 20))));
+    let several = |a: &mut App| {
+        new_link(a);
+        let files = [("7z2606-x64.msi", 2_003_456), ("7z2606.msi", 1_569_792), ("7z2606-x64.exe", 1_659_704), ("7zr.exe", 600_064), ("7z2606.exe", 1_359_350), ("a-file-with-a-very-long-name-that-goes-on-and-on-2606.zip", 0)];
+        a.edit_app.as_mut().unwrap().offers = files.map(|(name, size)| Offer { name: name.into(), url: name.into(), size, ..Offer::default() }).into();
+        a.view = View::Download;
+    };
+    shoot(dir, "72-link-files", normal, 1.0, Some(Pos2::new(200.0, 120.0)), f, several);
+    let updates = |a: &mut App, over: bool| {
+        linked(a);
+        a.open_updates();
+        let u = a.updates.as_mut().unwrap();
+        let failed = Trouble::new("Couldn't reach zoom.us", "This PC isn't online, its network blocks that site, or there's no such site.", "Connect it to the internet and try again. Everything else works without it.");
+        let row = |i: usize| match i {
+            0 => Row::New,
+            1 => Row::Same,
+            2 if over => Row::New,
+            2 => Row::Going(Step::Loading(77 << 20, 180 << 20)),
+            _ if !over => Row::Waiting,
+            3 | 5 => Row::Same,
+            _ => Row::Failed(failed.clone()),
+        };
+        u.rows.iter_mut().enumerate().for_each(|(i, r)| r.1 = row(i));
+        u.round = (if over { 6 } else { 2 }, 6);
+        if over {
+            u.rows.rotate_right(2);
+        }
+    };
+    shoot(dir, "73-updates", normal, 1.0, None, f, |a| {
+        linked(a);
+        a.open_updates();
+    });
+    shoot(dir, "74-updates-running", normal, 1.0, None, f, |a| updates(a, false));
+    shoot(dir, "75-updates-over", normal, 1.0, None, f, |a| updates(a, true));
+    shoot(dir, "76-smallest-updates", (760, 560), 1.0, None, f, |a| updates(a, false));
+    shoot(dir, "77-smallest-link", (760, 560), 1.0, None, f, |a| link_page(a, Some(Step::Loading(77 << 20, 180 << 20))));
+    shoot(dir, "78-maintenance-links", normal, 1.0, None, f, |a| {
+        linked(a);
+        a.view = View::Maintenance;
+    });
+    shoot(dir, "79-link-page-error", normal, 1.0, None, f, |a| {
+        link_page(a, None);
+        a.troubles.push_back(Trouble::new("That link opens a web page", "It leads to a page to read, not to the installer itself.", "On that page, right-click the download button, copy its link and use that. If the site only starts downloads in a browser, download it there and pick the file.").fact("Address", "https://www.7-zip.org/download.html").fact("Type", "text/html"));
+    });
+    shoot(dir, "80-close-while-loading", normal, 1.0, None, f, |a| {
+        updates(a, false);
+        a.dialog = Some(Dialog::CloseWhileBusy);
+    });
+    shoot(dir, "81-tiny-link", (456, 900), 1.0, None, f, |a| link_page(a, None));
 }
 
 #[cfg(test)]
@@ -785,6 +859,107 @@ mod tests {
 
     /// The middle of the first row of the edit page.
     const TOP_ROW: f32 = 120.0;
+
+    #[test]
+    fn installers_are_updated_from_their_links() {
+        use crate::demo::web::{self, Reply};
+        let (mut app, mut hand, base) = long_app("links");
+        app.book.apps.clear();
+        let until = |app: &mut App, hand: &mut Hand, ok: &dyn Fn(&App) -> bool| {
+            let begun = Instant::now();
+            while !ok(app) {
+                assert!(begun.elapsed() < Duration::from_secs(20), "it took too long: {:?}", app.dialog.is_some());
+                std::thread::sleep(Duration::from_millis(5));
+                hand.frame(app, Event::PointerGone);
+            }
+        };
+        let publish = |repo: &str, tag: &str, files: &[(&str, &[u8])], speed: u64| {
+            let list = files.iter().map(|(name, body)| {
+                web::put(&format!("/files/{repo}/{tag}/{name}"), Reply { speed, ..Reply::new(200, body) });
+                format!(r#"{{"name":"{name}","size":{},"browser_download_url":"{}/files/{repo}/{tag}/{name}"}}"#, body.len(), web::base())
+            });
+            let text = format!(r#"{{"tag_name":"{tag}","assets":[{}]}}"#, list.collect::<Vec<_>>().join(","));
+            web::put(&format!("/api/repos/pm-demo/{repo}/releases/latest"), Reply::new(200, text.as_bytes()));
+        };
+        let stored = |app: &App, i: usize| std::fs::read(app.folders.app(&app.book.apps[i].id).join(&app.book.apps[i].file)).unwrap();
+        // "Download" or "Update", beside the link.
+        let button = (918.0, 214.0);
+
+        // A new app from a project with two files that fit.
+        publish("ui-one", "v1.0", &[("One-1.0-setup.exe", b"MZ Nullsoft.NSIS one point zero"), ("One-1.0-portable.zip", b"PK\x03\x04 not this one")], 0);
+        app.open_app(book::App::default(), true);
+        hand.wait(&mut app);
+        hand.click(&mut app, button.0, button.1);
+        assert!(app.edit_app.as_ref().unwrap().step.is_none(), "without a link there's nothing to download");
+        hand.click(&mut app, 300.0, button.1);
+        hand.frame(&mut app, Event::Text("github.com/pm-demo/ui-one".into()));
+        hand.click(&mut app, button.0, button.1);
+        until(&mut app, &mut hand, &|a| a.view == View::Download);
+        hand.wait(&mut app);
+        hand.click(&mut app, 200.0, 110.0);
+        until(&mut app, &mut hand, &|a| a.edit_app.as_ref().is_some_and(|e| e.source.is_some() && e.app.kind == Kind::Nsis));
+        let edit = app.edit_app.as_ref().unwrap();
+        assert_eq!((edit.app.name.as_str(), edit.version(), edit.app.args.as_str()), ("ui-one", "1.0", "/S"));
+        assert!(app.book.apps.is_empty() && app.folders.work.exists());
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.view == View::Apps);
+        let saved = &app.book.apps[0];
+        assert_eq!((saved.version.as_str(), saved.link.as_str(), saved.file.as_str()), ("1.0", "github.com/pm-demo/ui-one", "One-1.0-setup.exe"));
+        assert!(!app.folders.work.exists(), "the download is gone from this PC");
+
+        // Later there's a newer one. What was typed on the page is still there after the update.
+        app.open_app(app.book.apps[0].clone(), false);
+        hand.wait(&mut app);
+        hand.click(&mut app, button.0, button.1);
+        until(&mut app, &mut hand, &|a| a.edit_app.as_ref().unwrap().step.is_none());
+        assert!(app.toasts.shows("1.0 is already the newest"));
+        publish("ui-one", "v1.1", &[("One-1.1-setup.exe", b"MZ Nullsoft.NSIS one point one"), ("One-1.1-portable.zip", b"PK\x03\x04 not this one")], 0);
+        app.edit_app.as_mut().unwrap().app.name = "My name".into();
+        hand.click(&mut app, button.0, button.1);
+        until(&mut app, &mut hand, &|a| a.edit_app.as_ref().unwrap().step.is_none());
+        assert!(app.toasts.shows("ui-one updated to 1.1") && app.queue.is_none(), "nothing gets installed");
+        assert_eq!((stored(&app, 0), app.edit_app.as_ref().unwrap().app.name.as_str()), (b"MZ Nullsoft.NSIS one point one".to_vec(), "My name"));
+        assert_eq!(book::Book::load(&app.folders).0.apps[0].file, "One-1.1-setup.exe");
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.book.apps[0].name == "My name" && app.book.apps[0].version == "1.1");
+
+        // All of them at once: one newer, one that's gone, one that's cancelled halfway.
+        let first = app.book.apps[0].clone();
+        for (id, repo) in [("gone", "ui-gone"), ("slow", "ui-slow")] {
+            app.book.apps.push(book::App { id: id.into(), name: id.into(), link: format!("github.com/pm-demo/{repo}"), ..first.clone() });
+            std::fs::create_dir_all(app.folders.app(id)).unwrap();
+            std::fs::copy(app.folders.app(&first.id).join(&first.file), app.folders.app(id).join(&first.file)).unwrap();
+        }
+        publish("ui-one", "v1.2", &[("One-1.2-setup.exe", b"MZ Nullsoft.NSIS one point two")], 0);
+        publish("ui-slow", "v2", &[("One-2.0-setup.exe", &[b"MZ Nullsoft.NSIS".to_vec(), vec![0; 40 << 20]].concat())], 2);
+        app.open_updates();
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.updates.as_ref().unwrap().rows.iter().any(|(_, r)| matches!(r, Row::Going(Step::Loading(got, _)) if *got > 1 << 20)));
+        assert!(app.working());
+        hand.click(&mut app, 108.0, FOOT);
+        assert!(!app.working());
+        let rows: Vec<&str> = app.updates.as_ref().unwrap().rows.iter().map(|(_, r)| match r { Row::New => "new", Row::Failed(t) => t.what.as_str(), Row::Idle => "idle", _ => "?" }).collect();
+        assert_eq!(rows, ["new", "No such project on GitHub", "idle"]);
+        assert_eq!([0, 1, 2].map(|i| app.book.apps[i].version.clone()), ["1.2", "1.1", "1.1"]);
+        assert_eq!((stored(&app, 0), stored(&app, 2)), (b"MZ Nullsoft.NSIS one point two".to_vec(), b"MZ Nullsoft.NSIS one point one".to_vec()));
+        let begun = Instant::now();
+        while app.folders.work.exists() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "a cancelled download leaves nothing behind");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Closing in the middle of one waits for it to clean up.
+        app.update_linked(Some("slow".into()));
+        until(&mut app, &mut hand, &|a| a.folders.work.exists());
+        app.close();
+        assert!(app.dialog.is_some() && !app.quit);
+        hand.answer(&mut app, 595.0);
+        assert!(app.quit && !app.fetching());
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn logs_are_shown_and_old_ones_deleted() {

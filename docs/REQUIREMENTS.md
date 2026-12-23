@@ -38,6 +38,19 @@ One folder, copied anywhere, on any drive letter.
 4. A portable app gets a folder in `C:\Portable apps`, two shortcuts and an entry in Windows' list of apps that removes it. A newer version replaces the old one in one step and keeps files the app saved there. If the app is open, nothing changes and the message says to close it.
 5. If the unpacked app doesn't fit on the PC, it says so before unpacking.
 
+## Download links
+
+1. An app can have a link: any address of a GitHub project, or a direct link to its installer. A new app can be added from a link alone.
+2. Update downloads the newest installer and puts it in place of the stored one. It never installs anything, and never happens without a click. The next install uses the new one.
+3. The name, presets, silent switches and other files of the app stay as they are. The switches only change if the installer is of another type than before.
+4. From a GitHub release, only files for these PCs are offered: exe, MSI, MSIX and zip, not ARM, other systems or debugging files. If several are left the user picks one, and after that the same kind of file is recognised by its name. If none looks like it any more, the user picks again. It never switches by itself.
+5. A download lands on the PC first. It has to be complete, really be an installer, and match GitHub's SHA-256 if there is one. Until then the stored installer isn't touched. Cancel works at any time.
+6. If the newest one is stored already, nothing is replaced, and it's not even downloaded if the server can tell.
+7. GitHub answers 60 questions an hour for each internet connection. After that its web page is read instead.
+8. Only encrypted addresses are used, also after a redirect.
+9. One page under Maintenance updates every app that has a link. One that fails doesn't stop the others.
+10. While that's going on nothing can be installed or edited.
+
 ## Long lists
 
 1. A list can hold hundreds of apps. Only what's in view is drawn.
@@ -111,6 +124,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 2. Without internet it carries on: no message, no wait.
 3. A new version is downloaded beside the exe and its SHA-256 is checked. It takes over when the app closes, or right away with Update now.
 4. Only the exe is ever replaced. Nothing is downloaded or replaced during an install.
+5. Apart from this and the download links, the app never goes online.
 
 ## Trying it out
 

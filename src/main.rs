@@ -22,6 +22,7 @@ mod raster;
 mod screen;
 mod shell;
 mod shop;
+mod source;
 mod specs;
 mod stats;
 mod tasks;

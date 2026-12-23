@@ -1,6 +1,7 @@
 //! App state, background work, and what each screen shows.
 
 pub mod kit;
+mod links;
 mod pages;
 #[cfg(feature = "dev")]
 pub mod shots;
@@ -11,6 +12,7 @@ use crate::{
     pc::Pc,
     queue::{Job, Queue, Setup, State},
     shop::{self, Card, Logo, Places, Shop},
+    source::{self, Got, Offer, Step},
     specs::{self, Block},
     stats,
     tasks::{self, Problem},
@@ -19,6 +21,7 @@ use crate::{
 };
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
+use links::{Fetch, Updates};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
@@ -39,6 +42,10 @@ pub enum View {
     EditApp,
     /// Which file in a zip to run.
     Inside,
+    /// Which file of a release to download.
+    Download,
+    /// Every app with a download link.
+    Updates,
     EditCommand,
     EditShop,
     Specs,
@@ -65,6 +72,8 @@ enum Msg {
     /// What a zip holds, for the page that has this zip open.
     Looked(PathBuf, Result<zips::Found, Trouble>),
     Programs(PathBuf, Vec<zips::Entry>),
+    /// About an app's download. The first part tells which download it was.
+    Fetch(Arc<AtomicBool>, String, Fetch),
     Storing(f32),
     Stored(Result<book::App, Trouble>),
     Checked(usize),
@@ -120,15 +129,25 @@ struct EditApp {
     ico: Option<Vec<u8>>,
     /// Looking into the zip.
     reading: bool,
+    /// What there is to download, when it isn't clear which one it is.
+    offers: Vec<Offer>,
+    /// `source` was downloaded, and this holds on to it.
+    got: Option<Got>,
     preset: String,
-    storing: Option<f32>,
-    /// Ends the copying.
+    /// How far the download is, or the copying.
+    step: Option<Step>,
+    /// Ends either.
     stop: Arc<AtomicBool>,
 }
 
 impl EditApp {
     fn new(app: book::App, new: bool) -> EditApp {
-        EditApp { app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, preset: String::new(), storing: None, stop: Arc::default() }
+        EditApp { app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, offers: Vec::new(), got: None, preset: String::new(), step: None, stop: Arc::default() }
+    }
+
+    /// The version of the installer on this page, if it's known.
+    fn version(&self) -> &str {
+        if self.source.is_some() { self.got.as_ref().map_or("", |g| &g.version) } else { &self.app.version }
     }
 
     /// The zip this page is about, whether it was just picked or is on the drive.
@@ -179,6 +198,7 @@ pub struct App {
     /// Their size in pixels, which depends on the screen.
     icon_side: usize,
     edit_app: Option<EditApp>,
+    updates: Option<Updates>,
     edit_command: Option<EditCommand>,
     edit_shop: Option<EditShop>,
     queue: Option<Queue>,
@@ -262,6 +282,7 @@ impl App {
             icons: HashMap::new(),
             icon_side: 0,
             edit_app: None,
+            updates: None,
             edit_command: None,
             edit_shop: None,
             queue: None,
@@ -310,6 +331,7 @@ impl App {
             send(Msg::Installed(installer::installed()));
             send(Msg::Records(stats::count(&folders)));
             send(Msg::Logs(logs::list(&folders, false)));
+            source::tidy(&folders.work);
             if guard::temporary(&folders) {
                 let _ = guard::clear(&folders);
             }
@@ -458,7 +480,7 @@ impl App {
 
     /// Something that closing would cut short.
     fn working(&self) -> bool {
-        self.busy() || self.edit_app.as_ref().is_some_and(|e| e.storing.is_some())
+        self.busy() || self.fetching()
     }
 
     /// The window's close button. Quits at once unless something has to be finished first.
@@ -476,6 +498,7 @@ impl App {
 
     fn leave(&mut self) {
         self.dialog = None;
+        self.wind_down();
         self.record();
         if !guard::temporary(&self.folders) {
             self.quit = true;
@@ -566,6 +589,7 @@ impl App {
                         }
                         Err(e) => {
                             let file = edit.source.take().unwrap_or_default();
+                            edit.got = None;
                             self.complain(Trouble::io("Couldn't read that file", &e).path("File", &file));
                         }
                     }
@@ -579,14 +603,15 @@ impl App {
                             let app = &mut edit.app;
                             (app.inside, app.kind, app.args, app.silent, app.portable) = (found.inside, found.kind, found.args, found.silent, found.portable);
                             (edit.programs, edit.ico) = (found.list, found.ico);
-                            if let (true, Some(name)) = (app.name.trim().is_empty(), found.name) {
-                                app.name = name;
+                            if app.name.trim().is_empty() {
+                                let stem = || zip.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " "));
+                                app.name = found.name.or(edit.got.as_ref().and_then(|g| g.title.clone())).or_else(stem).unwrap_or_default();
                             }
                             let picture = found.picture.map(|i| self.ctx.load_texture(PICKED, i, TextureOptions::LINEAR));
                             self.icons.insert(PICKED.into(), picture);
                         }
                         Err(why) => {
-                            edit.source = None;
+                            (edit.source, edit.got) = (None, None);
                             self.complain(why);
                         }
                     }
@@ -596,9 +621,10 @@ impl App {
                         edit.programs = list;
                     }
                 }
+                Msg::Fetch(token, id, what) => self.fetched(token, id, what),
                 Msg::Storing(share) => {
                     if let Some(edit) = &mut self.edit_app {
-                        edit.storing = Some(share);
+                        edit.step = Some(Step::Storing(share));
                     }
                 }
                 Msg::Stored(Ok(app)) => {
@@ -608,7 +634,7 @@ impl App {
                 }
                 Msg::Stored(Err(why)) => {
                     let cancelled = self.edit_app.as_mut().is_none_or(|edit| {
-                        edit.storing = None;
+                        edit.step = None;
                         edit.stop.swap(false, Ordering::Relaxed)
                     });
                     if !cancelled {
@@ -865,27 +891,33 @@ impl App {
         });
     }
 
+    /// Puts another installer on the edit page, which was picked or downloaded.
+    fn take(&mut self, path: PathBuf, got: Option<Got>) {
+        let Some(edit) = &mut self.edit_app else { return };
+        let title = got.as_ref().and_then(|g| g.title.clone());
+        edit.source = Some(path.clone());
+        (edit.app.inside, edit.app.portable, edit.reading) = (String::new(), false, false);
+        (edit.programs, edit.ico) = (Vec::new(), None);
+        // A download has no folder of its own to copy.
+        edit.whole_folder &= got.is_none() && !zips::is_zip(&path);
+        edit.got = got;
+        self.icons.remove(PICKED);
+        if zips::is_zip(&path) {
+            return self.look_inside(None);
+        }
+        self.read_icons(vec![(PICKED.into(), path.clone())]);
+        self.spawn(move |send| {
+            let stem = path.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " "));
+            let found = installer::detect(&path);
+            // Only dummy installers carry this app's own name.
+            send(Msg::Detected(found, win::product_name(&path).filter(|n| n != "PM Installer").or(title).or(stem)));
+        });
+    }
+
     /// The answer to an [`Ask`].
     pub fn picked(&mut self, ask: Ask, path: PathBuf) {
         match ask {
-            Ask::Installer => {
-                let Some(edit) = &mut self.edit_app else { return };
-                edit.source = Some(path.clone());
-                (edit.app.inside, edit.app.portable, edit.reading) = (String::new(), false, false);
-                (edit.programs, edit.ico) = (Vec::new(), None);
-                self.icons.remove(PICKED);
-                if zips::is_zip(&path) {
-                    edit.whole_folder = false;
-                    return self.look_inside(None);
-                }
-                self.read_icons(vec![(PICKED.into(), path.clone())]);
-                self.spawn(move |send| {
-                    let stem = path.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " "));
-                    let found = installer::detect(&path);
-                    // Only dummy installers carry this app's own name.
-                    send(Msg::Detected(found, win::product_name(&path).filter(|n| n != "PM Installer").or(stem)));
-                });
-            }
+            Ask::Installer => self.take(path, None),
             Ask::Logo => {
                 let Some(edit) = &mut self.edit_shop else { return };
                 edit.busy = true;
@@ -949,6 +981,8 @@ impl App {
             View::Maintenance => self.maintenance_page(ui, area),
             View::EditApp => self.edit_app_page(ui, area),
             View::Inside => self.inside_page(ui, area),
+            View::Download => self.download_page(ui, area),
+            View::Updates => self.updates_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
             View::EditShop => self.edit_shop_page(ui, area),
             View::Specs => self.specs_page(ui, area),
@@ -974,6 +1008,7 @@ impl App {
             Dialog::DeleteApp(id) => (format!("Delete {}?", name(id)), "Its files are deleted from the drive too.".into(), "Cancel", "Delete", Look::Danger),
             Dialog::DeleteCommand(id) => (format!("Delete {}?", name(id)), String::new(), "Cancel", "Delete", Look::Danger),
             Dialog::Exclude(_) => ("Exclude the installer folders from Windows Defender?".into(), "They aren't scanned until PM Installer closes.".into(), "Install without", "Exclude and install", Look::Primary),
+            Dialog::CloseWhileBusy if !self.busy() => ("Close while it's still working?".into(), "What isn't finished is thrown away. Installers that were there before stay.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy => ("Close while it's still working?".into(), "Installs that have started carry on, but nothing checks whether they worked.".into(), "Keep going", "Close", Look::Danger),
             Dialog::Restart => ("Restart this PC now?".into(), String::new(), "Later", "Restart", Look::Primary),
             Dialog::CancelOne(_) => ("Stop Windows Installer halfway?".into(), "It's changing this PC right now. Parts of the app may be left behind, and the PC should be restarted before you try again.".into(), "Keep going", "Stop it", Look::Danger),

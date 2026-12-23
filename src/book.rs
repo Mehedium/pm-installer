@@ -64,6 +64,14 @@ pub struct App {
     /// How many seconds it usually takes to install. 0 until it has been timed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub usual: u32,
+    /// Where a newer installer can be downloaded, if anywhere.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub link: String,
+    /// The version that was last downloaded from there, and what the server called it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mark: String,
     #[serde(default)]
     pub files: Vec<files::Record>,
 }

@@ -23,6 +23,7 @@ Windows asks for administrator rights each time, because installers need them. T
 
 - **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
 - **Zips.** An app can also be a zip, with an installer or a portable app inside. It's unpacked while it's copied.
+- **Download links.** An app can have a link to its GitHub project or its installer. Update then puts the newest installer on the drive, without installing anything.
 - **A queue that knows Windows.** Installers that are safe together run side by side, the rest take turns. How many depends on the PC's memory and disk.
 - **Elapsed and estimated time,** shown before you press Install as well. Estimates come from how long each app took before, adjusted to the PC's processor, memory and disk. Any install can be cancelled.
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
@@ -42,6 +43,17 @@ Add the zip like any installer. The app looks inside and picks the file to run; 
 - **A portable app** gets its own folder in `C:\Portable apps`, shortcuts on the desktop and in the Start menu, and an entry in Windows' list of apps that removes it again. Installing a newer version keeps the settings it saved in its folder.
 
 A zip saves a lot of time for an app with thousands of small files, which flash drives are slow at. A single installer gains nothing from it, since installers are compressed already. Zips with a password can't be used.
+
+## Keeping installers up to date
+
+Paste a link into an app's Download link and press Download, or Update if the app is already on the list. It can be:
+
+- **a GitHub project,** such as `github.com/ip7z/7zip`. The newest release is used. If it has several files for Windows, you pick one, and later updates take the same kind of file.
+- **a direct link to an installer** that stays the same for every version, such as `https://download.anydesk.com/AnyDesk.exe`. A link with a version number in it keeps giving that version, so it has to be replaced by hand.
+
+Update only replaces the installer on the drive. The next install uses it. The app's name, presets, silent switches and the other files in its folder stay. The old installer stays too until the new one has arrived completely, and if there's nothing newer, nothing changes. On GitHub the file's SHA-256 is checked as well.
+
+Maintenance, App updates lists every app that has a link and updates one or all of them. Links that open a web page don't work, because the installer has to come straight from the link.
 
 ## Installers that ask questions
 
@@ -78,7 +90,7 @@ Antivirus programs sometimes delete installers from the drive or in the middle o
 
 It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; `apps`, `apps.toml`, `logs`, `shop` and `stats` are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
 
-That check is the only time it goes online. It sends nothing about you or the PC.
+It goes online for that, and when you press Download or Update for an app. It sends nothing about you or the PC.
 
 ## What's in the folder
 
@@ -99,7 +111,7 @@ You need [Rust](https://rustup.rs) with the MSVC tools and a Windows SDK.
 
 `demo.ps1` opens it with dummy data: the installers, antivirus and restart are all pretend. `cargo test --features dev` runs the tests. The rules the app follows are in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
-To release, set the version in `Cargo.toml`, then push a tag such as `v0.5.0`. A workflow tests, builds and publishes it.
+To release, set the version in `Cargo.toml`, then push a tag such as `v0.6.0`. A workflow tests, builds and publishes it.
 
 ## Licence
 

@@ -3,12 +3,14 @@
 use super::{
     App, Area, Ask, Check, Dialog, EditApp, EditCommand, LOGO, MARGIN, PICKED, Update, View, key,
     kit::{self, ACCENT, DANGER, DIM, FAINT, Look, TEXT, body, line, mono, semi},
+    links::{progress_row, words},
 };
 use crate::{
     book, eta,
     files::{hash_text, size_text},
     installer, logs,
     queue::{Item, Job, State, clock},
+    source::{self, Step},
     specs::{self, Block, Row},
     stats, tasks,
     trouble::Trouble,
@@ -24,16 +26,18 @@ use std::{
 /// Middle of the menu bar and of page titles.
 const HEAD: f32 = MARGIN + kit::TABS_H / 2.0;
 /// Where a page's content starts.
-const TOP: f32 = MARGIN + kit::TABS_H + 20.0;
+pub(super) const TOP: f32 = MARGIN + kit::TABS_H + 20.0;
 /// Buttons inside a tile, all alike.
 const SMALL: Vec2 = vec2(108.0, kit::SMALL_H);
-const PAD: f32 = 16.0;
+pub(super) const PAD: f32 = 16.0;
 const GAP: f32 = 10.0;
 /// A label with its field, and the space to the next.
 const BLOCK: f32 = 80.0;
+/// That space, which nothing needs after the last one.
+const LAST: f32 = BLOCK - 22.0 - kit::FIELD_H;
 
 /// A scrolling area as wide as the page, with the scroll bar in the window's margin.
-fn scroll(ui: &mut Ui, area: Area, name: &str, top: f32, bottom: f32, add: impl FnOnce(&mut Ui)) {
+pub(super) fn scroll(ui: &mut Ui, area: Area, name: &str, top: f32, bottom: f32, add: impl FnOnce(&mut Ui)) {
     let rect = Rect::from_min_max(pos2(area.left - 4.0, top), pos2(area.right + MARGIN - 6.0, bottom));
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -64,7 +68,7 @@ fn row(ui: &mut Ui, area: Area, height: f32) -> Rect {
 }
 
 /// Lays `count` tiles out in as many columns as fit. `add` draws one.
-fn grid(ui: &mut Ui, area: Area, count: usize, tall: f32, opened: f64, mut add: impl FnMut(&mut Ui, usize, Rect)) {
+pub(super) fn grid(ui: &mut Ui, area: Area, count: usize, tall: f32, opened: f64, mut add: impl FnMut(&mut Ui, usize, Rect)) {
     let whole = area.right - area.left;
     let columns = (((whole + GAP) / (320.0 + GAP)) as usize).max(1);
     let wide = (whole - GAP * (columns as f32 - 1.0)) / columns as f32;
@@ -86,7 +90,7 @@ fn hovered(ui: &Ui, rect: Rect) -> bool {
     ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p)) && ui.ctx().layer_id_at(ui.ctx().input(|i| i.pointer.hover_pos()).unwrap_or_default()).is_none_or(|l| l == ui.layer_id())
 }
 
-fn heading(ui: &Ui, area: Area, text: &str) {
+pub(super) fn heading(ui: &Ui, area: Area, text: &str) {
     line(ui, pos2(area.full.center().x, HEAD), Align2::CENTER_CENTER, text, kit::title(), TEXT, area.right - area.left);
 }
 
@@ -94,7 +98,7 @@ fn small(ui: &Ui, right: Pos2, text: &str, look: Look, enabled: bool) -> egui::R
     kit::button(ui, Rect::from_min_size(right - vec2(SMALL.x, SMALL.y / 2.0), SMALL), (text, look, enabled))
 }
 
-fn plural(n: usize, what: &str) -> String {
+pub(super) fn plural(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -249,16 +253,8 @@ impl App {
     }
 
     pub(super) fn open_app(&mut self, app: book::App, new: bool) {
-        let edit = EditApp::new(app, new);
-        if let Some(zip) = edit.zip(&self.folders) {
-            // Without this list there's only no way to change the file it runs.
-            self.spawn(move |send| {
-                if let Ok(list) = zips::programs(&zip) {
-                    send(super::Msg::Programs(zip, list));
-                }
-            });
-        }
-        self.edit_app = Some(edit);
+        self.edit_app = Some(EditApp::new(app, new));
+        self.list_programs();
         self.go(View::EditApp);
     }
 
@@ -266,7 +262,7 @@ impl App {
         let Some(edit) = &self.edit_app else { return self.go(View::Apps) };
         heading(ui, area, if edit.new { "Add app" } else { "Edit app" });
         let presets = with_new(self.book.presets(), &edit.app.presets);
-        let (storing, reading) = (edit.storing, edit.reading);
+        let (step, reading) = (edit.step, edit.reading);
         let (l, r) = (area.left, area.right);
         let half = (r - l - 20.0) / 2.0;
         // The left and right half of the page, or all of it for something that stands alone.
@@ -289,17 +285,18 @@ impl App {
         let presets_in = if asked.len() % 2 == 0 { two } else { all };
         let more = extra_lines(ui, presets_in.0, presets_in.1, &presets);
         let opened = self.opened;
-        let (mut pick, mut change) = (false, false);
+        let (mut pick, mut change, mut fetch) = (false, false, false);
 
         scroll(ui, area, "edit-app", TOP, area.foot - 12.0, |ui| {
             ui.scope(|ui| {
                 let drop = kit::arrive(ui, opened, 0);
                 let edit = self.edit_app.as_mut().unwrap();
                 let from_new_file = edit.source.is_some();
-                let second = zipped || from_new_file && !reading && !edit.source.as_ref().is_some_and(|s| zips::is_zip(s));
+                let second = zipped || from_new_file && !reading && edit.got.is_none() && !edit.source.as_ref().is_some_and(|s| zips::is_zip(s));
                 let head = if second { 108.0 } else { 64.0 };
-                let space = row(ui, area, head + 20.0 + (1 + asked.len().div_ceil(2)) as f32 * BLOCK + more).translate(vec2(0.0, drop));
-                if storing.is_some() {
+                let fields = (2 + asked.len().div_ceil(2)) as f32 * BLOCK - LAST;
+                let space = row(ui, area, head + 20.0 + fields + more).translate(vec2(0.0, drop));
+                if step.is_some() {
                     ui.disable();
                 }
 
@@ -307,7 +304,7 @@ impl App {
                 let have = !file.is_empty();
                 kit::tile(ui, Rect::from_min_size(space.min, vec2(space.width(), head)), 0.0);
                 let mid = space.top() + 32.0;
-                let b = small(ui, pos2(r - PAD, mid), if have { "Replace" } else { "Choose file" }, if have { Look::Glass } else { Look::Primary }, storing.is_none());
+                let b = small(ui, pos2(r - PAD, mid), if have { "Replace" } else { "Choose file" }, if have { Look::Glass } else { Look::Primary }, step.is_none());
                 pick = b.clicked();
                 let mut x = l + PAD;
                 let mut wide = b.rect.left() - x - 16.0;
@@ -317,9 +314,10 @@ impl App {
                     x += 46.0;
                     wide -= 46.0;
                     // A portable app has no kind of installer to name.
-                    let about = if reading { "Looking inside" } else if edit.app.portable { "" } else { edit.app.kind.label() };
+                    let kind = if edit.app.portable { "" } else { edit.app.kind.label() };
+                    let about = if reading { "Looking inside".to_owned() } else { [kind, edit.version()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ") };
                     line(ui, pos2(x, if about.is_empty() { mid } else { mid - 10.0 }), Align2::LEFT_CENTER, &file, body(15.0), TEXT, wide);
-                    line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, about, body(13.0), DIM, wide);
+                    line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &about, body(13.0), DIM, wide);
                 } else {
                     line(ui, pos2(x, mid), Align2::LEFT_CENTER, "No installer chosen", body(15.0), DIM, wide);
                 }
@@ -327,7 +325,7 @@ impl App {
                 if zipped {
                     let several = edit.programs.len() > 1;
                     if several {
-                        change = small(ui, pos2(r - PAD, y), "Change", Look::Glass, storing.is_none() && !reading).clicked();
+                        change = small(ui, pos2(r - PAD, y), "Change", Look::Glass, step.is_none() && !reading).clicked();
                     }
                     line(ui, pos2(l + PAD, y), Align2::LEFT_CENTER, &format!("Runs {}", edit.app.inside), body(14.0), TEXT, if several { r - l - 2.0 * PAD - SMALL.x - 16.0 } else { r - l - 2.0 * PAD });
                 } else if second {
@@ -339,6 +337,13 @@ impl App {
 
                 let mut y = space.top() + head + 20.0;
                 let below = |(a, b): (f32, f32), y: f32| Rect::from_min_max(pos2(a, y + 22.0), pos2(b, y + 22.0 + kit::FIELD_H));
+                kit::label(ui, pos2(l, y), "Download link");
+                let link = below((l, r - SMALL.x - GAP), y);
+                let ready = !edit.app.link.trim().is_empty() && step.is_none() && !reading;
+                let typed = kit::field(ui, link, "link", &mut edit.app.link, "GitHub project or direct link to the installer", body(15.0));
+                fetch = small(ui, pos2(r, link.center().y), if edit.new { "Download" } else { "Update" }, Look::Glass, ready).clicked();
+                fetch |= ready && typed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                y += BLOCK;
                 // A portable app is listed under the name it gets here.
                 let alone = edit.new || edit.app.portable;
                 let name_in = if alone { all } else { one };
@@ -393,16 +398,16 @@ impl App {
         if pick {
             self.asks.push(Ask::Installer);
         }
+        if fetch {
+            return self.download(None);
+        }
 
         let edit = self.edit_app.as_ref().unwrap();
-        if let Some(share) = storing {
-            let stopping = edit.stop.load(Ordering::Relaxed);
-            if kit::spread(ui, l, r, area.foot, &[("Cancel", Look::Glass, !stopping)])[0] {
-                edit.stop.store(true, Ordering::Relaxed);
+        if let Some(step) = step {
+            let (said, share) = words(step);
+            if progress_row(ui, area, &said, share, edit.stop.load(Ordering::Relaxed)) {
+                self.stop_download();
             }
-            let mid = area.foot + kit::PILL_H / 2.0;
-            let text = line(ui, pos2(r, mid), Align2::RIGHT_CENTER, &format!("Copying {:.0}%", share * 100.0), body(14.0), TEXT, 120.0);
-            kit::dots(ui, pos2(l + 184.0, mid), text.left() - l - 204.0, share);
             return;
         }
         let ready = !edit.app.name.trim().is_empty() && (edit.source.is_some() || !edit.app.file.is_empty()) && !edit.reading;
@@ -429,6 +434,18 @@ impl App {
     pub(super) fn save_app(&mut self, test: bool) {
         let edit = self.edit_app.as_mut().unwrap();
         let mut app = edit.app.clone();
+        app.link = app.link.trim().to_owned();
+        if !app.link.is_empty()
+            && let Err(why) = source::read(&app.link)
+        {
+            return self.complain(why);
+        }
+        // What the server called the file only means something for that file and that link.
+        if edit.source.is_some() {
+            (app.version, app.mark) = edit.got.as_ref().map(|g| (g.version.clone(), if g.link == app.link { g.mark.clone() } else { String::new() })).unwrap_or_default();
+        } else if self.book.apps.iter().any(|a| a.id == app.id && a.link != app.link) {
+            app.mark.clear();
+        }
         app.name = app.name.trim().to_owned();
         app.args = app.args.trim().to_owned();
         app.listed_as = app.listed_as.trim().to_owned();
@@ -442,10 +459,12 @@ impl App {
             app.id = book::new_id(&app.name, self.book.apps.iter().map(|a| a.id.as_str()));
         }
         if let Some(source) = edit.source.clone() {
-            edit.storing = Some(0.0);
+            edit.step = Some(Step::Storing(0.0));
             // A different installer takes its own time.
             app.usual = 0;
-            let (whole, ico, stop, folders) = (edit.whole_folder, edit.ico.take(), edit.stop.clone(), self.folders.clone());
+            let (whole, ico, stop, folders) = (edit.whole_folder, edit.ico.clone(), edit.stop.clone(), self.folders.clone());
+            // A download stays until it's stored.
+            let hold = edit.got.clone();
             self.spawn(move |send| {
                 let mut last = Instant::now();
                 let done = tasks::store(&folders, app, &source, whole, ico.as_deref(), &mut |share| {
@@ -455,6 +474,7 @@ impl App {
                     }
                     !stop.load(Ordering::Relaxed)
                 });
+                drop(hold);
                 send(super::Msg::Stored(done));
             });
             return;
@@ -673,15 +693,16 @@ impl App {
         self.tabs(ui, area);
         let opened = self.opened;
         scroll(ui, area, "maintenance", TOP, area.full.bottom() - MARGIN + 8.0, |ui| {
-            for part in 0..6 {
+            for part in 0..7 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
                     match part {
                         0 => self.antivirus_part(ui, area, drop),
                         1 => self.integrity_part(ui, area, drop),
-                        2 => self.shop_part(ui, area, drop),
-                        3 => self.logs_part(ui, area, drop),
-                        4 => self.records_part(ui, area, drop),
+                        2 => self.updates_part(ui, area, drop),
+                        3 => self.shop_part(ui, area, drop),
+                        4 => self.logs_part(ui, area, drop),
+                        5 => self.records_part(ui, area, drop),
                         _ => self.update_part(ui, area, drop),
                     }
                 });
@@ -1218,7 +1239,7 @@ fn spec_tile(ui: &Ui, rect: Rect, block: &Block, draw: bool) -> f32 {
 }
 
 /// One tile of the maintenance page: a title, how it's going, and buttons on the right.
-struct Part {
+pub(super) struct Part {
     /// Right end and middle of the next button.
     next: Pos2,
     /// Where anything below the head goes.
@@ -1229,7 +1250,7 @@ struct Part {
 
 impl Part {
     #[allow(clippy::too_many_arguments)]
-    fn new(ui: &mut Ui, area: Area, drop: f32, title: &str, text: &str, why: Option<&Trouble>, more: f32, buttons: usize) -> Part {
+    pub(super) fn new(ui: &mut Ui, area: Area, drop: f32, title: &str, text: &str, why: Option<&Trouble>, more: f32, buttons: usize) -> Part {
         let left = area.left + PAD + 4.0;
         let wide = area.right - PAD - buttons as f32 * (SMALL.x + GAP) - left - 10.0;
         let why_h = why.map_or(0.0, |t| kit::height(ui, &t.why, body(13.0), wide) + 6.0);
@@ -1248,7 +1269,7 @@ impl Part {
     }
 
     /// Adds a button to the left of the ones before it, so the affirmative one goes first.
-    fn button(&mut self, ui: &mut Ui, text: &str, look: Look, enabled: bool) -> bool {
+    pub(super) fn button(&mut self, ui: &mut Ui, text: &str, look: Look, enabled: bool) -> bool {
         let r = ui.push_id(self.id, |ui| small(ui, self.next, text, look, enabled)).inner;
         self.next.x = r.rect.left() - GAP;
         r.clicked()

@@ -43,12 +43,13 @@ fn stand_in() -> Option<String> {
 /// The newest release, if it's newer than this one.
 pub fn check() -> Result<Option<Release>, Trouble> {
     let url = stand_in().unwrap_or_else(|| format!("{PAGE}/latest/download")) + "/latest.toml";
-    let mut text = Vec::new();
-    net::get(&url, &mut |piece, _| {
-        text.extend_from_slice(piece);
-        if text.len() > 64 << 10 { Err(odd("far too long").fact("Address", &url)) } else { Ok(()) }
-    })?;
-    let release = read(&String::from_utf8_lossy(&text)).map_err(|t| t.fact("Address", &url))?;
+    let answer = net::ask(&url, "")?;
+    match answer.code() {
+        200 => {}
+        404 => return Err(Trouble::new("No update information found", "The download page answered, but it has no released version.", "Try again later, or look at the project's page.").fact("Address", &url).fact("Answer", 404)),
+        _ => return Err(answer.refused()),
+    }
+    let release = read(&answer.text(64 << 10)?).map_err(|t| t.fact("Address", &url))?;
     Ok(newer(&release.version, VERSION).then_some(release))
 }
 
@@ -85,7 +86,7 @@ fn download(url: &str, to: &Path, release: &Release, step: &mut dyn FnMut(f32)) 
     let failed = |e: &std::io::Error| Trouble::io("Couldn't save the update", e).path("File", to);
     let mut file = File::create(to).map_err(|e| failed(&e))?;
     let (mut sha, mut got) = (Sha256::new(), 0u64);
-    net::get(url, &mut |piece, _| {
+    net::get(url, &mut |piece| {
         sha.update(piece);
         got += piece.len() as u64;
         step((got as f32 / release.size.max(1) as f32).min(1.0));

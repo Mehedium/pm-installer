@@ -44,7 +44,11 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// `text` without the characters Windows doesn't allow in a file name, or `other` if nothing's
 /// left of it.
 pub fn name(text: &str, other: &str) -> String {
-    let clean: String = text.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).take(60).collect();
+    name_within(text, other, 60)
+}
+
+pub fn name_within(text: &str, other: &str, most: usize) -> String {
+    let clean: String = text.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).take(most).collect();
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').trim_end().to_owned();
     if clean.is_empty() { other.to_owned() } else { clean }
 }

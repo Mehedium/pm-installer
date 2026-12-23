@@ -22,6 +22,92 @@ use std::{
 };
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
+/// Stands in for GitHub and other sites, on this PC only.
+pub mod web {
+    use std::{
+        collections::HashMap,
+        io::{self, BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        path::PathBuf,
+        sync::{Mutex, OnceLock},
+        thread,
+        time::Duration,
+    };
+
+    #[derive(Clone, Default)]
+    pub struct Reply {
+        pub code: u32,
+        /// Extra lines, each with its line break.
+        pub headers: String,
+        pub body: Vec<u8>,
+        /// Sent after the body, then zeros until there are this many bytes.
+        pub file: Option<(PathBuf, u64)>,
+        /// Megabytes a second, 0 for as fast as it goes.
+        pub speed: u64,
+    }
+
+    impl Reply {
+        pub fn new(code: u32, body: &[u8]) -> Reply {
+            Reply { code, body: body.to_vec(), ..Reply::default() }
+        }
+    }
+
+    static PAGES: Mutex<Option<HashMap<String, Reply>>> = Mutex::new(None);
+
+    /// Its address, without a slash at the end. The first call starts it.
+    pub fn base() -> &'static str {
+        static BASE: OnceLock<String> = OnceLock::new();
+        BASE.get_or_init(|| {
+            let server = TcpListener::bind("127.0.0.1:0").expect("a free port");
+            let port = server.local_addr().expect("an address").port();
+            thread::spawn(move || {
+                for visitor in server.incoming().flatten() {
+                    thread::spawn(move || answer(visitor));
+                }
+            });
+            format!("http://127.0.0.1:{port}")
+        })
+    }
+
+    pub fn put(path: &str, reply: Reply) {
+        PAGES.lock().unwrap().get_or_insert_default().insert(path.to_owned(), reply);
+    }
+
+    fn answer(visitor: TcpStream) -> io::Result<()> {
+        let mut lines = BufReader::new(&visitor).lines();
+        let first = lines.next().unwrap_or(Ok(String::new()))?;
+        let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+        let mut known = String::new();
+        for line in lines {
+            let line = line?;
+            if line.is_empty() {
+                break;
+            }
+            if let Some(tag) = line.strip_prefix("If-None-Match: ") {
+                known = format!("ETag: {tag}\r\n");
+            }
+        }
+        let mut reply = PAGES.lock().unwrap().as_ref().and_then(|p| p.get(&path).cloned()).unwrap_or(Reply::new(404, b""));
+        if !known.is_empty() && reply.headers.contains(&known) {
+            reply = Reply::new(304, b"");
+        }
+        let size = reply.file.as_ref().map_or(reply.body.len() as u64, |f| f.1);
+        let mut out = &visitor;
+        write!(out, "HTTP/1.1 {} Demo\r\n{}Content-Length: {size}\r\nConnection: close\r\n\r\n", reply.code, reply.headers)?;
+        if let Some((file, size)) = &reply.file {
+            reply.body = std::fs::read(file)?;
+            reply.body.resize((*size).max(reply.body.len() as u64) as usize, 0);
+        }
+        for piece in reply.body.chunks(1 << 20) {
+            out.write_all(piece)?;
+            if reply.speed > 0 {
+                thread::sleep(Duration::from_millis(1000 / reply.speed));
+            }
+        }
+        out.flush()
+    }
+}
+
 /// Stands in for Windows' list of installed apps.
 const KEY: &str = "Software\\PM Installer demo";
 static ON: AtomicBool = AtomicBool::new(false);
@@ -76,6 +162,58 @@ pub fn act_as_installer() {
     }
     register(&name);
     exit(if what == "restart" { 3010 } else { 0 })
+}
+
+/// Whether a file is one of the pretend ones. Anything else could really change this PC.
+pub fn pretend(file: &Path) -> bool {
+    win::product_name(file).is_some_and(|n| n == "PM Installer")
+}
+
+/// Projects on a GitHub of its own, with newer versions of some of the apps.
+fn projects(apps: &mut [App]) -> io::Result<()> {
+    let exe = env::current_exe()?;
+    let publish = |repo: &str, tag: &str, files: &[(&str, PathBuf, u64, &str)], speed: u64| {
+        let files: Vec<String> = files
+            .iter()
+            .map(|(name, from, megabytes, sha256)| {
+                let path = format!("/files/{repo}/{tag}/{}", name.replace(' ', "%20"));
+                let size = fs::metadata(from).map_or(0, |m| m.len()).max(megabytes << 20);
+                web::put(&path, web::Reply { file: Some((from.clone(), size)), speed, ..web::Reply::new(200, b"") });
+                let digest = if sha256.is_empty() { "null".to_owned() } else { format!("\"sha256:{sha256}\"") };
+                format!(r#"{{"name":"{name}","size":{size},"digest":{digest},"browser_download_url":"{}{path}"}}"#, web::base())
+            })
+            .collect();
+        let text = format!(r#"{{"tag_name":"{tag}","assets":[{}]}}"#, files.join(","));
+        web::put(&format!("/api/repos/pm-demo/{repo}/releases/latest"), web::Reply::new(200, text.as_bytes()));
+    };
+    let zip = place().join("downloads newer").join("IrfanView.zip");
+    zipped(&zip, &["IrfanView setup.exe", "Read this too.exe"])?;
+    for app in apps {
+        let (repo, version) = match app.id.as_str() {
+            "google-chrome" => ("chrome", "131.0"),
+            "7-zip" => ("7-zip", "24.08"),
+            "notepad" => ("notepad", "8.9.9"),
+            "libreoffice" => ("libreoffice", "24.8"),
+            "irfanview" => ("irfanview", "4.70"),
+            "discord" => ("discord", ""),
+            _ => continue,
+        };
+        app.link = format!("github.com/pm-demo/{repo}");
+        app.version = version.into();
+        let file = app.file.as_str();
+        match repo {
+            "chrome" => publish(repo, "v143.0", &[(file, exe.clone(), 90, "")], 12),
+            "7-zip" => publish(repo, "26.06", &[(file, exe.clone(), 12, "")], 8),
+            "notepad" => publish(repo, "v8.9.9", &[(file, exe.clone(), 11, &app.files[0].sha256)], 0),
+            "libreoffice" => publish(repo, "26.2", &[(file, exe.clone(), 70, "")], 20),
+            "irfanview" => publish(repo, "4.75", &[(file, zip.clone(), 0, "")], 4),
+            // Discord's is gone.
+            _ => {}
+        }
+    }
+    let more = [("Paint.Tool.3.2.x64.setup.exe", 24), ("Paint.Tool.3.2.x86.setup.exe", 21), ("Paint.Tool.3.2.x64.portable.exe", 24)];
+    publish("paint-tool", "v3.2", &more.map(|(name, megabytes)| (name, exe.clone(), megabytes, "")), 8);
+    Ok(())
 }
 
 /// Answers for Windows Defender, so the real one is never asked or changed.
@@ -215,6 +353,7 @@ pub fn set_up() -> io::Result<()> {
         let portable = args.is_empty();
         apps.push(App { id, name: name.into(), file: file.into(), inside: inside.into(), portable, args: args.into(), silent: !portable, presets: vec!["Home".into()], files: vec![record], ..App::default() });
     }
+    projects(&mut apps)?;
     let command = |name: &str, script: &str, presets: &[&str]| Command {
         id: new_id(name, [].into_iter()),
         name: name.into(),
@@ -252,7 +391,7 @@ pub fn set_up() -> io::Result<()> {
 
 /// Deletes everything the demo made.
 pub fn clear() {
-    for dir in ["drive", "main PC", "downloads", "this PC"] {
+    for dir in ["drive", "main PC", "downloads", "downloads newer", "this PC"] {
         let _ = fs::remove_dir_all(place().join(dir));
     }
     let _ = fs::remove_file(place().join("excluded"));

@@ -35,13 +35,19 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct App {
     /// Its folder inside `apps`.
     pub id: String,
     pub name: String,
     /// The installer, inside that folder.
     pub file: String,
+    /// What to run in it, when `file` is a zip.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub inside: String,
+    /// It runs as it is. A folder and shortcuts are all it needs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portable: bool,
     pub kind: Kind,
     #[serde(default)]
     pub args: String,
@@ -67,9 +73,31 @@ impl App {
         self.files.iter().map(|f| f.size).sum()
     }
 
+    pub fn zipped(&self) -> bool {
+        !self.inside.is_empty()
+    }
+
+    /// Whether it goes ahead without anyone answering a window.
+    pub fn quiet(&self) -> bool {
+        self.silent || self.portable
+    }
+
     /// Whether it can install while others do.
     pub fn shares(&self) -> bool {
-        self.silent && self.kind.runs_beside_others()
+        self.portable || self.silent && self.kind.runs_beside_others()
+    }
+
+    pub fn type_text(&self) -> String {
+        match (self.portable, self.zipped()) {
+            (true, _) => "Portable app".into(),
+            (_, true) => format!("{} in a zip", self.kind.label()),
+            _ => self.kind.label().into(),
+        }
+    }
+
+    /// Where its icon is kept, if not in its installer.
+    pub fn ico(&self, folders: &Folders) -> PathBuf {
+        folders.app(&self.id).join("icon.ico")
     }
 }
 
@@ -121,6 +149,11 @@ impl Folders {
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
+
+    /// For logs that can't be written to the drive.
+    pub fn logs_here(&self) -> PathBuf {
+        self.work.with_file_name("logs")
+    }
 }
 
 /// A folder name made from an app's name, unlike any in `taken`.
@@ -140,7 +173,7 @@ impl Book {
     fn parse(text: &str) -> Result<Book, String> {
         let book: Book = toml::from_str(text).map_err(|e| e.message().to_owned())?;
         for app in &book.apps {
-            let inside = files::stays_inside(&app.id) && files::stays_inside(&app.file) && app.files.iter().all(|f| files::stays_inside(&f.path));
+            let inside = files::stays_inside(&app.id) && files::stays_inside(&app.file) && (!app.zipped() || files::stays_inside(&app.inside)) && app.files.iter().all(|f| files::stays_inside(&f.path));
             if !inside || app.id.contains(['\\', '/']) {
                 return Err(format!("{} points outside its folder", app.name));
             }
@@ -230,6 +263,7 @@ mod tests {
                 listed_as: "7-Zip 24.08 (x64)".into(),
                 usual: 7,
                 files: vec![files::Record { path: "7z.exe".into(), size: 5, sha256: "00".into() }],
+                ..App::default()
             }],
             commands: vec![Command { id: "x".into(), name: "X".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 }],
         }
@@ -260,8 +294,14 @@ mod tests {
     #[test]
     fn refuses_paths_outside_the_folder() {
         let mut book = sample();
+        let refused = |book: &Book| Book::parse(&toml::to_string(book).unwrap()).is_err();
+        (book.apps[0].inside, book.apps[0].portable) = ("App\\app.exe".into(), true);
+        assert!(!refused(&book));
+        book.apps[0].inside = "..\\app.exe".into();
+        assert!(refused(&book));
+        book.apps[0].inside.clear();
         book.apps[0].file = "..\\..\\evil.exe".into();
-        assert!(Book::parse(&toml::to_string(&book).unwrap()).is_err());
+        assert!(refused(&book));
     }
 
     #[test]

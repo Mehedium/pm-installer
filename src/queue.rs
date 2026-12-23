@@ -5,12 +5,12 @@ use crate::{
     eta, files,
     installer::{self, Kind, Verdict},
     pc::Pc,
-    shell,
+    portable, shell,
     shop::{Card, Places},
     stats::{self, Facts},
     tasks,
     trouble::{Trouble, this_pc},
-    win,
+    win, zips,
 };
 use std::{
     collections::VecDeque,
@@ -146,7 +146,8 @@ pub struct Setup {
     /// Bytes a second last time, or 0.
     pub copy_speed: f32,
     /// Left on this PC once something has been installed.
-    pub card: Option<(Card, Places)>,
+    pub card: Option<Card>,
+    pub places: Places,
 }
 
 impl Queue {
@@ -213,6 +214,13 @@ struct Ready {
     file: PathBuf,
     locks: Vec<File>,
     copied: Option<PathBuf>,
+}
+
+/// Where the file to run ended up, and `dir` if that's a copy.
+struct Copied {
+    file: PathBuf,
+    locks: Vec<File>,
+    dir: Option<PathBuf>,
 }
 
 enum News {
@@ -283,9 +291,11 @@ impl Shared {
         }
 
         let installed = self.run.lock().unwrap().items.iter().any(|i| matches!((&i.job, &i.state), (Job::App(_), State::Done { .. })));
-        let card = self.setup.card.as_ref().filter(|_| installed).map(|(card, places)| card.put(places, &self.folders.work));
+        let card = self.setup.card.as_ref().filter(|_| installed).map(|card| card.put(&self.setup.places));
 
         let _ = files::clear(&self.folders.work);
+        // Goes if it's empty, because the portable apps in this run failed or were cancelled.
+        let _ = fs::remove_dir(&self.setup.places.programs);
         let mut run = self.run.lock().unwrap();
         for item in &run.items {
             log.add(item);
@@ -396,9 +406,68 @@ impl Shared {
     /// Copies an app to this PC, or opens it on the drive, checking every file on the way.
     fn prepare(&self, index: usize, app: App) -> Option<Ready> {
         self.set(index, State::Copying(0.0));
-        let source = self.folders.app(&app.id);
-        let target = self.folders.work.join(&app.id);
         let _ = fs::create_dir_all(&self.folders.work);
+        if app.files.is_empty() {
+            self.fail(index, Trouble { what: "No installer on record".into(), ..tasks::no_files() });
+            return None;
+        }
+        let begun = Instant::now();
+        let target = if app.portable {
+            // Beside its final place, so that moving it there takes no time.
+            self.setup.places.programs.join(format!("{}.new", files::name(&app.name, &app.id)))
+        } else {
+            self.folders.work.join(&app.id)
+        };
+        let _ = files::clear(&target);
+        let result = if app.zipped() { self.unpack(index, &app, &target) } else { self.copy(index, &app, &target) };
+        let copy = match result {
+            Ok(copy) => copy,
+            Err(trouble) => {
+                let _ = files::clear(&target);
+                if self.cancelled(index) {
+                    self.set(index, State::Skipped);
+                } else {
+                    self.fail(index, trouble);
+                }
+                return None;
+            }
+        };
+        let straight = copy.dir.is_none();
+        {
+            let mut run = self.run.lock().unwrap();
+            run.copied.0 += app.size() as f32;
+            run.copied.1 += begun.elapsed().as_secs_f32();
+            // Small files say little about the drive.
+            if run.copy_speed == 0.0 || run.measured() {
+                run.copy_speed = run.copied.0 / run.copied.1.max(0.05);
+            }
+            run.items[index].ready = true;
+            (run.items[index].facts.copied, run.items[index].facts.straight) = (begun.elapsed(), straight);
+        }
+        self.set(index, State::Queued);
+        Some(Ready { index, file: copy.file, app, locks: copy.locks, copied: copy.dir })
+    }
+
+    /// Gets the number of bytes in each read, shows how far it is, and returns false to stop.
+    fn progress(&self, index: usize, total: u64) -> impl FnMut(u64) -> bool {
+        let (mut done, mut shown) = (0u64, Instant::now());
+        move |n| {
+            done += n;
+            if shown.elapsed() > Duration::from_millis(150) {
+                shown = Instant::now();
+                self.set(index, State::Copying((done as f32 / total.max(1) as f32).min(1.0)));
+            }
+            !self.cancelled(index)
+        }
+    }
+
+    fn missing(&self, from: &Path, record: &files::Record) -> Result<(), Trouble> {
+        let gone = || tasks::unreadable(from, &std::io::ErrorKind::NotFound.into());
+        if from.exists() { Ok(()) } else { Err(Trouble { what: format!("{} is missing from the drive", record.path), ..gone() }) }
+    }
+
+    fn copy(&self, index: usize, app: &App, target: &Path) -> Result<Copied, Trouble> {
+        let source = self.folders.app(&app.id);
         // Room for the copy, the install itself, and some to spare.
         let free = win::free_space(&self.folders.work);
         let tight = free < app.size() * 3 + (2 << 30);
@@ -406,32 +475,11 @@ impl Shared {
         if tight && !app.from_drive {
             self.note(index, format!("Straight from the drive, since this PC has only {} free", files::size_text(free)));
         }
-        if app.files.is_empty() {
-            self.fail(index, Trouble { what: "No installer on record".into(), ..tasks::no_files() });
-            return None;
-        }
-        let total = app.size().max(1);
-        let mut done = 0u64;
-        let begun = Instant::now();
-        let mut shown = begun;
+        let mut step = self.progress(index, app.size());
         let mut locks = Vec::new();
-        let _ = fs::remove_dir_all(&target);
         for record in &app.files {
             let from = source.join(&record.path);
-            if !from.exists() {
-                let _ = fs::remove_dir_all(&target);
-                let trouble = tasks::unreadable(&from, &std::io::ErrorKind::NotFound.into());
-                self.fail(index, Trouble { what: format!("{} is missing from the drive", record.path), ..trouble });
-                return None;
-            }
-            let mut step = |n: u64| {
-                done += n;
-                if shown.elapsed() > Duration::from_millis(150) {
-                    shown = Instant::now();
-                    self.set(index, State::Copying((done as f32 / total as f32).min(1.0)));
-                }
-                !self.cancelled(index)
-            };
+            self.missing(&from, record)?;
             let result = if from_drive {
                 files::lock(&from).and_then(|f| {
                     let hash = files::hash(&f, None, &mut step)?;
@@ -441,43 +489,70 @@ impl Shared {
                 let to = target.join(&record.path);
                 files::copy(&from, &to, &mut step).and_then(|hash| Ok((hash, files::lock(&to)?)))
             };
-            let failed = match result {
-                Ok(((hash, _), lock)) if hash == record.sha256 => {
-                    locks.push(lock);
-                    continue;
-                }
-                Ok(((hash, size), _)) => Trouble { what: format!("{} has changed since it was added", record.path), ..tasks::changed(&from, record, &hash, size) },
-                Err(e) => Trouble { what: format!("Couldn't read {}", record.path), ..tasks::unreadable(&from, &e) }.path("Copying to", &target),
-            };
-            drop(locks);
-            let _ = fs::remove_dir_all(&target);
-            if self.cancelled(index) {
-                self.set(index, State::Skipped);
-            } else {
-                self.fail(index, failed);
+            match result {
+                Ok(((hash, _), lock)) if hash == record.sha256 => locks.push(lock),
+                Ok(((hash, size), _)) => return Err(altered(&from, record, &hash, size)),
+                Err(e) => return Err(Trouble { what: format!("Couldn't read {}", record.path), ..tasks::unreadable(&from, &e) }.path("Copying to", target)),
             }
-            return None;
         }
-        {
-            let mut run = self.run.lock().unwrap();
-            run.copied.0 += total as f32;
-            run.copied.1 += begun.elapsed().as_secs_f32();
-            // Small files say little about the drive.
-            if run.copy_speed == 0.0 || run.measured() {
-                run.copy_speed = run.copied.0 / run.copied.1.max(0.05);
+        let base = if from_drive { &source } else { target };
+        Ok(Copied { file: base.join(&app.file), locks, dir: (!from_drive).then(|| target.to_owned()) })
+    }
+
+    /// The same for an app in a zip. What comes out only counts if the whole zip is the one that
+    /// was added.
+    fn unpack(&self, index: usize, app: &App, target: &Path) -> Result<Copied, Trouble> {
+        let record = app.files.iter().find(|f| f.path == app.file).unwrap_or(&app.files[0]);
+        let from = self.folders.app(&app.id).join(&record.path);
+        self.missing(&from, record)?;
+        fs::create_dir_all(target).map_err(|e| Trouble::io("Couldn't unpack it to this PC", &e).path("Folder", target))?;
+        let room = |needs: u64| {
+            let free = win::free_space(target);
+            // An installer puts it all on the disk a second time.
+            let needs = if app.portable { needs } else { needs * 2 } + (200 << 20);
+            if free >= needs {
+                return Ok(());
             }
-            run.items[index].ready = true;
-            (run.items[index].facts.copied, run.items[index].facts.straight) = (begun.elapsed(), from_drive);
+            Err(Trouble::new("Not enough room on this PC", format!("Unpacking and installing it takes about {}, and this PC has {} free.", files::size_text(needs), files::size_text(free)), "Free up some space and try again.").path("Folder", target))
+        };
+        let mut step = self.progress(index, record.size);
+        let out = zips::unpack(&from, target, app.portable, &room, &mut step).map_err(|e| Trouble { what: format!("Couldn't read {}", record.path), ..tasks::unreadable(&from, &e) }.path("Unpacking to", target))?;
+        if out.hash != record.sha256 {
+            return Err(altered(&from, record, &out.hash, out.size));
         }
-        self.set(index, State::Queued);
-        let base = if from_drive { &source } else { &target };
-        Some(Ready { index, file: base.join(&app.file), app, locks, copied: (!from_drive).then_some(target) })
+        let (locks, root) = out.files.map_err(|t| t.path("Zip", &from))?;
+        let file = target.join(app.inside.get(root.len()..).unwrap_or(&app.inside));
+        if !file.exists() {
+            return Err(Trouble::new("The file to run isn't in the zip", "The zip was replaced by one with other names inside, or the antivirus took the file.", "Edit the app and pick the zip again.").path("Looked for", &file));
+        }
+        Ok(Copied { file, locks, dir: Some(target.to_owned()) })
+    }
+
+    /// Moves a portable app into place.
+    fn place(&self, mut ready: Ready, started: Instant) {
+        let index = ready.index;
+        // Held until now, so nothing could change them.
+        ready.locks.clear();
+        let result = portable::put(&ready.app, ready.copied.as_deref().unwrap_or(Path::new("")), &ready.file, &self.setup.places);
+        let took = started.elapsed();
+        self.learn(index, |f| f.ran = took);
+        ready.clean();
+        match result {
+            Ok((folder, version)) => {
+                self.learn(index, |f| (f.folder, f.version) = (folder, version));
+                self.set(index, State::Done { took, sure: true, restart: false });
+            }
+            Err(trouble) => self.fail(index, trouble),
+        }
     }
 
     fn install(&self, ready: Ready, crowded: &AtomicBool) {
         let index = ready.index;
         let stop = self.run.lock().unwrap().items[index].stop.clone();
         let Some(started) = self.begin(index) else { return ready.clean() };
+        if ready.app.portable {
+            return self.place(ready, started);
+        }
         if !ready.app.silent {
             self.note(index, "Follow the steps in its own window");
         }
@@ -549,7 +624,7 @@ impl Shared {
     fn attempt(&self, ready: &Ready, stop: &AtomicBool, before: &[String], started: Instant) -> Result<bool, Trouble> {
         let dir = ready.file.parent().unwrap_or(Path::new("."));
         let kind = ready.app.kind;
-        let about = |t: Trouble| t.path("Installer", &ready.file).fact("Type", kind.label());
+        let about = |t: Trouble| t.path("Installer", &ready.file).fact("Type", ready.app.type_text());
         if kind == Kind::Msix {
             let out = shell::run(&format!("Add-AppxPackage -Path {}", shell::quote(ready.file.display())), &self.folders.work, stop).map_err(|e| about(Trouble::io("PowerShell didn't start", &e)))?;
             return if out.stopped {
@@ -647,6 +722,10 @@ impl Shared {
     }
 }
 
+fn altered(from: &Path, record: &files::Record, hash: &str, size: u64) -> Trouble {
+    Trouble { what: format!("{} has changed since it was added", record.path), ..tasks::changed(from, record, hash, size) }
+}
+
 fn stopped_halfway() -> Trouble {
     Trouble::new("Cancelled", "You cancelled it while it was installing.", "Try again to finish it. Parts of the app may be left on this PC until then.")
 }
@@ -716,7 +795,7 @@ impl Log {
         if put(folders.logs()).is_ok() {
             return None;
         }
-        put(folders.work.with_file_name("logs")).ok()
+        put(folders.logs_here()).ok()
     }
 }
 
@@ -747,7 +826,7 @@ mod tests {
             fs::create_dir_all(folders.app(&id)).unwrap();
             fs::write(folders.app(&id).join("setup.bat"), &text).unwrap();
             let record = files::Record { path: "setup.bat".into(), size: text.len() as u64, sha256: files::hash_text(&text) };
-            App { id, name: name.into(), file: "setup.bat".into(), kind, args: String::new(), silent: true, from_drive: false, presets: vec![], listed_as: listed_as.into(), usual: 0, files: vec![record] }
+            App { id, name: name.into(), file: "setup.bat".into(), kind, silent: true, listed_as: listed_as.into(), files: vec![record], ..App::default() }
         };
         let command = |name: &str, script: &str| Command { id: name.into(), name: name.into(), script: script.into(), presets: vec![], sha256: files::hash_text(script), usual: 0 };
 
@@ -757,6 +836,21 @@ mod tests {
         fs::remove_file(folders.app("missing").join("setup.bat")).unwrap();
         let mut from_drive = app("Driven", Kind::Nsis, register("Driven") + "exit 0", "Driven");
         from_drive.from_drive = true;
+        // The same in a zip, and portable apps: one that's fine, one that was swapped for another zip.
+        let zip = |name: &str, portable: bool, all: &[(&str, &[u8])]| {
+            let id = crate::book::new_id(name, [].into_iter());
+            let file = folders.app(&id).join("app.zip");
+            crate::zips::tests::make(&file, all);
+            let (sha256, size) = files::hash(File::open(&file).unwrap(), None, &mut |_| true).unwrap();
+            let record = files::Record { path: "app.zip".into(), size, sha256 };
+            App { id, name: name.into(), file: "app.zip".into(), inside: all[0].0.replace('/', "\\"), portable, kind: Kind::Nsis, silent: true, files: vec![record], ..App::default() }
+        };
+        let body = format!("@echo off\r\nif not exist \"%~dp0data\\more.txt\" exit 2\r\n{}exit 0", register("Zipped"));
+        let zipped = zip("Zipped", false, &[("Zipped 1/setup.bat", body.as_bytes()), ("Zipped 1/data/more.txt", b"more")]);
+        let program = fs::read("C:\\Windows\\System32\\whoami.exe").unwrap();
+        let carried = zip("Carried", true, &[("Carried 1/app.exe", &program), ("Carried 1/data/more.txt", b"more")]);
+        let swapped = zip("Swapped", true, &[("app.exe", &program)]);
+        crate::zips::tests::make(&folders.app("swapped").join("app.zip"), &[("app.exe", b"something else")]);
         let busy = root.join("busy.txt");
         let mut changed = command("Changed", "exit 0");
         changed.script = "exit 1".into();
@@ -774,6 +868,9 @@ mod tests {
             Job::App(app("Stuck", Kind::Nsis, sleep(300), "")),
             Job::App(from_drive),
             Job::App(app("Quiet", Kind::Nsis, "exit 0".into(), "")),
+            Job::App(zipped),
+            Job::App(carried),
+            Job::App(swapped),
             Job::Command(command("Good", "Write-Output 'all fine'")),
             Job::Command(command("Bad", "cmd /c exit 5")),
             Job::Command(changed),
@@ -792,7 +889,7 @@ mod tests {
                 drop(run);
                 queue.cancel(9);
                 // One that hasn't started yet just leaves the queue.
-                queue.cancel(15);
+                queue.cancel(18);
                 continue;
             }
             if run.over {
@@ -823,28 +920,34 @@ mod tests {
             "Stuck: Cancelled",
             "Driven: ok",
             "Quiet: not confirmed",
+            "Zipped: ok",
+            "Carried: ok",
+            "Swapped: app.zip has changed since it was added",
             "Good: ok",
             "Bad: The command failed",
             "Changed: It has changed since it was saved",
             "Never: Skipped",
         ];
         assert_eq!(results, expect);
-        assert_eq!(run.items[12].output, "all fine");
+        assert_eq!(run.items[15].output, "all fine");
+        let places = pretend_pc(&root, &key);
+        assert!(places.programs.join("Carried\\app.exe").exists() && places.programs.join("Carried\\data\\more.txt").exists() && places.links("Carried").iter().all(|l| l.exists()));
+        assert_eq!(fs::read_dir(&places.programs).unwrap().count(), 1, "nothing of the one that was swapped");
         for item in run.items.iter().filter(|i| i.state == State::Failed || matches!(i.state, State::Done { sure: false, .. })) {
             let t = item.trouble.as_ref().unwrap();
             assert!(!t.why.is_empty() && !t.fix.is_empty(), "{} doesn't explain itself: {t:?}", item.job.name());
         }
         assert!(run.items[2].trouble.as_ref().unwrap().detail.contains("Exit code: 1603"));
         assert!(run.copy_speed > 0.0 && run.took > Duration::from_secs(4) && crate::eta::left(&run, 4, 1.0) == 0.0);
-        assert!(run.restart && run.drive_free && run.good() == 7);
+        assert!(run.restart && run.drive_free && run.good() == 9);
         assert!((3..=4).contains(&most), "{most} at once");
         assert_eq!(most_solo, 1, "installers that may use Windows Installer must run alone");
         assert!(run.log_elsewhere.is_none() && !folders.work.exists(), "copies are deleted");
         assert!(run.no_card.is_none() && pretend_pc(&root, &key).used(), "the shop's card is left behind");
         let record = fs::read_to_string(stats::file(&folders)).unwrap();
         println!("{record}");
-        assert_eq!(stats::count(&folders), 15, "all but the one that never started");
-        for part in ["Alpha One,NSIS,no,no,0.0,", ",yes,installed,0,,C:\\Apps\\Alpha One 2.1,", "Broken,Unknown type,", "failed,1603,The installer failed,", "Driven,NSIS,no,yes,", "Stuck,NSIS,", "cancelled,,Cancelled,", "Bad,Command,,,,,3.0,"] {
+        assert_eq!(stats::count(&folders), 18, "all but the one that never started");
+        for part in ["Alpha One,NSIS,no,no,0.0,", ",yes,installed,0,,C:\\Apps\\Alpha One 2.1,", "Broken,Unknown type,", "failed,1603,The installer failed,", "Driven,NSIS,no,yes,", "Stuck,NSIS,", "Zipped,NSIS in a zip,no,no,", "Carried,Portable app,no,no,", "cancelled,,Cancelled,", "Bad,Command,,,,,3.0,"] {
             assert!(record.contains(part), "no {part}");
         }
         let log = fs::read_dir(folders.logs()).unwrap().next().unwrap().unwrap().path();
@@ -853,7 +956,7 @@ mod tests {
 
     fn setup(folders: &Folders, places: Places) -> Setup {
         let card = Card::new(&crate::shop::Shop { name: "A shop".into(), ..Default::default() }, folders);
-        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, card: Some((card, places)) }
+        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, card: Some(card), places }
     }
 
     fn pretend_pc(root: &Path, key: &str) -> Places {
@@ -867,7 +970,7 @@ mod tests {
         let _clean = Clean(root.clone(), key.clone());
         let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
         let script = "exit 0".to_owned();
-        let missing = App { id: "missing".into(), name: "Missing".into(), file: "setup.exe".into(), kind: Kind::Nsis, args: String::new(), silent: true, from_drive: false, presets: vec![], listed_as: String::new(), usual: 0, files: vec![files::Record { path: "setup.exe".into(), size: 1, sha256: String::new() }] };
+        let missing = App { id: "missing".into(), name: "Missing".into(), file: "setup.exe".into(), kind: Kind::Nsis, silent: true, files: vec![files::Record { path: "setup.exe".into(), size: 1, sha256: String::new() }], ..App::default() };
         let command = Command { id: "good".into(), name: "Good".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 };
         let queue = Queue::start(vec![Job::App(missing), Job::Command(command)], folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
         let started = Instant::now();

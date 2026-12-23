@@ -30,6 +30,14 @@ One folder, copied anywhere, on any drive letter.
 5. By default an app is copied to the PC first, then installed. Any app can be set to install straight from the drive. The app also does that by itself when disk space is low.
 6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed.
 
+## Zips
+
+1. An app can be one zip instead of an installer. Normal installers stay as they are.
+2. When a zip is added, the app looks inside, picks the file to run and lets the user pick another. A zip with a password, a damaged one, one that would write outside its folder, or one with nothing to run is refused with the reason.
+3. The zip is read from the drive once. It's hashed and unpacked in the same go, and nothing from it runs unless the whole zip matches its stored hash.
+4. A portable app gets a folder in `C:\Portable apps`, two shortcuts and an entry in Windows' list of apps that removes it. A newer version replaces the old one in one step and keeps files the app saved there. If the app is open, nothing changes and the message says to close it.
+5. If the unpacked app doesn't fit on the PC, it says so before unpacking.
+
 ## Long lists
 
 1. A list can hold hundreds of apps. Only what's in view is drawn.
@@ -53,7 +61,13 @@ One folder, copied anywhere, on any drive letter.
 
 1. Every failure, wait and workaround says what happened, why, and what to do next.
 2. The technical details (exit code, Windows' message, command, file, the end of the installer's log) are one click away and can be copied.
-3. A crash writes `logs\crash.txt` and says so.
+3. A crash writes a log of its own and says so.
+
+## Logs
+
+1. Maintenance opens a list of all runs, newest first, with the PC, the time and how it went. Each log can be read and copied.
+2. Logs older than a number of days the user types can be deleted. It never happens by itself, and it asks first, with the number of logs.
+3. Runs whose drive was gone at the end leave their log on the PC. Those are in the list too.
 
 ## Commands
 
@@ -101,6 +115,11 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 ## Trying it out
 
 `demo.ps1` opens the app with dummy data. Its installers, antivirus and restart are all pretend, and closing it deletes everything it made.
+
+## Any screen
+
+1. The window opens at a size that fits the screen, and stays in view when the resolution, the scaling, the screens or the taskbar change.
+2. Every page needs 760 x 560 points. A smaller window shows everything smaller instead of cutting it off. A larger one never goes beyond Windows' own scaling.
 
 ## Look
 

@@ -73,8 +73,8 @@ fn row(item: &Item, pc: &Pc, run: &Run, date: &str) -> Option<String> {
         _ => return None,
     };
     let (kind, asks, size) = match &item.job {
-        Job::App(a) => (a.kind.label(), yes(!a.silent), format!("{:.1}", a.size() as f64 / 1_048_576.0)),
-        Job::Command(_) => ("Command", String::new(), String::new()),
+        Job::App(a) => (a.type_text(), yes(!a.quiet()), format!("{:.1}", a.size() as f64 / 1_048_576.0)),
+        Job::Command(_) => ("Command".to_owned(), String::new(), String::new()),
     };
     let app = matches!(item.job, Job::App(_));
     let secs = |s: f32| format!("{s:.1}");
@@ -90,7 +90,7 @@ fn row(item: &Item, pc: &Pc, run: &Run, date: &str) -> Option<String> {
         pc.windows.split(',').next().unwrap_or_default().to_owned(),
         format!("{:.2}", pc.slowness()),
         item.job.name().to_owned(),
-        kind.to_owned(),
+        kind,
         asks,
         if app { yes(f.straight) } else { String::new() },
         size,
@@ -151,7 +151,7 @@ mod tests {
     fn adds_a_line_for_each_install() {
         let base = std::env::temp_dir().join(format!("pm installer stats-{}", std::process::id()));
         let folders = Folders { root: base.clone(), work: base.join("work") };
-        let app = App { id: "x".into(), name: "Say \"hi\", app".into(), file: "x.exe".into(), kind: Kind::Nsis, args: "/S".into(), silent: true, from_drive: false, presets: vec![], listed_as: String::new(), usual: 0, files: vec![] };
+        let app = App { id: "x".into(), name: "Say \"hi\", app".into(), file: "x.exe".into(), kind: Kind::Nsis, args: "/S".into(), silent: true, ..App::default() };
         let command = Command { id: "c".into(), name: "Tidy".into(), script: String::new(), presets: vec![], sha256: String::new(), usual: 0 };
         let facts = Facts { copied: Duration::from_millis(1500), expected: 12.0, ran: Duration::from_secs(9), beside: true, code: Some(0), folder: "C:\\Users\\Rahim\\App".into(), version: "2.1".into(), ..Facts::default() };
         let done = State::Done { took: Duration::from_secs(9), sure: true, restart: false };

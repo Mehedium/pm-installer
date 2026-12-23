@@ -30,6 +30,30 @@ pub fn read(file: &Path, side: usize, scratch: &Path) -> Option<ColorImage> {
     icon
 }
 
+/// The icon of `file` as an .ico of its own, in the sizes Windows uses.
+pub fn ico(file: &Path, scratch: &Path) -> Option<Vec<u8>> {
+    const SIDES: [u32; 4] = [256, 48, 32, 16];
+    let pictures = SIDES.iter().map(|side| read(file, *side as usize, scratch).map(|p| plain(&p))).collect::<Option<Vec<_>>>()?;
+    Some(crate::shop::ico(&SIDES, &pictures))
+}
+
+/// A picture the way icon files hold them: a header, rows from the bottom up, and an empty mask.
+fn plain(picture: &ColorImage) -> Vec<u8> {
+    let [w, h] = picture.resolution();
+    let mut out = Vec::new();
+    for n in [40, w as u32, 2 * h as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+        out.extend(n.to_le_bytes());
+    }
+    for row in picture.pixels().rchunks_exact(w) {
+        out.extend(row.iter().flat_map(|p| {
+            let [r, g, b, a] = p.to_srgba_unmultiplied();
+            [b, g, r, a]
+        }));
+    }
+    out.resize(out.len() + w.div_ceil(32) * 4 * h, 0);
+    out
+}
+
 fn from_program(file: &Path, side: usize) -> Option<ColorImage> {
     // Sizes nearly every icon is drawn in come straight from the file. Others are made from the
     // largest one, since Windows is bad at resizing.

@@ -13,10 +13,13 @@ mod files;
 mod guard;
 mod icons;
 mod installer;
+mod logs;
 mod net;
 mod pc;
+mod portable;
 mod queue;
 mod raster;
+mod screen;
 mod shell;
 mod shop;
 mod specs;
@@ -26,6 +29,7 @@ mod trouble;
 mod ui;
 mod update;
 mod win;
+mod zips;
 
 use egui::{Context, ViewportId};
 use std::{
@@ -38,6 +42,7 @@ use winit::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
     platform::windows::{Color, IconExtWindows, WindowAttributesExtWindows, WindowExtWindows},
     window::{Icon, Theme, UserAttentionType, Window, WindowId},
 };
@@ -45,8 +50,13 @@ use winit::{
 /// 60 frames a second at most, since nothing else paces a CPU-drawn window.
 const FRAME: Duration = Duration::from_millis(16);
 
-/// Someone needs a new frame at this time.
-struct Wake(Instant);
+/// What other threads and Windows tell the window.
+enum Nudge {
+    /// Someone needs a new frame at this time.
+    Wake(Instant),
+    /// The screen isn't what it was.
+    Screen,
+}
 
 struct Host {
     ctx: Context,
@@ -59,6 +69,12 @@ struct Host {
     icon: u16,
     /// Where the mouse was last.
     mouse: PhysicalPosition<f64>,
+    tell: EventLoopProxy<Nudge>,
+    /// The window may no longer fit where it is.
+    unsettled: bool,
+    /// The size it had to take on a small screen, and the one it would rather have, in points.
+    squeezed: Option<([i32; 2], [f64; 2])>,
+    maximized: bool,
 }
 
 struct Shown {
@@ -104,9 +120,11 @@ impl Host {
         self.last = Instant::now();
         self.next = None;
 
+        let native = shown.window.scale_factor() as f32;
+        self.ctx.options_mut(|o| o.zoom_factor = screen::scale(size.width, size.height, native) / native);
         let mut raw = shown.input.take_egui_input(&shown.window);
         if let Some(view) = raw.viewports.get_mut(&ViewportId::ROOT) {
-            view.native_pixels_per_point = Some(shown.window.scale_factor() as f32);
+            view.native_pixels_per_point = Some(native);
         }
         let mut out = self.ctx.run_ui(raw, |ui| self.app.ui(ui));
         shown.input.handle_platform_output(&shown.window, std::mem::take(&mut out.platform_output));
@@ -134,6 +152,34 @@ impl Host {
         self.next = Some(self.next.map_or(at, |n| n.min(at)));
     }
 
+    /// Puts the window where all of it can be seen. One that had to be made smaller grows back when
+    /// there's room again.
+    fn settle(&mut self, first: bool) {
+        let Some(Shown { window, .. }) = &self.window else { return };
+        if window.is_maximized() || window.is_minimized() == Some(true) {
+            return;
+        }
+        let Some(work) = handle(window).and_then(win::work_area) else { return };
+        let (scale, inner, outer) = (window.scale_factor(), window.inner_size(), window.outer_size());
+        let now = [inner.width as i32, inner.height as i32];
+        let frame = [outer.width as i32 - now[0], outer.height as i32 - now[1]];
+        let points = match self.squeezed {
+            _ if first => Some(screen::USUAL),
+            Some((size, points)) if size == now => Some(points),
+            _ => None,
+        };
+        let want = points.map_or(now, |p| p.map(|v| (v * scale).round() as i32));
+        let at = window.outer_position().ok().filter(|_| !first).map(|p| [p.x, p.y]);
+        let (size, place) = screen::fit(work, frame, want, at);
+        self.squeezed = (size != want).then(|| (size, want.map(|v| v as f64 / scale)));
+        if size != now {
+            let _ = window.request_inner_size(PhysicalSize::new(size[0] as u32, size[1] as u32));
+        }
+        if at != Some(place) {
+            window.set_outer_position(PhysicalPosition::new(place[0], place[1]));
+        }
+    }
+
     /// The taskbar icon says how a run ended, and flashes if nobody is looking at the window.
     fn show_outcome(&mut self) {
         let (Some(shown), now) = (&self.window, self.app.icon()) else { return };
@@ -156,7 +202,7 @@ impl Host {
             #[cfg(feature = "dev")]
             let dialog = if demo::on() { dialog.set_directory(demo::downloads()) } else { dialog };
             let path = match ask {
-                ui::Ask::Installer => dialog.add_filter("Installers", &["exe", "msi", "msix", "appx", "msixbundle", "appxbundle", "bat", "cmd"]).pick_file(),
+                ui::Ask::Installer => dialog.add_filter("Installers", &["exe", "msi", "msix", "appx", "msixbundle", "appxbundle", "bat", "cmd", "zip"]).pick_file(),
                 ui::Ask::Logo => dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "gif", "ico"]).pick_file(),
                 ui::Ask::MainFolder => dialog.set_title("PM Installer folder on the main PC").set_directory(self.app.main_folder()).pick_folder(),
             };
@@ -168,15 +214,15 @@ impl Host {
     }
 }
 
-impl ApplicationHandler<Wake> for Host {
+impl ApplicationHandler<Nudge> for Host {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
         let attributes = Window::default_attributes()
             .with_title("PM Installer")
-            .with_inner_size(LogicalSize::new(1000.0, 680.0))
-            .with_min_inner_size(LogicalSize::new(760.0, 560.0))
+            .with_inner_size(LogicalSize::<f64>::from(screen::USUAL))
+            .with_min_inner_size(PhysicalSize::<u32>::from(screen::SMALLEST))
             .with_theme(Some(Theme::Dark))
             .with_title_background_color(Some(Color::from_rgb(8, 9, 12)))
             .with_window_icon(icon(1, 32))
@@ -186,7 +232,12 @@ impl ApplicationHandler<Wake> for Host {
         let screen = softbuffer::Context::new(window.clone()).expect("reach the screen");
         let surface = softbuffer::Surface::new(&screen, window.clone()).expect("draw on the window");
         let input = egui_winit::State::new(self.ctx.clone(), ViewportId::ROOT, &window, Some(window.scale_factor() as f32), Some(Theme::Dark), Some(8192));
+        if let Some(handle) = handle(&window) {
+            let tell = self.tell.clone();
+            win::watch_screen(handle, move || _ = tell.send_event(Nudge::Screen));
+        }
         self.window = Some(Shown { window, surface, input });
+        self.settle(true);
         self.app.look_around();
         self.frame();
     }
@@ -200,8 +251,11 @@ impl ApplicationHandler<Wake> for Host {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, Wake(at): Wake) {
-        self.wake_at(Some(at));
+    fn user_event(&mut self, _: &ActiveEventLoop, nudge: Nudge) {
+        match nudge {
+            Nudge::Wake(at) => self.wake_at(Some(at)),
+            Nudge::Screen => self.unsettled = true,
+        }
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -221,6 +275,11 @@ impl ApplicationHandler<Wake> for Host {
             _ => {}
         }
         let resized = matches!(event, WindowEvent::Resized(_));
+        if resized {
+            // The size it goes back to may be from before the screen changed.
+            let was = std::mem::replace(&mut self.maximized, shown.window.is_maximized());
+            self.unsettled |= was && !self.maximized && shown.window.is_minimized() != Some(true);
+        }
         if shown.input.on_window_event(&shown.window, &event).repaint {
             self.wake_at(Some(Instant::now()));
         }
@@ -236,8 +295,18 @@ impl ApplicationHandler<Wake> for Host {
             events.set_control_flow(ControlFlow::Poll);
             return events.exit();
         }
+        if std::mem::take(&mut self.unsettled) {
+            self.settle(false);
+        }
         self.show_outcome();
         events.set_control_flow(self.next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+fn handle(window: &Window) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
     }
 }
 
@@ -256,10 +325,12 @@ fn explain_crashes() {
     std::panic::set_hook(Box::new(|info| {
         let text = format!("PM Installer {} on {}\n{info}", update::VERSION, win::version());
         let logs = book::Folders::find().logs();
+        let (date, time) = win::now();
+        let file = logs.join(format!("{} {date} {time}.txt", logs::CRASH));
         let _ = std::fs::create_dir_all(&logs);
-        let _ = std::fs::write(logs.join("crash.txt"), &text);
+        let _ = std::fs::write(&file, &text);
         if std::thread::current().name() == Some("main") {
-            let about = format!("PM Installer ran into an error and has to close. Installs that have started carry on.\n\n{text}\n\nThis is also saved in {}", logs.join("crash.txt").display());
+            let about = format!("PM Installer ran into an error and has to close. Installs that have started carry on.\n\n{text}\n\nThis is also saved in {}", file.display());
             rfd::MessageDialog::new().set_title("PM Installer").set_level(rfd::MessageLevel::Error).set_description(about).show();
         }
     }));
@@ -290,12 +361,13 @@ fn main() {
         demo::set_up().expect("make the dummy data");
     }
     let folders = book::Folders::find();
-    let events = EventLoop::<Wake>::with_user_event().build().expect("start");
+    let events = EventLoop::<Nudge>::with_user_event().build().expect("start");
     let ctx = Context::default();
-    let proxy: EventLoopProxy<Wake> = events.create_proxy();
+    let proxy: EventLoopProxy<Nudge> = events.create_proxy();
+    let tell = proxy.clone();
     ctx.set_request_repaint_callback(move |info| {
         if let Some(at) = Instant::now().checked_add(info.delay) {
-            let _ = proxy.send_event(Wake(at));
+            let _ = proxy.send_event(Nudge::Wake(at));
         }
     });
     if let Ok(exe) = std::env::current_exe() {
@@ -303,7 +375,7 @@ fn main() {
     }
     let work = folders.work.clone();
     let app = ui::App::new(&ctx, folders);
-    let mut host = Host { ctx, app, painter: Painter::default(), window: None, next: None, last: Instant::now() - FRAME, seen: false, icon: 1, mouse: PhysicalPosition::default() };
+    let mut host = Host { ctx, app, painter: Painter::default(), window: None, next: None, last: Instant::now() - FRAME, seen: false, icon: 1, mouse: PhysicalPosition::default(), tell, unsettled: false, squeezed: None, maximized: false };
     let _ = events.run_app(&mut host);
     host.window = None;
     host.app.finish();

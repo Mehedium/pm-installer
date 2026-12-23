@@ -82,6 +82,8 @@ pub fn install(ctx: &Context) {
     ctx.set_fonts(fonts);
 
     ctx.set_theme(egui::Theme::Dark);
+    // The window decides how large everything is, from its own size.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.tessellation_options_mut(|o| o.prerasterized_discs = false);
     ctx.global_style_mut(|s| {
         let v = &mut s.visuals;

@@ -1,12 +1,21 @@
 //! The few Windows calls the standard library doesn't cover.
 
-use crate::pc::Disk;
-use std::{ffi::OsStr, io, mem, os::windows::ffi::OsStrExt, path::Path, ptr};
+use crate::{pc::Disk, trouble::Trouble};
+use std::{
+    ffi::{OsStr, c_void},
+    fs, io, mem,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    ptr,
+    sync::OnceLock,
+};
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::*,
     System::{
+        Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
         IO::DeviceIoControl,
         Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty},
         JobObjects::*,
@@ -15,7 +24,12 @@ use windows_sys::Win32::{
         Threading::*,
         TpmBaseServices::{TPM_DEVICE_INFO, Tbsi_GetDeviceInfo},
     },
+    UI::{
+        Shell::{DefSubclassProc, SetWindowSubclass},
+        WindowsAndMessaging::{SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
+    },
 };
+use windows_sys::core::GUID;
 
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
@@ -173,6 +187,99 @@ pub fn free_space(dir: &Path) -> u64 {
     free
 }
 
+/// Makes shortcuts to `target` at each of `links`, over any that are there. `icon` is a file and
+/// the place of the icon in it.
+pub fn shortcuts(target: &Path, icon: (&str, i32), links: &[PathBuf]) -> Result<(), Trouble> {
+    links.iter().try_for_each(|link| {
+        let made = link.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| shortcut(target, icon, link));
+        made.map_err(|e| Trouble::io("Couldn't make a shortcut", &e).path("File", link).path("To", target))
+    })
+}
+
+/// Straight from Windows, since its scripting can't do this for names in every alphabet.
+fn shortcut(target: &Path, icon: (&str, i32), link: &Path) -> io::Result<()> {
+    const SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+    const AS_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const AS_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    type Ask = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+    type SetTextAndNumber = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+
+    /// One of Windows' objects. It starts with a pointer to the list of its functions.
+    struct Object(*mut c_void);
+    impl Object {
+        /// `F` has to be the type of the function at this place.
+        unsafe fn at<F: Copy>(&self, place: usize) -> F {
+            unsafe { (*self.0.cast::<*const F>()).add(place).read() }
+        }
+    }
+    impl Drop for Object {
+        fn drop(&mut self) {
+            unsafe { self.at::<unsafe extern "system" fn(*mut c_void) -> u32>(2)(self.0) };
+        }
+    }
+    struct Com(bool);
+    impl Drop for Com {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let ok = |result: i32| match result as u32 {
+        0..0x8000_0000 => Ok(()),
+        // A plain Windows error in another coat.
+        code if code >> 16 == 0x8007 => Err(io::Error::from_raw_os_error((code & 0xffff) as i32)),
+        _ => Err(io::Error::from_raw_os_error(result)),
+    };
+    let (file, target_w, folder) = (wide(link), wide(target), wide(target.parent().unwrap_or(target)));
+    unsafe {
+        // Dropped last, after the objects.
+        let _com = Com(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0);
+        let mut made = ptr::null_mut();
+        ok(CoCreateInstance(&SHELL_LINK, ptr::null_mut(), CLSCTX_INPROC_SERVER, &AS_LINK, &mut made))?;
+        let shell_link = Object(made);
+        ok(shell_link.at::<SetText>(20)(shell_link.0, target_w.as_ptr()))?;
+        ok(shell_link.at::<SetText>(9)(shell_link.0, folder.as_ptr()))?;
+        ok(shell_link.at::<SetTextAndNumber>(17)(shell_link.0, wide(icon.0).as_ptr(), icon.1))?;
+        let mut made = ptr::null_mut();
+        ok(shell_link.at::<Ask>(0)(shell_link.0, &AS_FILE, &mut made))?;
+        let on_disk = Object(made);
+        ok(on_disk.at::<SetTextAndNumber>(6)(on_disk.0, file.as_ptr(), 1))
+    }
+}
+
+/// The part of a window's screen that the taskbar leaves free: left, top, right and bottom.
+pub fn work_area(window: isize) -> Option<[i32; 4]> {
+    // For trying a screen of another size, such as 800x560. In a file, it can change on the way.
+    #[cfg(feature = "dev")]
+    if let Ok(size) = std::env::var("PM_INSTALLER_SCREEN").map(|s| fs::read_to_string(&s).unwrap_or(s).trim().to_owned()) {
+        let (w, h) = size.split_once('x')?;
+        return Some([0, 0, w.parse().ok()?, h.parse().ok()?]);
+    }
+    unsafe {
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        (GetMonitorInfoW(MonitorFromWindow(window as HWND, MONITOR_DEFAULTTONEAREST), &mut info) != 0).then(|| [info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom])
+    }
+}
+
+static SCREEN_CHANGED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Calls `tell` when the resolution changes, a screen comes or goes, or the taskbar moves.
+pub fn watch_screen(window: isize, tell: impl Fn() + Send + Sync + 'static) {
+    unsafe extern "system" fn look(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        if (message == WM_DISPLAYCHANGE || message == WM_SETTINGCHANGE && w == SPI_SETWORKAREA as usize)
+            && let Some(tell) = SCREEN_CHANGED.get()
+        {
+            tell();
+        }
+        unsafe { DefSubclassProc(window, message, w, l) }
+    }
+    let _ = SCREEN_CHANGED.set(Box::new(tell));
+    unsafe { SetWindowSubclass(window as HWND, Some(look), 1, 0) };
+}
+
 /// Keeps the PC awake while this thread wants it to be.
 pub fn stay_awake(on: bool) {
     let flags = if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS };
@@ -213,6 +320,11 @@ pub fn wait_for(pid: u32) {
 
 /// The product name stored inside an exe.
 pub fn product_name(path: &Path) -> Option<String> {
+    about(path, "ProductName")
+}
+
+/// A line of what an exe says about itself, such as `ProductVersion`.
+pub fn about(path: &Path, what: &str) -> Option<String> {
     unsafe {
         let path = wide(path);
         let size = GetFileVersionInfoSizeW(path.as_ptr(), ptr::null_mut());
@@ -229,7 +341,7 @@ pub fn product_name(path: &Path) -> Option<String> {
         };
         let (langs, _) = find("\\VarFileInfo\\Translation").filter(|(_, len)| *len >= 4)?;
         let [lang, page] = *langs.cast::<[u16; 2]>();
-        let (text, len) = find(&format!("\\StringFileInfo\\{lang:04x}{page:04x}\\ProductName"))?;
+        let (text, len) = find(&format!("\\StringFileInfo\\{lang:04x}{page:04x}\\{what}"))?;
         let name = String::from_utf16_lossy(std::slice::from_raw_parts(text.cast::<u16>(), len as usize));
         let name = name.trim_matches(['\0', ' ']).to_owned();
         (!name.is_empty()).then_some(name)

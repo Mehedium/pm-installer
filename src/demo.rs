@@ -7,7 +7,9 @@ use crate::{
     book::{App, Book, Command, Folders, Settings, new_id},
     files,
     installer::Kind,
+    logs,
     shop::Shop,
+    win,
 };
 use std::{
     env, fs, io,
@@ -41,11 +43,16 @@ fn register(name: &str) {
     let _ = RegKey::predef(HKEY_CURRENT_USER).create_subkey(format!("{KEY}\\{name}")).and_then(|(k, _)| k.set_value("DisplayName", &name));
 }
 
-/// A copy of this exe called "... setup.exe" is one of the pretend installers.
+/// A copy of this exe called "... setup.exe" is one of the pretend installers, and one called
+/// "... portable.exe" a pretend app.
 /// Its arguments are what to do, for how many seconds, and the name to add.
 pub fn act_as_installer() {
     let exe = env::current_exe().unwrap_or_default();
     let stem = exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    if stem.to_lowercase().ends_with("portable") {
+        rfd::MessageDialog::new().set_title(&stem).set_description("Dummy app. It runs without being installed.").show();
+        exit(0);
+    }
     let Some(own_name) = stem.to_lowercase().strip_suffix("setup").map(|s| stem[..s.len()].trim().to_owned()) else { return };
     let args: Vec<String> = env::args().skip(1).collect();
     let what = args.first().map_or("window", String::as_str);
@@ -96,6 +103,8 @@ pub fn icon_file(id: &str) -> Option<PathBuf> {
         "visual-c-runtime" => &["C:\\Windows\\System32\\msiexec.exe"],
         "winrar" => &["C:\\Program Files\\WinRAR\\WinRAR.exe", "C:\\Windows\\System32\\cleanmgr.exe"],
         "zoom" => &["C:\\Program Files\\Zoom\\bin\\Zoom.exe", "C:\\Windows\\System32\\magnify.exe"],
+        "irfanview" => &["C:\\Program Files\\IrfanView\\i_view64.exe", "C:\\Windows\\System32\\mspaint.exe"],
+        "rufus" => &["C:\\Windows\\System32\\dfrgui.exe"],
         // What an installer without an icon looks like.
         "adobe-reader" | "discord" => &["-"],
         _ => return None,
@@ -125,6 +134,43 @@ fn installer(to: &Path, megabytes: u64) -> io::Result<files::Record> {
     drop(file);
     let (sha256, size) = files::hash(files::lock(to)?, None, &mut |_| true)?;
     Ok(files::Record { path: to.file_name().unwrap().to_string_lossy().into_owned(), size, sha256 })
+}
+
+/// A zip with pretend programs, each in a folder of its own name or not.
+fn zipped(to: &Path, programs: &[&str]) -> io::Result<files::Record> {
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+    fs::create_dir_all(to.parent().unwrap())?;
+    let exe = fs::read(env::current_exe()?)?;
+    let mut zip = ZipWriter::new(io::BufWriter::new(fs::File::create(to)?));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).compression_level(Some(1));
+    for name in programs {
+        zip.start_file(*name, options)?;
+        zip.write_all(&exe)?;
+    }
+    zip.start_file("Read me.txt", options)?;
+    zip.write_all(b"Only here to try the app with.")?;
+    zip.finish()?.flush()?;
+    let (sha256, size) = files::hash(files::lock(to)?, None, &mut |_| true)?;
+    Ok(files::Record { path: to.file_name().unwrap().to_string_lossy().into_owned(), size, sha256 })
+}
+
+/// Logs of runs that never were, `ago` days back.
+fn old_logs(folders: &Folders) -> io::Result<()> {
+    let today = logs::day(&win::now().0).unwrap_or_default();
+    let runs = [
+        (2, "RAHIM-LAPTOP", "Google Chrome: ok, 0:41\r\n7-Zip: ok, 0:06\r\nVLC media player: ok, 0:19\r\nShop details: left on this PC\r\n"),
+        (9, "DESKTOP-4F7KQ2", "Google Chrome: ok, 0:38\r\nAdobe Reader: FAILED\r\n    The installer failed\r\n    Why: It ran into a serious error.\r\n    Fix: Restart the PC and try again.\r\n    Exit code: 1603\r\n"),
+        (24, "OFFICE-PC-3", "LibreOffice: ok, 1:52\r\nDiscord: NOT CONFIRMED, 0:09\r\n    No app by this name showed up in Windows' list.\r\n"),
+        (35, "DESKTOP-9ABT1", "7-Zip: ok, 0:05\r\nNotepad++: ok, 0:08\r\n"),
+        (61, "KARIM-PC", "Google Chrome: cancelled before it started\r\n"),
+        (140, "DESKTOP-77XZ0", "Google Chrome: ok, 0:55\r\nZoom: FAILED\r\n    Stopped\r\n"),
+    ];
+    fs::create_dir_all(folders.logs())?;
+    for (i, (ago, pc, text)) in runs.into_iter().enumerate() {
+        let date = logs::date(today - ago);
+        fs::write(folders.logs().join(format!("{pc} {date} 1{i}-24-0{i}.txt")), format!("{pc}, {date} 1{i}:24:0{i}\r\n\r\n{text}"))?;
+    }
+    Ok(())
 }
 
 /// Builds the pretend drive and points the app at it.
@@ -161,7 +207,13 @@ pub fn set_up() -> io::Result<()> {
             damaged.write_all(b"damaged!")?;
         }
         let presets = presets.iter().map(|p| p.to_string()).collect();
-        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), from_drive: false, presets, listed_as: String::new(), usual: 0, files: vec![record] });
+        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), presets, files: vec![record], ..App::default() });
+    }
+    for (name, file, inside, args) in [("IrfanView (in a zip)", "IrfanView.zip", "IrfanView setup.exe", "ok 4 IrfanView 4.70 (64-bit)"), ("Rufus (portable)", "Rufus.zip", "Rufus 4.6\\Rufus portable.exe", "")] {
+        let id = new_id(name.split(" (").next().unwrap(), [].into_iter());
+        let record = zipped(&folders.app(&id).join(file), &[&inside.replace('\\', "/")])?;
+        let portable = args.is_empty();
+        apps.push(App { id, name: name.into(), file: file.into(), inside: inside.into(), portable, args: args.into(), silent: !portable, presets: vec!["Home".into()], files: vec![record], ..App::default() });
     }
     let command = |name: &str, script: &str, presets: &[&str]| Command {
         id: new_id(name, [].into_iter()),
@@ -186,6 +238,8 @@ pub fn set_up() -> io::Result<()> {
     ];
     Book { settings: Settings { main_folder: main.to_string_lossy().into_owned(), ..Settings::default() }, shop, apps, commands }.save(&folders)?;
     installer(&downloads().join("Paint Tool setup.exe"), 12)?;
+    zipped(&downloads().join("Sketch pad.zip"), &["Sketch pad/Sketch pad portable.exe", "Sketch pad/tools/Converter portable.exe"])?;
+    old_logs(&folders)?;
     register("VLC media player");
     unsafe {
         env::set_var("PM_INSTALLER_ROOT", &folders.root);

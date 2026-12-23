@@ -7,17 +7,17 @@ use super::{
 use crate::{
     book, eta,
     files::{hash_text, size_text},
-    installer::{self, Kind},
+    installer, logs,
     queue::{Item, Job, State, clock},
     specs::{self, Block, Row},
     stats, tasks,
     trouble::Trouble,
-    update,
+    update, win, zips,
 };
 use egui::{Align, Align2, Id, Key, Pos2, Rect, Sense, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2};
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::Ordering},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -244,25 +244,21 @@ impl App {
             return self.open_app(app, false);
         }
         if self.list_buttons(ui, area, "Add app", self.book.apps.is_empty()) {
-            let app = book::App {
-                id: String::new(),
-                name: String::new(),
-                file: String::new(),
-                kind: Kind::Unknown,
-                args: String::new(),
-                silent: false,
-                from_drive: false,
-                presets: Vec::new(),
-                listed_as: String::new(),
-                usual: 0,
-                files: Vec::new(),
-            };
-            self.open_app(app, true);
+            self.open_app(book::App::default(), true);
         }
     }
 
-    fn open_app(&mut self, app: book::App, new: bool) {
-        self.edit_app = Some(EditApp { app, new, source: None, whole_folder: false, preset: String::new(), storing: None, stop: Arc::default() });
+    pub(super) fn open_app(&mut self, app: book::App, new: bool) {
+        let edit = EditApp::new(app, new);
+        if let Some(zip) = edit.zip(&self.folders) {
+            // Without this list there's only no way to change the file it runs.
+            self.spawn(move |send| {
+                if let Ok(list) = zips::programs(&zip) {
+                    send(super::Msg::Programs(zip, list));
+                }
+            });
+        }
+        self.edit_app = Some(edit);
         self.go(View::EditApp);
     }
 
@@ -270,23 +266,39 @@ impl App {
         let Some(edit) = &self.edit_app else { return self.go(View::Apps) };
         heading(ui, area, if edit.new { "Add app" } else { "Edit app" });
         let presets = with_new(self.book.presets(), &edit.app.presets);
-        let storing = edit.storing;
+        let (storing, reading) = (edit.storing, edit.reading);
         let (l, r) = (area.left, area.right);
         let half = (r - l - 20.0) / 2.0;
         // The left and right half of the page, or all of it for something that stands alone.
         let (one, two, all) = ((l, l + half), (r - half, r), (l, r));
-        let presets_in = if edit.app.silent { two } else { all };
+        let zipped = edit.app.zipped();
+        let program = edit.app.inside.to_lowercase().ends_with(".exe");
+        // What there is to set, in two columns.
+        let mut asked = Vec::new();
+        for (ask, wanted) in [
+            (Set::Type, program),
+            (Set::Installs, !edit.app.portable),
+            (Set::From, edit.zip(&self.folders).is_none()),
+            (Set::Switches, edit.app.silent && !edit.app.portable),
+            (Set::Presets, true),
+        ] {
+            if wanted {
+                asked.push(ask);
+            }
+        }
+        let presets_in = if asked.len() % 2 == 0 { two } else { all };
         let more = extra_lines(ui, presets_in.0, presets_in.1, &presets);
         let opened = self.opened;
-        let mut pick = false;
+        let (mut pick, mut change) = (false, false);
 
         scroll(ui, area, "edit-app", TOP, area.foot - 12.0, |ui| {
             ui.scope(|ui| {
                 let drop = kit::arrive(ui, opened, 0);
                 let edit = self.edit_app.as_mut().unwrap();
                 let from_new_file = edit.source.is_some();
-                let head = if from_new_file { 108.0 } else { 64.0 };
-                let space = row(ui, area, head + 20.0 + 3.0 * BLOCK + more).translate(vec2(0.0, drop));
+                let second = zipped || from_new_file && !reading && !edit.source.as_ref().is_some_and(|s| zips::is_zip(s));
+                let head = if second { 108.0 } else { 64.0 };
+                let space = row(ui, area, head + 20.0 + (1 + asked.len().div_ceil(2)) as f32 * BLOCK + more).translate(vec2(0.0, drop));
                 if storing.is_some() {
                     ui.disable();
                 }
@@ -300,16 +312,25 @@ impl App {
                 let mut x = l + PAD;
                 let mut wide = b.rect.left() - x - 16.0;
                 if have {
-                    kit::icon(ui, pos2(x + 16.0, mid), self.icons.get(if from_new_file { PICKED } else { &edit.app.id }), &edit.app.name);
+                    let picture = if from_new_file || edit.ico.is_some() { PICKED } else { &edit.app.id };
+                    kit::icon(ui, pos2(x + 16.0, mid), if reading { None } else { self.icons.get(picture) }, &edit.app.name);
                     x += 46.0;
                     wide -= 46.0;
-                    line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &file, body(15.0), TEXT, wide);
-                    line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, edit.app.kind.label(), body(13.0), DIM, wide);
+                    // A portable app has no kind of installer to name.
+                    let about = if reading { "Looking inside" } else if edit.app.portable { "" } else { edit.app.kind.label() };
+                    line(ui, pos2(x, if about.is_empty() { mid } else { mid - 10.0 }), Align2::LEFT_CENTER, &file, body(15.0), TEXT, wide);
+                    line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, about, body(13.0), DIM, wide);
                 } else {
                     line(ui, pos2(x, mid), Align2::LEFT_CENTER, "No installer chosen", body(15.0), DIM, wide);
                 }
-                if from_new_file {
-                    let y = mid + 48.0;
+                let y = mid + 48.0;
+                if zipped {
+                    let several = edit.programs.len() > 1;
+                    if several {
+                        change = small(ui, pos2(r - PAD, y), "Change", Look::Glass, storing.is_none() && !reading).clicked();
+                    }
+                    line(ui, pos2(l + PAD, y), Align2::LEFT_CENTER, &format!("Runs {}", edit.app.inside), body(14.0), TEXT, if several { r - l - 2.0 * PAD - SMALL.x - 16.0 } else { r - l - 2.0 * PAD });
+                } else if second {
                     line(ui, pos2(l + PAD, y), Align2::LEFT_CENTER, "Copy everything in its folder", body(14.0), TEXT, wide);
                     if kit::switch(ui, pos2(r - PAD, y), "Copy everything in its folder", edit.whole_folder).clicked() {
                         edit.whole_folder ^= true;
@@ -318,34 +339,57 @@ impl App {
 
                 let mut y = space.top() + head + 20.0;
                 let below = |(a, b): (f32, f32), y: f32| Rect::from_min_max(pos2(a, y + 22.0), pos2(b, y + 22.0 + kit::FIELD_H));
-                let name_in = if edit.new { all } else { one };
+                // A portable app is listed under the name it gets here.
+                let alone = edit.new || edit.app.portable;
+                let name_in = if alone { all } else { one };
                 kit::label(ui, pos2(name_in.0, y), "Name");
                 kit::field(ui, below(name_in, y), "name", &mut edit.app.name, "", body(15.0));
-                if !edit.new {
+                if !alone {
                     kit::label(ui, pos2(two.0, y), "Name in Windows' app list");
                     kit::field(ui, below(two, y), "listed", &mut edit.app.listed_as, "Filled in by the first install", body(15.0));
                 }
-                y += BLOCK;
 
-                let silent = edit.app.silent;
-                kit::label(ui, pos2(one.0, y), "Installs");
-                if let Some(i) = kit::choice(ui, below(one, y), "how", &["Silently", "In its own window"], !silent as usize) {
-                    edit.app.silent = i == 0;
+                for (i, ask) in asked.iter().enumerate() {
+                    let left = i % 2 == 0;
+                    if left {
+                        y += BLOCK;
+                    }
+                    let at = if left { one } else { two };
+                    let app = &mut edit.app;
+                    match ask {
+                        Set::Type => {
+                            kit::label(ui, pos2(at.0, y), "Type");
+                            if let Some(i) = kit::choice(ui, below(at, y), "type", &["Installer", "Portable app"], app.portable as usize) {
+                                app.portable = i == 1;
+                            }
+                        }
+                        Set::Installs => {
+                            kit::label(ui, pos2(at.0, y), "Installs");
+                            if let Some(i) = kit::choice(ui, below(at, y), "how", &["Silently", "In its own window"], !app.silent as usize) {
+                                app.silent = i == 0;
+                            }
+                        }
+                        Set::From => {
+                            kit::label(ui, pos2(at.0, y), "Runs from");
+                            if let Some(i) = kit::choice(ui, below(at, y), "from", &["A copy on the PC", "The drive"], app.from_drive as usize) {
+                                app.from_drive = i == 1;
+                            }
+                        }
+                        Set::Switches => {
+                            kit::label(ui, pos2(at.0, y), "Silent switches");
+                            kit::field(ui, below(at, y), "args", &mut app.args, "", mono(14.0));
+                        }
+                        Set::Presets => {
+                            kit::label(ui, pos2(presets_in.0, y), "Presets");
+                            preset_picker(ui, presets_in.0, presets_in.1, y + 22.0, &presets, &mut app.presets, &mut edit.preset);
+                        }
+                    }
                 }
-                kit::label(ui, pos2(two.0, y), "Runs from");
-                if let Some(i) = kit::choice(ui, below(two, y), "from", &["A copy on the PC", "The drive"], edit.app.from_drive as usize) {
-                    edit.app.from_drive = i == 1;
-                }
-                y += BLOCK;
-
-                if silent {
-                    kit::label(ui, pos2(one.0, y), "Silent switches");
-                    kit::field(ui, below(one, y), "args", &mut edit.app.args, "", mono(14.0));
-                }
-                kit::label(ui, pos2(presets_in.0, y), "Presets");
-                preset_picker(ui, presets_in.0, presets_in.1, y + 22.0, &presets, &mut edit.app.presets, &mut edit.preset);
             });
         });
+        if change {
+            return self.go(View::Inside);
+        }
         if pick {
             self.asks.push(Ask::Installer);
         }
@@ -361,7 +405,7 @@ impl App {
             kit::dots(ui, pos2(l + 184.0, mid), text.left() - l - 204.0, share);
             return;
         }
-        let ready = !edit.app.name.trim().is_empty() && (edit.source.is_some() || !edit.app.file.is_empty());
+        let ready = !edit.app.name.trim().is_empty() && (edit.source.is_some() || !edit.app.file.is_empty()) && !edit.reading;
         let id = edit.app.id.clone();
         let cancel = ("Cancel", Look::Glass, true);
         let save = ("Save", Look::Primary, ready);
@@ -382,7 +426,7 @@ impl App {
         }
     }
 
-    fn save_app(&mut self, test: bool) {
+    pub(super) fn save_app(&mut self, test: bool) {
         let edit = self.edit_app.as_mut().unwrap();
         let mut app = edit.app.clone();
         app.name = app.name.trim().to_owned();
@@ -392,6 +436,8 @@ impl App {
         if !typed.is_empty() && !app.presets.iter().any(|p| p == typed) {
             app.presets.push(typed.to_owned());
         }
+        // A zip can't be run where it is.
+        app.from_drive &= !app.zipped();
         if edit.new {
             app.id = book::new_id(&app.name, self.book.apps.iter().map(|a| a.id.as_str()));
         }
@@ -399,10 +445,10 @@ impl App {
             edit.storing = Some(0.0);
             // A different installer takes its own time.
             app.usual = 0;
-            let (whole, stop, folders) = (edit.whole_folder, edit.stop.clone(), self.folders.clone());
+            let (whole, ico, stop, folders) = (edit.whole_folder, edit.ico.take(), edit.stop.clone(), self.folders.clone());
             self.spawn(move |send| {
                 let mut last = Instant::now();
-                let done = tasks::store(&folders, app, &source, whole, &mut |share| {
+                let done = tasks::store(&folders, app, &source, whole, ico.as_deref(), &mut |share| {
                     if last.elapsed().as_millis() > 100 {
                         last = Instant::now();
                         send(super::Msg::Storing(share));
@@ -412,6 +458,12 @@ impl App {
                 send(super::Msg::Stored(done));
             });
             return;
+        }
+        if let Some(ico) = &edit.ico {
+            // Another file in the same zip, with its own icon and its own time.
+            let _ = std::fs::write(app.ico(&self.folders), ico);
+            app.usual = 0;
+            app.listed_as.clear();
         }
         self.put(app.clone());
         self.edit_app = None;
@@ -423,6 +475,43 @@ impl App {
             self.install(vec![Job::App(app)]);
         } else {
             self.go(View::Apps);
+        }
+    }
+
+    /// All files in the zip that can be run, to pick another one.
+    pub(super) fn inside_page(&mut self, ui: &mut Ui, area: Area) {
+        let Some(edit) = &self.edit_app else { return self.go(View::Apps) };
+        heading(ui, area, "File to run");
+        let opened = self.opened;
+        let mut picked = None;
+        scroll(ui, area, "inside", TOP, area.foot - 12.0, |ui| {
+            grid(ui, area, edit.programs.len(), 60.0, opened, |ui, i, rect| {
+                let entry = &edit.programs[i];
+                let (folder, name) = entry.parts();
+                let (r, h) = kit::touch(ui, Id::unique(("inside", &entry.path)), rect, &entry.path, true);
+                kit::tile(ui, rect, h);
+                let mid = rect.center().y;
+                let mut right = rect.right() - PAD;
+                if entry.path == edit.app.inside {
+                    kit::tick(ui.painter(), pos2(right - 10.0, mid), ACCENT);
+                    right -= 32.0;
+                }
+                let (x, wide) = (rect.left() + PAD, right - rect.left() - PAD);
+                let about = if folder.is_empty() { size_text(entry.size) } else { format!("{} in {folder}", size_text(entry.size)) };
+                line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, name, body(15.0), TEXT, wide);
+                line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &about, body(13.0), DIM, wide);
+                if r.clicked() {
+                    picked = Some(entry.path.clone());
+                }
+            });
+        });
+        let same = picked.as_ref().is_some_and(|p| *p == edit.app.inside);
+        let back = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true)])[0];
+        if picked.is_some() || back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+            self.go(View::EditApp);
+        }
+        if picked.is_some() && !same {
+            self.look_inside(picked);
         }
     }
 
@@ -584,14 +673,15 @@ impl App {
         self.tabs(ui, area);
         let opened = self.opened;
         scroll(ui, area, "maintenance", TOP, area.full.bottom() - MARGIN + 8.0, |ui| {
-            for part in 0..5 {
+            for part in 0..6 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
                     match part {
                         0 => self.antivirus_part(ui, area, drop),
                         1 => self.integrity_part(ui, area, drop),
                         2 => self.shop_part(ui, area, drop),
-                        3 => self.records_part(ui, area, drop),
+                        3 => self.logs_part(ui, area, drop),
+                        4 => self.records_part(ui, area, drop),
                         _ => self.update_part(ui, area, drop),
                     }
                 });
@@ -786,6 +876,99 @@ impl App {
         }
     }
 
+    fn logs_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
+        let runs = self.logs.iter().filter(|e| !e.crash()).count();
+        let text = match self.logs.first() {
+            None => "No runs yet".to_owned(),
+            Some(last) if runs == 0 => format!("Only a crash, {}", last.when),
+            Some(last) => format!("{}, the last on {}", plural(runs, "run"), last.when.split(' ').next().unwrap_or_default()),
+        };
+        let some = !self.logs.is_empty();
+        let mut part = Part::new(ui, area, drop, "Logs", &text, None, 0.0, some as usize);
+        if some && part.button(ui, "Open", Look::Glass, true) {
+            self.open_logs();
+        }
+    }
+
+    pub(super) fn logs_page(&mut self, ui: &mut Ui, area: Area) {
+        heading(ui, area, "Logs");
+        let opened = self.opened;
+        let mut open = None;
+        if self.logs.is_empty() {
+            line(ui, area.full.center(), Align2::CENTER_CENTER, "No logs", body(15.0), DIM, 400.0);
+        }
+        scroll(ui, area, "logs", TOP, area.foot - 12.0, |ui| {
+            grid(ui, area, self.logs.len(), 60.0, opened, |ui, i, rect| {
+                let entry = &self.logs[i];
+                let (r, h) = kit::touch(ui, Id::unique(("log", &entry.file)), rect, &format!("{} {}", entry.pc, entry.when), true);
+                kit::tile(ui, rect, h);
+                let mid = rect.center().y;
+                let (ended, ink) = match entry.count {
+                    Some(n) if n.failed > 0 => (format!("{} failed", n.failed), DANGER),
+                    Some(n) if n.unsure > 0 => (format!("{} not confirmed", n.unsure), DIM),
+                    Some(n) if n.ok > 0 => (format!("{} ok", n.ok), DIM),
+                    Some(_) if !entry.crash() => ("Cancelled".to_owned(), DIM),
+                    _ => (String::new(), DIM),
+                };
+                let said = line(ui, pos2(rect.right() - PAD, mid), Align2::RIGHT_CENTER, &ended, body(13.0), ink, 130.0);
+                let (x, wide) = (rect.left() + PAD, said.left() - rect.left() - PAD - 12.0);
+                line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &entry.pc, body(15.0), TEXT, wide);
+                line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &entry.when, body(13.0), DIM, wide);
+                if r.clicked() {
+                    open = Some(entry.clone());
+                }
+            });
+        });
+        if let Some(entry) = open {
+            return self.open_log(entry);
+        }
+
+        // Back, how old they have to be, and the button that says how many that is.
+        let days: Option<i64> = self.log_days.parse().ok();
+        let today = logs::day(&win::now().0).unwrap_or_default();
+        let old = days.map(|days| logs::older(&self.logs, days, today)).unwrap_or_default();
+        let delete = if self.deleting_logs { "Deleting".to_owned() } else if old.is_empty() { "Delete logs".to_owned() } else { format!("Delete {}", plural(old.len(), "log")) };
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), (&delete, Look::Danger, !old.is_empty() && !self.deleting_logs)]);
+        if !self.logs.is_empty() {
+            const FIELD: f32 = 72.0;
+            let (mid, centre) = (area.foot + kit::PILL_H / 2.0, area.full.center().x);
+            let field = Rect::from_center_size(pos2(centre + 16.0, mid), vec2(FIELD, kit::FIELD_H));
+            line(ui, pos2(field.left() - 12.0, mid), Align2::RIGHT_CENTER, "Older than", body(14.0), DIM, 120.0);
+            line(ui, pos2(field.right() + 12.0, mid), Align2::LEFT_CENTER, if days == Some(1) { "day" } else { "days" }, body(14.0), DIM, 60.0);
+            kit::field(ui, field, "log-days", &mut self.log_days, "", body(15.0));
+            self.log_days.retain(|c| c.is_ascii_digit());
+            self.log_days.truncate(4);
+        }
+        if clicked[1] {
+            let before = logs::date(today - days.unwrap_or_default());
+            self.dialog = Some(Dialog::DeleteLogs(old, before));
+        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+            self.go(View::Maintenance);
+        }
+    }
+
+    pub(super) fn log_page(&mut self, ui: &mut Ui, area: Area) {
+        let Some((entry, text)) = &self.log else { return self.go(View::Logs) };
+        heading(ui, area, &format!("{}, {}", entry.pc, entry.when));
+        if let Some(text) = text {
+            // Its first line is the heading.
+            let mut rest = match text.split_once("\n\n") {
+                Some((_, rest)) if !entry.crash() => rest.trim_end(),
+                _ => text.trim_end(),
+            }
+            .to_owned();
+            kit::text_box(ui, Rect::from_min_max(pos2(area.left, TOP), pos2(area.right, area.foot - 20.0)), &format!("log {}", entry.file.display()), &mut rest, false);
+        }
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), ("Copy", Look::Primary, text.is_some())]);
+        if clicked[1] {
+            ui.ctx().copy_text(text.clone().unwrap_or_default());
+            self.say("Copied");
+        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+            self.log = None;
+            self.go(View::Logs);
+        }
+    }
+
     fn records_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
         let file = stats::file(&self.folders);
         let some = self.records > 0;
@@ -969,6 +1152,16 @@ impl App {
     }
 }
 
+/// What the edit page asks, besides the name.
+#[derive(Clone, Copy, PartialEq)]
+enum Set {
+    Type,
+    Installs,
+    From,
+    Switches,
+    Presets,
+}
+
 /// One part of the PC. Returns how tall it is, and only draws it when `draw` is set.
 fn spec_tile(ui: &Ui, rect: Rect, block: &Block, draw: bool) -> f32 {
     /// Where the values start, so they line up.
@@ -1072,7 +1265,7 @@ fn progress(item: &Item, since: Instant, slowness: f32) -> String {
     let (so_far, usual) = (since.elapsed(), eta::usual(&item.job, slowness));
     let usual_text = clock(Duration::from_secs_f32(usual.max(1.0)));
     let known = match &item.job {
-        Job::App(a) if !a.silent => return clock(so_far),
+        Job::App(a) if !a.quiet() => return clock(so_far),
         Job::App(a) => a.usual > 0,
         Job::Command(c) => c.usual > 0,
     };
@@ -1094,6 +1287,7 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, slowne
         _ if item.cancelling() && !item.state.over() => "Cancelling".into(),
         State::Queued if item.ready => "Copied, waiting for its turn".into(),
         State::Queued => "Waiting for its turn".into(),
+        State::Copying(p) if matches!(&item.job, Job::App(a) if a.zipped()) => format!("Unpacking to this PC, {:.0}%", p * 100.0),
         State::Copying(p) if from_drive => format!("Checking, {:.0}%", p * 100.0),
         State::Copying(p) => format!("Copying to this PC, {:.0}%", p * 100.0),
         State::Waiting => "Windows is busy with another install. Trying again every 10 seconds".into(),

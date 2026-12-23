@@ -4,7 +4,7 @@
 //! Nothing here runs in the background. It's one folder, two shortcuts and four registry values,
 //! and all of it can be taken away again.
 
-use crate::{book::Folders, files, shell, trouble::Trouble};
+use crate::{book::Folders, files, shell, trouble::Trouble, win};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -111,7 +111,7 @@ $from.Dispose()"#,
 }
 
 /// An .ico file is a short table followed by the pictures, which may be PNGs.
-fn ico(sides: &[u32], pictures: &[Vec<u8>]) -> Vec<u8> {
+pub fn ico(sides: &[u32], pictures: &[Vec<u8>]) -> Vec<u8> {
     let mut out = vec![0, 0, 1, 0, pictures.len() as u8, 0];
     let mut at = 6 + 16 * pictures.len() as u32;
     for (side, picture) in sides.iter().zip(pictures) {
@@ -132,8 +132,14 @@ pub struct Places {
     folder: PathBuf,
     /// Folders that get a shortcut to it.
     shortcuts: [PathBuf; 2],
-    /// The registry key is the whole PC's, not one user's.
-    machine: bool,
+    /// Portable apps get a folder each in here.
+    pub programs: PathBuf,
+    /// What removes them again, where only administrators can change it.
+    pub removers: PathBuf,
+    /// Windows' list of installed apps, in the registry.
+    pub list: String,
+    /// The registry keys are the whole PC's, not one user's.
+    pub machine: bool,
     key: String,
 }
 
@@ -152,6 +158,10 @@ impl Places {
             Places {
                 folder: data.join("Shop details"),
                 shortcuts: [folder("PUBLIC", "C:\\Users\\Public").join("Desktop"), data.join("Microsoft\\Windows\\Start Menu\\Programs")],
+                // Any user can write to a folder here, so the apps can keep their settings.
+                programs: PathBuf::from(std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) + "\\").join("Portable apps"),
+                removers: folder("ProgramFiles", "C:\\Program Files").join("Portable apps"),
+                list: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall".into(),
                 machine: true,
                 key: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OEMInformation".into(),
             }
@@ -160,7 +170,13 @@ impl Places {
 
     #[cfg(feature = "dev")]
     pub fn pretend(pc: &Path, key: &str) -> Places {
-        Places { folder: pc.join("Shop details"), shortcuts: [pc.join("Desktop"), pc.join("Start menu")], machine: false, key: key.into() }
+        let list = std::env::var("PM_INSTALLER_UNINSTALL_KEY").unwrap_or_else(|_| format!("{key}\\list"));
+        Places { folder: pc.join("Shop details"), shortcuts: [pc.join("Desktop"), pc.join("Start menu")], programs: pc.join("Portable apps"), removers: pc.join("Program Files\\Portable apps"), list, machine: false, key: key.into() }
+    }
+
+    /// Where the shortcuts called `name` go.
+    pub fn links(&self, name: &str) -> Vec<PathBuf> {
+        self.shortcuts.iter().map(|dir| dir.join(format!("{name}.lnk"))).collect()
     }
 
     pub fn card(&self) -> PathBuf {
@@ -181,8 +197,17 @@ impl Places {
     }
 
     fn support(&self, access: u32) -> io::Result<RegKey> {
+        self.open(&self.key, access)
+    }
+
+    /// A registry key to write to.
+    pub fn key(&self, path: &str) -> io::Result<RegKey> {
+        self.open(path, KEY_READ | KEY_WRITE)
+    }
+
+    fn open(&self, path: &str, access: u32) -> io::Result<RegKey> {
         let root = if self.machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
-        RegKey::predef(root).create_subkey_with_flags(&self.key, access | KEY_WOW64_64KEY).map(|(k, _)| k)
+        RegKey::predef(root).create_subkey_with_flags(path, access | KEY_WOW64_64KEY).map(|(k, _)| k)
     }
 
     /// Deletes everything `put` made, and nothing else.
@@ -243,7 +268,7 @@ impl Card {
     }
 
     /// Puts everything on a PC, in place of what an earlier visit left.
-    pub fn put(&self, to: &Places, work: &Path) -> Result<(), Trouble> {
+    pub fn put(&self, to: &Places) -> Result<(), Trouble> {
         const WHAT: &str = "Couldn't leave the shop details on this PC";
         let failed = |path: &Path, e: io::Error| Trouble::io(WHAT, &e).path("File", path);
         let before = to.placed();
@@ -259,22 +284,9 @@ impl Card {
             }
         }
 
-        // Windows' scripting can't save a shortcut under a name in every alphabet, so it's made
-        // under a plain one and copied.
-        let plain = to.folder.join("shortcut.lnk");
-        let icon = if self.logo.is_some() { format!("{},0", ico.display()) } else { "%SystemRoot%\\System32\\shell32.dll,-24".into() };
-        let script = format!("$s = (New-Object -ComObject WScript.Shell).CreateShortcut({})\n$s.TargetPath = {}\n$s.IconLocation = {}\n$s.Save()", shell::quote(plain.display()), shell::quote(card.display()), shell::quote(icon));
-        let out = shell::run(&script, work, &AtomicBool::new(false)).map_err(|e| Trouble::io("PowerShell didn't start", &e))?;
-        if !plain.exists() {
-            return Err(Trouble::new(WHAT, "Windows didn't make the shortcut to the contact card.", "Try again from the Maintenance screen.").path("File", &plain).fact("Windows says", out.text));
-        }
-        let mut placed = Placed::default();
-        for dir in &to.shortcuts {
-            let link = dir.join(format!("{}.lnk", file_name(&self.shop.name)));
-            fs::create_dir_all(dir).and_then(|()| fs::copy(&plain, &link)).map_err(|e| failed(&link, e))?;
-            placed.shortcuts.push(link);
-        }
-        let _ = fs::remove_file(&plain);
+        let icon = if self.logo.is_some() { (ico.display().to_string(), 0) } else { ("%SystemRoot%\\System32\\shell32.dll".into(), -24) };
+        let mut placed = Placed { shortcuts: to.links(&files::name(&self.shop.name, "Shop details")), ..Placed::default() };
+        win::shortcuts(&card, (&icon.0, icon.1), &placed.shortcuts).map_err(|t| Trouble { what: WHAT.into(), ..t })?;
 
         // A laptop's maker fills these in for its own warranty. Those stay.
         let support = to.support(KEY_READ | KEY_WRITE).and_then(|key| {
@@ -352,13 +364,6 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// The shop's name without the characters Windows doesn't allow in a file name.
-fn file_name(name: &str) -> String {
-    let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).take(60).collect();
-    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_owned();
-    if clean.is_empty() { "Shop details".into() } else { clean }
-}
-
 #[cfg(all(test, feature = "dev"))]
 mod tests {
     use super::*;
@@ -390,7 +395,7 @@ mod tests {
         assert_eq!(Logo::from_picture(&text, &folders.work).unwrap_err().what, "That picture can't be used");
 
         let shop = Shop { name: "Rahim & Sons: \"PC\" দোকান".into(), phone: " 01700-000000 ".into(), website: "example.com/shop".into(), hours: "10 to 8".into(), ..Shop::default() };
-        Card::new(&shop, &folders).put(&pc, &folders.work).unwrap();
+        Card::new(&shop, &folders).put(&pc).unwrap();
         let link = pc.shortcuts[0].join("Rahim & Sons PC দোকান.lnk");
         assert!(link.exists() && pc.shortcuts[1].join(link.file_name().unwrap()).exists());
         let inside = fs::read(&link).unwrap();
@@ -405,13 +410,13 @@ mod tests {
         // Putting it there again under a new name leaves nothing of the old one.
         fs::write(pc.shortcuts[0].join("The customer's own.lnk"), "").unwrap();
         let renamed = Shop { name: "New name".into(), ..Shop::default() };
-        Card::new(&renamed, &folders).put(&pc, &folders.work).unwrap();
+        Card::new(&renamed, &folders).put(&pc).unwrap();
         assert!(!link.exists() && pc.shortcuts[0].join("New name.lnk").exists());
         assert_eq!((read("Manufacturer").as_str(), read("SupportPhone").as_str()), ("New name", ""));
 
         // The maker of the PC got there first.
         pc.support(KEY_WRITE).unwrap().set_value("Manufacturer", &"Dell").unwrap();
-        Card::new(&shop, &folders).put(&pc, &folders.work).unwrap();
+        Card::new(&shop, &folders).put(&pc).unwrap();
         assert_eq!(read("Manufacturer"), "Dell");
 
         pc.clear().unwrap();
@@ -422,8 +427,8 @@ mod tests {
 
     #[test]
     fn names_make_safe_files() {
-        assert_eq!(file_name("A/B: C?"), "A B C");
-        assert_eq!(file_name("..."), "Shop details");
+        assert_eq!(files::name("A/B: C?", "x"), "A B C");
+        assert_eq!(files::name("...", "Shop details"), "Shop details");
         assert_eq!(Shop { website: "HTTP://x.y".into(), ..Shop::default() }.link(), "HTTP://x.y");
         assert_eq!(Shop::default().link(), "");
     }

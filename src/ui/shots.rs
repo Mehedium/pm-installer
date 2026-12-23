@@ -6,15 +6,16 @@ use crate::{
     files::{Record, hash_text},
     guard,
     installer::Kind,
+    logs,
     queue::{Item, Job, Queue, Run, State},
     shop::{Card, Logo, Shop},
     tasks::{self, Problem},
     trouble::{Trouble, exit_code},
+    zips,
 };
 use egui::{Context, Event, Pos2, RawInput, Rect, vec2};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -26,11 +27,10 @@ fn sample(root: &book::Folders) -> book::Book {
         kind,
         args: args.into(),
         silent: !args.is_empty(),
-        from_drive: false,
         presets: presets.iter().map(|p| p.to_string()).collect(),
         listed_as: listed.into(),
-        usual: 0,
         files: vec![Record { path: "setup.exe".into(), size: mb << 20, sha256: String::new() }],
+        ..book::App::default()
     };
     let command = |name: &str, script: &str| book::Command { id: book::new_id(name, [].into_iter()), name: name.into(), script: script.into(), presets: vec![], sha256: hash_text(script), usual: 0 };
     let _ = root;
@@ -89,8 +89,19 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
     if std::env::var("PM_INSTALLER_ONLY").is_ok_and(|only| !only.split(',').any(|n| name.starts_with(n))) {
         return;
     }
-    let (w, h) = ((size.0 as f32 * scale) as usize, (size.1 as f32 * scale) as usize);
+    // Every picture at another size, such as PM_INSTALLER_SIZE=640x441@1.
+    let other = std::env::var("PM_INSTALLER_SIZE").ok().and_then(|size| {
+        let (size, scale) = size.split_once('@')?;
+        let (w, h) = size.split_once('x')?;
+        Some(((w.parse().ok()?, h.parse().ok()?), scale.parse().ok()?))
+    });
+    let (w, h, scale) = match other {
+        Some(((w, h), scale)) => (w, h, scale),
+        None => ((size.0 as f32 * scale) as usize, (size.1 as f32 * scale) as usize, scale),
+    };
+    let real = crate::screen::scale(w as u32, h as u32, scale);
     let ctx = Context::default();
+    ctx.options_mut(|o| o.zoom_factor = real / scale);
     let mut app = App::new(&ctx, folders.clone());
     app.book = sample(folders);
     app.guard = Some(guard::Status { active: vec!["Windows Defender".into()], defender: true, excluded: false, trouble: None });
@@ -108,7 +119,7 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
     let mut spent = Duration::ZERO;
     const FRAMES: usize = 50;
     for i in 0..FRAMES {
-        let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32, size.1 as f32))), time: Some(i as f64 * 0.03), ..Default::default() };
+        let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32) / real)), time: Some(i as f64 * 0.03), ..Default::default() };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
         raw.events.extend(mouse.map(Event::PointerMoved));
         let started = Instant::now();
@@ -133,7 +144,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     let normal = (1000, 680);
     let tick = |app: &mut App, ids: &[&str]| app.ticked.extend(ids.iter().map(|s| s.to_string()));
     let home = ["a:google-chrome", "a:7-zip", "a:vlc-media-player", "a:anydesk", "a:winrar"];
-    let edit = |app: &App, i: usize| EditApp { app: app.book.apps[i].clone(), new: false, source: None, whole_folder: false, preset: String::new(), storing: None, stop: Arc::default() };
+    let edit = |app: &App, i: usize| EditApp::new(app.book.apps[i].clone(), false);
     let run = |app: &mut App, over: bool, restart: bool, states: Vec<(Job, State, &str)>| {
         let open = if over { states.iter().position(|(_, s, o)| *s == State::Failed || (states.len() == 1 && !o.is_empty())) } else { None };
         let copying = states.iter().any(|(_, s, _)| matches!(s, State::Copying(_) | State::Queued));
@@ -276,12 +287,12 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "26-update-ready", normal, 1.0, None, f, |a| {
         tick(a, &home);
-        a.update = Update::Ready("0.5.0".into());
+        a.update = Update::Ready("9.9.9".into());
     });
     shoot(dir, "27-maintenance-update", normal, 1.0, None, f, |a| {
         a.view = View::Maintenance;
         a.check = Check::Over(vec![]);
-        a.update = Update::Ready("0.5.0".into());
+        a.update = Update::Ready("9.9.9".into());
     });
     shoot(dir, "28-maintenance-failed", normal, 1.0, None, f, |a| {
         a.view = View::Maintenance;
@@ -312,7 +323,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "32-smallest-apps", (760, 560), 1.0, None, f, |a| {
         tick(a, &home);
-        a.update = Update::Ready("0.5.0".into());
+        a.update = Update::Ready("9.9.9".into());
     });
     shoot(dir, "33-smallest-finished", (760, 560), 1.0, None, f, |a| {
         let j = |i: usize| Job::App(a.book.apps[i].clone());
@@ -349,6 +360,8 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     shoot(dir, "39-maintenance-shop", normal, 1.0, None, f, |a| {
         a.book.shop = shop();
         a.records = 214;
+        let one = |day: i64| logs::Entry { file: PathBuf::new(), pc: "PC".into(), when: format!("{} 14:05", logs::date(day)), day, count: None };
+        a.logs = (0..38).map(|i| one(20_810 - i)).collect();
         a.view = View::Maintenance;
     });
     let edit_shop = |a: &mut App, shop: Shop, logo: bool| {
@@ -395,6 +408,77 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.view = View::Commands;
     });
     shoot(dir, "50-tall-specs", (1000, 1400), 1.0, None, f, specs);
+
+    // A zip that was just picked, or is on the drive already.
+    let zip = |a: &mut App, inside: &str, portable: bool, new: bool| {
+        let list = ["Driver pack\\setup.exe", "Driver pack\\extras\\control panel installer.msi", "Driver pack\\x86\\setup.exe", "start.cmd"];
+        let programs = list.iter().zip([48_300_000, 9_700_000, 31_000_000, 312]).map(|(path, size)| zips::Entry { path: path.to_string(), size }).collect();
+        let files = vec![Record { path: "Driver pack 7.2.zip".into(), size: 90 << 20, sha256: String::new() }];
+        let app = book::App { id: "7-zip".into(), name: "Driver pack".into(), file: "Driver pack 7.2.zip".into(), inside: inside.into(), portable, kind: Kind::Nsis, args: "/S".into(), silent: true, files, ..book::App::default() };
+        let mut e = EditApp { programs, ..EditApp::new(app, new) };
+        if new {
+            e.source = Some(PathBuf::from("D:\\Downloads\\Driver pack 7.2.zip"));
+            e.app.file.clear();
+        }
+        a.edit_app = Some(e);
+        a.view = View::EditApp;
+    };
+    shoot(dir, "51-add-zip", normal, 1.0, None, f, |a| zip(a, "Driver pack\\setup.exe", false, true));
+    shoot(dir, "52-edit-portable", normal, 1.0, None, f, |a| zip(a, "Driver pack\\setup.exe", true, false));
+    shoot(dir, "53-zip-files", normal, 1.0, Some(Pos2::new(200.0, 120.0)), f, |a| {
+        zip(a, "Driver pack\\setup.exe", false, true);
+        a.view = View::Inside;
+    });
+    shoot(dir, "54-zip-reading", normal, 1.0, None, f, |a| {
+        zip(a, "", false, true);
+        let e = a.edit_app.as_mut().unwrap();
+        (e.reading, e.app.name, e.app.kind) = (true, String::new(), Kind::Unknown);
+    });
+    shoot(dir, "55-edit-zip-window", (760, 560), 1.0, None, f, |a| {
+        zip(a, "Driver pack\\extras\\control panel installer.msi", false, false);
+        let e = a.edit_app.as_mut().unwrap();
+        (e.app.silent, e.app.kind) = (false, Kind::Msi);
+    });
+    let some_logs = |a: &mut App| {
+        let today = logs::day(&crate::win::now().0).unwrap();
+        let names = ["DESKTOP-4F7KQ2", "RAHIM-LAPTOP", "OFFICE-PC-3", "A-VERY-LONG-PC-NAME-THAT-GOES-ON"];
+        a.logs = (0..34i64).map(|i| {
+            let day = today - i * i / 3;
+            let count = logs::Count { ok: (i % 9) as usize, failed: (i % 5 == 1) as usize * 2, unsure: (i % 7 == 3) as usize };
+            logs::Entry { file: PathBuf::from(format!("E:\\logs\\{i}.txt")), pc: names[i as usize % 4].into(), when: format!("{} 14:{:02}", logs::date(day), 59 - i), day, count: Some(count) }
+        }).collect();
+        a.logs[4].pc = logs::CRASH.into();
+        a.logs[4].count = Some(logs::Count::default());
+        a.view = View::Logs;
+    };
+    shoot(dir, "56-logs", normal, 1.0, Some(Pos2::new(200.0, 120.0)), f, some_logs);
+    shoot(dir, "57-logs-empty", normal, 1.0, None, f, |a| a.view = View::Logs);
+    shoot(dir, "58-logs-delete", normal, 1.0, None, f, |a| {
+        some_logs(a);
+        a.dialog = Some(Dialog::DeleteLogs(vec![PathBuf::new(); 24], "2026-11-23".into()));
+    });
+    let log = "DESKTOP-4F7KQ2, 2026-12-23 14:59:07\n\nGoogle Chrome: ok, 0:41\n7-Zip: ok, 0:06\nAdobe Acrobat Reader: FAILED\n    The installer failed\n    Why: It ran into a serious error, which Windows calls 1603. Usually an older version is in the way or the PC needs a restart first.\n    Fix: Restart the PC and try again.\n    Exit code: 1603\nShop details: left on this PC\n";
+    shoot(dir, "59-log", normal, 1.0, None, f, |a| {
+        some_logs(a);
+        a.log = Some((a.logs[0].clone(), Some(log.into())));
+        a.view = View::Log;
+    });
+    shoot(dir, "60-smallest-logs", (760, 560), 1.0, None, f, some_logs);
+    let mixed = |a: &mut App| {
+        a.book.apps[1] = book::App { inside: "7z.exe".into(), ..a.book.apps[1].clone() };
+        a.book.apps[2] = book::App { inside: "vlc\\vlc.exe".into(), portable: true, ..a.book.apps[2].clone() };
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(0), done(41, ""), ""), (j(2), done(3, ""), ""), (j(1), State::Copying(0.43), ""), (j(6), State::Queued, "")];
+        run(a, false, false, states);
+    };
+    shoot(dir, "61-zip-run", normal, 1.0, None, f, mixed);
+    // A screen of 640 x 480, a small laptop at 150%, a phone-shaped window, 4K at 100% and 300%.
+    shoot(dir, "62-tiny-apps", (640, 441), 1.0, None, f, |a| tick(a, &home));
+    shoot(dir, "63-laptop-150-zip", (904, 446), 1.5, None, f, |a| zip(a, "Driver pack\\setup.exe", false, true));
+    shoot(dir, "64-narrow-run", (456, 900), 1.0, None, f, mixed);
+    shoot(dir, "65-4k-apps", (3840, 2080), 1.0, None, f, |a| tick(a, &home));
+    shoot(dir, "66-4k-300", (1264, 640), 3.0, None, f, |a| tick(a, &home));
+    shoot(dir, "67-wide-logs", (1920, 1040), 1.0, None, f, some_logs);
 }
 
 #[cfg(test)]
@@ -512,7 +596,7 @@ mod tests {
         assert_eq!(tick(&app), ["a:app-119"]);
 
         // Editing an app and coming back doesn't lose the place.
-        app.edit_app = Some(EditApp { app: app.book.apps[118].clone(), new: false, source: None, whole_folder: false, preset: String::new(), storing: None, stop: Arc::default() });
+        app.edit_app = Some(EditApp::new(app.book.apps[118].clone(), false));
         app.go(View::EditApp);
         hand.wait(&mut app);
         hand.press(&mut app, Key::Escape);
@@ -642,6 +726,117 @@ mod tests {
         hand.frame(&mut app, Event::Text(" typed by mistake".into()));
         hand.click(&mut app, cancel, FOOT);
         assert_eq!((app.view, app.book.shop.name.as_str()), (View::Maintenance, "A shop"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_zip_is_added_and_its_file_changed() {
+        let (mut app, mut hand, base) = long_app("zip page");
+        app.book.apps.clear();
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let zip = base.join("downloads\\My Tool.zip");
+        let explorer = std::fs::read("C:\\Windows\\explorer.exe").unwrap();
+        crate::zips::tests::make(&zip, &[("My Tool/tool.exe", &explorer), ("My Tool/extra/setup.exe", b"MZ Nullsoft.NSIS.exehead")]);
+        // The answer comes from another thread.
+        let until = |app: &mut App, hand: &mut Hand, ok: &dyn Fn(&App) -> bool| {
+            let begun = Instant::now();
+            while !ok(app) {
+                assert!(begun.elapsed() < Duration::from_secs(20), "it took too long: {:?}", app.dialog.is_some());
+                std::thread::sleep(Duration::from_millis(10));
+                hand.frame(app, Event::PointerGone);
+            }
+        };
+        let page = |app: &App| app.edit_app.as_ref().map(|e| (e.app.inside.clone(), e.app.portable, e.app.args.clone())).unwrap_or_default();
+
+        app.open_app(book::App::default(), true);
+        app.picked(super::super::Ask::Installer, zip.clone());
+        assert!(app.edit_app.as_ref().unwrap().reading);
+        until(&mut app, &mut hand, &|a| !a.edit_app.as_ref().unwrap().reading);
+        assert_eq!(page(&app), ("My Tool\\tool.exe".into(), true, String::new()));
+        hand.wait(&mut app);
+        // "Change", then the second file, which is an installer.
+        hand.click(&mut app, 896.0, TOP_ROW + 48.0);
+        assert_eq!(app.view, View::Inside);
+        hand.wait(&mut app);
+        hand.click(&mut app, 700.0, 110.0);
+        assert_eq!(app.view, View::EditApp);
+        until(&mut app, &mut hand, &|a| !a.edit_app.as_ref().unwrap().reading);
+        assert_eq!(page(&app), ("My Tool\\extra\\setup.exe".into(), false, "/S".into()));
+        app.look_inside(Some("My Tool\\tool.exe".into()));
+        until(&mut app, &mut hand, &|a| !a.edit_app.as_ref().unwrap().reading);
+        let name = app.edit_app.as_ref().unwrap().app.name.clone();
+        app.save_app(false);
+        until(&mut app, &mut hand, &|a| a.view == View::Apps && !a.book.apps.is_empty());
+        let saved = app.book.apps[0].clone();
+        assert!(saved.portable && saved.file == "My Tool.zip" && saved.name == name && saved.files.len() == 1);
+        assert!(saved.ico(&app.folders).exists() && app.folders.app(&saved.id).join("My Tool.zip").exists());
+        let (loaded, trouble) = book::Book::load(&app.folders);
+        assert!(trouble.is_none() && loaded.apps[0] == saved);
+
+        // Editing it later finds the other file again.
+        app.open_app(saved, false);
+        until(&mut app, &mut hand, &|a| a.edit_app.as_ref().unwrap().programs.len() == 2);
+        // One that holds nothing to run leaves the page as it was.
+        crate::zips::tests::make(&zip, &[("readme.txt", b"hello")]);
+        app.picked(super::super::Ask::Installer, zip);
+        until(&mut app, &mut hand, &|a| a.dialog.is_some());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The middle of the first row of the edit page.
+    const TOP_ROW: f32 = 120.0;
+
+    #[test]
+    fn logs_are_shown_and_old_ones_deleted() {
+        let (mut app, mut hand, base) = long_app("logs page");
+        let today = logs::day(&crate::win::now().0).unwrap();
+        std::fs::create_dir_all(app.folders.logs()).unwrap();
+        for ago in [0, 5, 40, 80] {
+            let date = logs::date(today - ago);
+            std::fs::write(app.folders.logs().join(format!("PC-{ago} {date} 10-00-00.txt")), format!("PC-{ago}, {date} 10:00:00\r\n\r\nChrome: ok, 0:41\r\n")).unwrap();
+        }
+        let until = |app: &mut App, hand: &mut Hand, ok: &dyn Fn(&App) -> bool| {
+            let begun = Instant::now();
+            while !ok(app) {
+                assert!(begun.elapsed() < Duration::from_secs(20), "it took too long");
+                std::thread::sleep(Duration::from_millis(10));
+                hand.frame(app, Event::PointerGone);
+            }
+        };
+        app.open_logs();
+        until(&mut app, &mut hand, &|a| a.logs.len() == 4 && a.logs[0].count.is_some_and(|c| c.ok == 1));
+        hand.wait(&mut app);
+        hand.click(&mut app, 200.0, 110.0);
+        assert_eq!(app.view, View::Log);
+        until(&mut app, &mut hand, &|a| a.log.as_ref().is_some_and(|(e, t)| e.pc == "PC-0" && t.is_some()));
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.toasts.shows("Copied"));
+        hand.press(&mut app, Key::Escape);
+        assert_eq!(app.view, View::Logs);
+
+        // Thirty days, unless another number is typed.
+        let left = |app: &App| std::fs::read_dir(app.folders.logs()).unwrap().count();
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteLogs(which, _)) if which.len() == 2));
+        hand.answer(&mut app, 404.0);
+        assert_eq!(left(&app), 4, "Cancel deletes nothing");
+        hand.click(&mut app, 516.0, FOOT);
+        hand.press(&mut app, Key::End);
+        for event in [Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }, Event::Text("x4".into())] {
+            hand.frame(&mut app, event);
+        }
+        hand.wait(&mut app);
+        assert_eq!(app.log_days, "34");
+        app.log_days = "60".into();
+        hand.click(&mut app, 892.0, FOOT);
+        hand.answer(&mut app, 595.0);
+        until(&mut app, &mut hand, &|a| !a.deleting_logs && a.logs.len() == 3);
+        assert_eq!(left(&app), 3);
+        app.log_days.clear();
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.dialog.is_none(), "no number, nothing to delete");
         let _ = std::fs::remove_dir_all(base);
     }
 

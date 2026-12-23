@@ -30,6 +30,25 @@ pub fn clear(dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(dir)
 }
 
+/// Renames a file or folder that nothing should be using, with the same patience.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    for _ in 0..15 {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            other => return other,
+        }
+    }
+    fs::rename(from, to)
+}
+
+/// `text` without the characters Windows doesn't allow in a file name, or `other` if nothing's
+/// left of it.
+pub fn name(text: &str, other: &str) -> String {
+    let clean: String = text.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).take(60).collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').trim_end().to_owned();
+    if clean.is_empty() { other.to_owned() } else { clean }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

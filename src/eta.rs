@@ -25,6 +25,7 @@ pub fn usual(job: &Job, slowness: f32) -> f32 {
 /// Seconds on a good PC for an app that was never timed.
 fn guess(app: &App) -> f32 {
     let (start, per_mb) = match app.kind {
+        _ if app.portable => (2.0, 0.0),
         Kind::Inno | Kind::Nsis | Kind::Squirrel => (6.0, 0.12),
         Kind::Msi => (12.0, 0.15),
         Kind::Burn | Kind::InstallShield => (18.0, 0.3),
@@ -125,7 +126,7 @@ mod tests {
 
     fn item(kind: Kind, usual: u32, state: State) -> Item {
         let files = vec![Record { path: "a".into(), size: 25_000_000, sha256: String::new() }];
-        let app = App { id: "a".into(), name: "A".into(), file: "a".into(), kind, args: "/S".into(), silent: true, from_drive: false, presets: vec![], listed_as: String::new(), usual, files };
+        let app = App { id: "a".into(), name: "A".into(), file: "a".into(), kind, args: "/S".into(), silent: true, usual, files, ..App::default() };
         Item { state, ..Item::new(Job::App(app)) }
     }
 

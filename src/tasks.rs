@@ -10,9 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Copies a new installer into the app's folder and records every file. The old files are only
-/// replaced once the new ones are complete.
-pub fn store(folders: &Folders, mut app: App, source: &Path, whole_folder: bool, step: &mut dyn FnMut(f32) -> bool) -> Result<App, Trouble> {
+/// Copies a new installer into the app's folder and records every file, with `ico` beside them if
+/// it can't give its own icon. The old files are only replaced once the new ones are complete.
+pub fn store(folders: &Folders, mut app: App, source: &Path, whole_folder: bool, ico: Option<&[u8]>, step: &mut dyn FnMut(f32) -> bool) -> Result<App, Trouble> {
     let failed = |e: &std::io::Error| Trouble::io(format!("Couldn't save {}", app.name), e);
     let (Some(from), Some(name)) = (source.parent(), source.file_name()) else {
         return Err(Trouble::new(format!("Couldn't save {}", app.name), "What was picked isn't a file.", "Pick the installer file itself.").path("Picked", source));
@@ -42,6 +42,10 @@ pub fn store(folders: &Folders, mut app: App, source: &Path, whole_folder: bool,
                 return Err(Trouble::io(format!("Couldn't copy {}", path.display()), &e).path("From", &from.join(path)).path("To", &fresh.join(path)));
             }
         }
+    }
+    if let Some(ico) = ico {
+        // Only a picture. Without it the list shows a letter.
+        let _ = fs::write(fresh.join("icon.ico"), ico);
     }
     let _ = fs::remove_dir_all(&old);
     if target.exists() {
@@ -163,7 +167,7 @@ pub fn restore(book: &Book, folders: &Folders, main: &Path, problems: &[Problem]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{book::Command, installer::Kind};
+    use crate::book::Command;
 
     #[test]
     fn add_damage_check_and_restore() {
@@ -174,12 +178,13 @@ mod tests {
         fs::create_dir_all(source.join("data")).unwrap();
         fs::write(source.join("setup.exe"), b"installer").unwrap();
         fs::write(source.join("data\\config.xml"), b"<config/>").unwrap();
-        let blank = App { id: "office".into(), name: "Office".into(), file: String::new(), kind: Kind::Unknown, args: String::new(), silent: false, from_drive: false, presets: vec![], listed_as: String::new(), usual: 0, files: vec![] };
+        let blank = App { id: "office".into(), name: "Office".into(), ..App::default() };
 
-        let one = store(&folders, blank.clone(), &source.join("setup.exe"), false, &mut |_| true).unwrap();
+        let one = store(&folders, blank.clone(), &source.join("setup.exe"), false, Some(b"icon"), &mut |_| true).unwrap();
         assert_eq!((one.file.as_str(), one.files.len()), ("setup.exe", 1));
+        assert!(one.ico(&folders).exists() && check(&Book { apps: vec![one], ..Book::default() }, &folders, &mut |_| {}).is_empty());
         let mut last = 0.0;
-        let app = store(&folders, blank, &source.join("setup.exe"), true, &mut |p| {
+        let app = store(&folders, blank, &source.join("setup.exe"), true, None, &mut |p| {
             last = p;
             true
         }).unwrap();

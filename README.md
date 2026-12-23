@@ -4,7 +4,7 @@
 
 Tick the apps, press Install, and it sets up a Windows PC from a flash drive. You bring the installers; none are included.
 
-Windows 10 and 11, 64-bit. One exe, about 7 MB, and nothing to install first.
+Windows 10 and 11, 64-bit. One exe, about 8 MB, and nothing to install first.
 
 | | |
 |---|---|
@@ -22,6 +22,7 @@ Windows asks for administrator rights each time, because installers need them. T
 ## What it does
 
 - **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
+- **Zips.** An app can also be a zip, with an installer or a portable app inside. It's unpacked while it's copied.
 - **A queue that knows Windows.** Installers that are safe together run side by side, the rest take turns. How many depends on the PC's memory and disk.
 - **Elapsed and estimated time,** shown before you press Install as well. Estimates come from how long each app took before, adjusted to the PC's processor, memory and disk. Any install can be cancelled.
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
@@ -30,6 +31,17 @@ Windows asks for administrator rights each time, because installers need them. T
 - **PowerShell commands** can be saved and run after the apps.
 - **PC specs** on one page: processor, memory, each disk with its health and free space, graphics, Windows, serial number, battery wear and network. Problems such as a missing driver or a failing disk stand out. Copy puts it all on the clipboard as text.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run.
+- **Logs** of every run can be read under Maintenance. Ones older than the number of days you type can be deleted there.
+- **Any screen.** On a small one everything gets smaller to fit, and the window follows when the resolution or scaling changes.
+
+## Apps in a zip
+
+Add the zip like any installer. The app looks inside and picks the file to run; if there are several, Change lets you pick another one.
+
+- **An installer** is unpacked on the PC and installed as usual, silently if it can be.
+- **A portable app** gets its own folder in `C:\Portable apps`, shortcuts on the desktop and in the Start menu, and an entry in Windows' list of apps that removes it again. Installing a newer version keeps the settings it saved in its folder.
+
+A zip saves a lot of time for an app with thousands of small files, which flash drives are slow at. A single installer gains nothing from it, since installers are compressed already. Zips with a password can't be used.
 
 ## Installers that ask questions
 
@@ -73,7 +85,7 @@ That check is the only time it goes online. It sends nothing about you or the PC
     PMInstaller.exe
     apps.toml      your apps, commands and settings
     apps\          your installers
-    logs\          one file per run
+    logs\          one file per run, and a backup of apps.toml
     shop\          your logo, if you added one
     stats\         a line for every install
 
@@ -87,7 +99,7 @@ You need [Rust](https://rustup.rs) with the MSVC tools and a Windows SDK.
 
 `demo.ps1` opens it with dummy data: the installers, antivirus and restart are all pretend. `cargo test --features dev` runs the tests. The rules the app follows are in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
-To release, set the version in `Cargo.toml`, then push a tag such as `v0.4.0`. A workflow tests, builds and publishes it.
+To release, set the version in `Cargo.toml`, then push a tag such as `v0.5.0`. A workflow tests, builds and publishes it.
 
 ## Licence
 

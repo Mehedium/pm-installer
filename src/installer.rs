@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs::{self, File}, io::Read, path::Path};
 use winreg::{HKEY, RegKey, enums::*};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Inno,
@@ -16,6 +16,7 @@ pub enum Kind {
     Squirrel,
     Msix,
     Script,
+    #[default]
     Unknown,
 }
 

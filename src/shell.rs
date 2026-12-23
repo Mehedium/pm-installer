@@ -30,7 +30,7 @@ exit $LASTEXITCODE
 "#;
 
 /// Text PowerShell 5.1 reads as UTF-8 only with this mark in front.
-fn write_script(path: &Path, text: &str) -> io::Result<()> {
+pub fn write_script(path: &Path, text: &str) -> io::Result<()> {
     fs::write(path, [b"\xef\xbb\xbf", text.as_bytes()].concat())
 }
 
@@ -58,9 +58,9 @@ fn run_in(script: &str, dir: &Path, stop: &AtomicBool) -> io::Result<Output> {
     let (wrapper, user, out) = (dir.join("run.ps1"), dir.join("command.ps1"), dir.join("output.txt"));
     write_script(&wrapper, WRAPPER)?;
     write_script(&user, script)?;
-    let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let line = format!(
-        "\"{system}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" -Script \"{}\"",
+        "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" -Script \"{}\"",
+        powershell(),
         wrapper.display(),
         user.display()
     );
@@ -79,9 +79,20 @@ fn run_in(script: &str, dir: &Path, stop: &AtomicBool) -> io::Result<Output> {
     Ok(Output { code, text, stopped })
 }
 
-/// Quotes text so PowerShell reads it literally.
+pub fn powershell() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()) + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+}
+
+/// Quotes text so PowerShell reads it literally. It takes curly quotes for straight ones.
 pub fn quote(s: impl std::fmt::Display) -> String {
-    format!("'{}'", s.to_string().replace('\'', "''"))
+    let mut out = String::from("'");
+    for c in s.to_string().chars() {
+        out.push(c);
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            out.push(c);
+        }
+    }
+    out + "'"
 }
 
 #[cfg(test)]
@@ -131,5 +142,7 @@ mod tests {
     #[test]
     fn quotes() {
         assert_eq!(quote("C:\\it's"), "'C:\\it''s'");
+        let tricky = "it\u{2019}s \u{2018}so\u{201b}";
+        assert_eq!(go(&format!("Write-Output {}", quote(tricky))), (0, tricky.into()));
     }
 }

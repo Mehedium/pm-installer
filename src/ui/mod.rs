@@ -7,7 +7,7 @@ pub mod shots;
 
 use crate::{
     book::{self, Book, Folders},
-    eta, guard, icons, installer,
+    eta, guard, icons, installer, logs,
     pc::Pc,
     queue::{Job, Queue, Setup, State},
     shop::{self, Card, Logo, Places, Shop},
@@ -15,7 +15,7 @@ use crate::{
     stats,
     tasks::{self, Problem},
     trouble::Trouble,
-    update, win,
+    update, win, zips,
 };
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
@@ -37,9 +37,13 @@ pub enum View {
     Commands,
     Maintenance,
     EditApp,
+    /// Which file in a zip to run.
+    Inside,
     EditCommand,
     EditShop,
     Specs,
+    Logs,
+    Log,
     Run,
 }
 
@@ -58,6 +62,9 @@ enum Msg {
     GuardChanged(Result<(), Trouble>),
     Cleared(Result<(), Trouble>),
     Detected(std::io::Result<(installer::Kind, String, bool)>, Option<String>),
+    /// What a zip holds, for the page that has this zip open.
+    Looked(PathBuf, Result<zips::Found, Trouble>),
+    Programs(PathBuf, Vec<zips::Entry>),
     Storing(f32),
     Stored(Result<book::App, Trouble>),
     Checked(usize),
@@ -70,6 +77,9 @@ enum Msg {
     Specs(Result<Vec<Block>, Trouble>),
     /// How many installs are on record.
     Records(usize),
+    Logs(Vec<logs::Entry>),
+    Log(PathBuf, std::io::Result<String>),
+    LogsDeleted(Result<usize, Trouble>, Vec<logs::Entry>),
 }
 
 /// How far the search for a newer version is.
@@ -93,6 +103,8 @@ enum Dialog {
     CancelOne(usize),
     CancelAll,
     CantClear(Trouble),
+    /// These files, all from before this date.
+    DeleteLogs(Vec<PathBuf>, String),
     /// Something went wrong.
     Trouble(Trouble),
 }
@@ -102,10 +114,30 @@ struct EditApp {
     new: bool,
     source: Option<PathBuf>,
     whole_folder: bool,
+    /// What can be run in the zip, if it's one.
+    programs: Vec<zips::Entry>,
+    /// The icon of the file that was just chosen in it.
+    ico: Option<Vec<u8>>,
+    /// Looking into the zip.
+    reading: bool,
     preset: String,
     storing: Option<f32>,
     /// Ends the copying.
     stop: Arc<AtomicBool>,
+}
+
+impl EditApp {
+    fn new(app: book::App, new: bool) -> EditApp {
+        EditApp { app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, preset: String::new(), storing: None, stop: Arc::default() }
+    }
+
+    /// The zip this page is about, whether it was just picked or is on the drive.
+    fn zip(&self, folders: &Folders) -> Option<PathBuf> {
+        match &self.source {
+            Some(source) => zips::is_zip(source).then(|| source.clone()),
+            None => self.app.zipped().then(|| folders.app(&self.app.id).join(&self.app.file)),
+        }
+    }
 }
 
 struct EditCommand {
@@ -170,6 +202,12 @@ pub struct App {
     specs: Vec<Block>,
     reading_specs: bool,
     records: usize,
+    logs: Vec<logs::Entry>,
+    /// The one that's open, and its text once that's read.
+    log: Option<(logs::Entry, Option<String>)>,
+    /// How old logs have to be to go, as it was typed.
+    log_days: String,
+    deleting_logs: bool,
     /// Installs that couldn't be recorded because the drive was gone.
     unsaved: String,
     /// How long the ticked ones will take, and which ones those were.
@@ -242,6 +280,10 @@ impl App {
             specs: Vec::new(),
             reading_specs: false,
             records: 0,
+            logs: Vec::new(),
+            log: None,
+            log_days: "30".into(),
+            deleting_logs: false,
             unsaved: String::new(),
             estimate: None,
             update: Update::Never,
@@ -267,6 +309,7 @@ impl App {
         self.spawn(move |send| {
             send(Msg::Installed(installer::installed()));
             send(Msg::Records(stats::count(&folders)));
+            send(Msg::Logs(logs::list(&folders, false)));
             if guard::temporary(&folders) {
                 let _ = guard::clear(&folders);
             }
@@ -325,12 +368,13 @@ impl App {
         {
             return (app.id.clone(), file);
         }
-        (app.id.clone(), self.folders.app(&app.id).join(&app.file))
+        (app.id.clone(), if app.zipped() { app.ico(&self.folders) } else { self.folders.app(&app.id).join(&app.file) })
     }
 
-    /// Reads all icons at the size this screen needs, at the start and when that size changes.
+    /// Reads all icons at the size this screen needs, at the start and when that size changes. A
+    /// small window only shows them smaller, so dragging its edge doesn't read them again.
     fn fit_icons(&mut self) {
-        let side = (kit::ICON * self.ctx.pixels_per_point()).round() as usize;
+        let side = (kit::ICON * self.ctx.native_pixels_per_point().unwrap_or(1.0)).round() as usize;
         if side != self.icon_side {
             self.icon_side = side;
             self.read_icons(self.book.apps.iter().map(|a| self.icon_file(a)).collect());
@@ -526,6 +570,32 @@ impl App {
                         }
                     }
                 }
+                Msg::Looked(zip, result) => {
+                    // Another file may have been picked in the meantime.
+                    let Some(edit) = self.edit_app.as_mut().filter(|e| e.zip(&self.folders).as_ref() == Some(&zip)) else { continue };
+                    edit.reading = false;
+                    match result {
+                        Ok(found) => {
+                            let app = &mut edit.app;
+                            (app.inside, app.kind, app.args, app.silent, app.portable) = (found.inside, found.kind, found.args, found.silent, found.portable);
+                            (edit.programs, edit.ico) = (found.list, found.ico);
+                            if let (true, Some(name)) = (app.name.trim().is_empty(), found.name) {
+                                app.name = name;
+                            }
+                            let picture = found.picture.map(|i| self.ctx.load_texture(PICKED, i, TextureOptions::LINEAR));
+                            self.icons.insert(PICKED.into(), picture);
+                        }
+                        Err(why) => {
+                            edit.source = None;
+                            self.complain(why);
+                        }
+                    }
+                }
+                Msg::Programs(zip, list) => {
+                    if let Some(edit) = self.edit_app.as_mut().filter(|e| e.zip(&self.folders).as_ref() == Some(&zip)) {
+                        edit.programs = list;
+                    }
+                }
                 Msg::Storing(share) => {
                     if let Some(edit) = &mut self.edit_app {
                         edit.storing = Some(share);
@@ -589,6 +659,35 @@ impl App {
                     }
                 }
                 Msg::Records(n) => self.records = n,
+                // Reading how each one went takes longer, and that isn't thrown away again.
+                Msg::Logs(mut list) => {
+                    for new in list.iter_mut().filter(|e| e.count.is_none()) {
+                        new.count = self.logs.iter().find(|old| old.file == new.file).and_then(|old| old.count);
+                    }
+                    self.logs = list;
+                }
+                Msg::Log(file, result) => {
+                    let Some((_, text)) = self.log.as_mut().filter(|(e, _)| e.file == file) else { continue };
+                    match result {
+                        Ok(read) => *text = Some(read),
+                        Err(e) => {
+                            self.log = None;
+                            if self.view == View::Log {
+                                self.go(View::Logs);
+                            }
+                            self.complain(Trouble::io("Couldn't read that log", &e).path("File", &file));
+                        }
+                    }
+                }
+                Msg::LogsDeleted(result, left) => {
+                    self.deleting_logs = false;
+                    self.logs = left;
+                    match result {
+                        Ok(1) => self.say("1 log deleted"),
+                        Ok(n) => self.say(format!("{n} logs deleted")),
+                        Err(why) => self.complain(why),
+                    }
+                }
                 Msg::Checked(n) => self.check = Check::Running(n),
                 Msg::Result(problems) => self.check = Check::Over(problems),
                 Msg::Restored(result, problems) => {
@@ -661,6 +760,7 @@ impl App {
         let folders = self.folders.clone();
         self.spawn(move |send| {
             send(Msg::Records(stats::count(&folders)));
+            send(Msg::Logs(logs::list(&folders, false)));
             send(Msg::Installed(installer::installed()));
         });
     }
@@ -698,8 +798,8 @@ impl App {
             self.back_to = if self.view == View::EditApp { View::Apps } else { self.view };
         }
         let shop = &self.book.shop;
-        let card = (has_apps && !self.testing && !shop.paused && !shop.is_empty()).then(|| (Card::new(shop, &self.folders), Places::here()));
-        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), card };
+        let card = (has_apps && !self.testing && !shop.paused && !shop.is_empty()).then(|| Card::new(shop, &self.folders));
+        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), card, places: Places::here() };
         self.queue = Some(Queue::start(jobs, self.folders.clone(), setup, move || ctx.request_repaint()));
         self.settled = false;
         self.busy_flag.store(true, Ordering::Relaxed);
@@ -728,13 +828,56 @@ impl App {
         });
     }
 
+    /// Looks into the zip on the edit page, at the file to run or the likeliest one.
+    fn look_inside(&mut self, wanted: Option<String>) {
+        let Some(edit) = &mut self.edit_app else { return };
+        let Some(zip) = edit.zip(&self.folders) else { return };
+        edit.reading = true;
+        let (side, work) = (self.icon_side, self.folders.work.clone());
+        self.spawn(move |send| {
+            let found = zips::look(&zip, wanted.as_deref(), side, &work);
+            send(Msg::Looked(zip, found));
+        });
+    }
+
+    fn open_logs(&mut self) {
+        let folders = self.folders.clone();
+        self.spawn(move |send| send(Msg::Logs(logs::list(&folders, true))));
+        self.go(View::Logs);
+    }
+
+    fn open_log(&mut self, entry: logs::Entry) {
+        let file = entry.file.clone();
+        self.log = Some((entry, None));
+        self.spawn(move |send| {
+            let text = std::fs::read(&file).map(|t| String::from_utf8_lossy(&t).replace("\r\n", "\n"));
+            send(Msg::Log(file, text));
+        });
+        self.go(View::Log);
+    }
+
+    fn delete_logs(&mut self, which: Vec<PathBuf>) {
+        self.deleting_logs = true;
+        let folders = self.folders.clone();
+        self.spawn(move |send| {
+            let result = logs::delete(&folders, &which);
+            send(Msg::LogsDeleted(result, logs::list(&folders, true)));
+        });
+    }
+
     /// The answer to an [`Ask`].
     pub fn picked(&mut self, ask: Ask, path: PathBuf) {
         match ask {
             Ask::Installer => {
                 let Some(edit) = &mut self.edit_app else { return };
                 edit.source = Some(path.clone());
+                (edit.app.inside, edit.app.portable, edit.reading) = (String::new(), false, false);
+                (edit.programs, edit.ico) = (Vec::new(), None);
                 self.icons.remove(PICKED);
+                if zips::is_zip(&path) {
+                    edit.whole_folder = false;
+                    return self.look_inside(None);
+                }
                 self.read_icons(vec![(PICKED.into(), path.clone())]);
                 self.spawn(move |send| {
                     let stem = path.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " "));
@@ -805,9 +948,12 @@ impl App {
             View::Commands => self.commands_page(ui, area),
             View::Maintenance => self.maintenance_page(ui, area),
             View::EditApp => self.edit_app_page(ui, area),
+            View::Inside => self.inside_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
             View::EditShop => self.edit_shop_page(ui, area),
             View::Specs => self.specs_page(ui, area),
+            View::Logs => self.logs_page(ui, area),
+            View::Log => self.log_page(ui, area),
             View::Run => self.run_page(ui, area),
         }
         let ctx = ui.ctx().clone();
@@ -832,6 +978,10 @@ impl App {
             Dialog::Restart => ("Restart this PC now?".into(), String::new(), "Later", "Restart", Look::Primary),
             Dialog::CancelOne(_) => ("Stop Windows Installer halfway?".into(), "It's changing this PC right now. Parts of the app may be left behind, and the PC should be restarted before you try again.".into(), "Keep going", "Stop it", Look::Danger),
             Dialog::CancelAll => ("Cancel everything that isn't finished?".into(), "Apps that are halfway may leave parts behind. Finished ones stay.".into(), "Keep going", "Cancel all", Look::Danger),
+            Dialog::DeleteLogs(which, before) => {
+                let (title, all) = if which.len() == 1 { ("Delete 1 log?".to_owned(), "It's") } else { (format!("Delete {} logs?", which.len()), "They're") };
+                (title, format!("{all} from before {before}. This can't be undone."), "Cancel", "Delete", Look::Danger)
+            }
             Dialog::CantClear(t) => {
                 detail = t.detail.clone();
                 ("The exclusion is still in Windows Defender".into(), explained(t), "Close anyway", "Try again", Look::Primary)
@@ -920,6 +1070,7 @@ impl App {
                     Err(e) => self.complain(Trouble::io("The restart didn't start", &e)),
                 }
             }
+            (Dialog::DeleteLogs(which, _), true) => self.delete_logs(which),
             (Dialog::CantClear(_), true) => self.leave(),
             (Dialog::CantClear(_), false) => self.quit = true,
             _ => {}
@@ -964,10 +1115,9 @@ impl App {
         let Some(edit) = &mut self.edit_shop else { return };
         edit.busy = true;
         let card = Card::new(&edit.shop, &self.folders).with(edit.logo.clone());
-        let work = self.folders.work.clone();
         self.spawn(move |send| {
             let places = Places::here();
-            let result = if put { card.put(&places, &work) } else { places.clear() };
+            let result = if put { card.put(&places) } else { places.clear() };
             if put && result.is_ok() {
                 // Explorer opens it without this app's administrator rights.
                 let _ = std::process::Command::new("explorer.exe").arg(places.card()).spawn();

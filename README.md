@@ -24,10 +24,12 @@ Windows asks for administrator rights each time, because installers need them. T
 - **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details and taskbar pins.
 - **Ready-made apps.** Tick them in a list and they're downloaded with the link and the silent switches filled in.
 - **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
+- **License numbers.** An app can have one. It's on its row during an install, with a button that copies it.
 - **Zips.** An app can also be a zip, with an installer or a portable app inside. It's unpacked while it's copied.
 - **Download links.** An app can have a link to its GitHub project or its installer. Update then puts the newest installer on the drive, without installing anything.
-- **A queue that knows Windows.** Installers that are safe together run side by side, the rest take turns. How many depends on the PC's memory and disk.
+- **A queue that knows Windows.** Installers that are safe together run side by side, the rest take turns. How many depends on the PC's memory and disk. Apps that open their own window come last.
 - **Elapsed and estimated time,** shown before you press Install as well. Estimates come from how long each app took before, adjusted to the PC's processor, memory and disk. Any install can be cancelled.
+- **Nothing keeps you waiting.** Installs and downloads go on while you use the rest of the app. A line at the bottom shows how far they are and opens their page.
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
 - **Proof that it worked.** An app counts as installed when Windows lists it, not only when its installer says so.
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
@@ -64,19 +66,31 @@ Paste a link into an app's Download link and press Download, or Update if the ap
 
 Update only replaces the installer on the drive. The next install uses it. The app's name, presets, silent switches and the other files in its folder stay. The old installer stays too until the new one has arrived completely, and if there's nothing newer, nothing changes. On GitHub the file's SHA-256 is checked as well.
 
-Maintenance, App updates lists every app that has a link and updates one or all of them. A page that only starts its download in a browser doesn't work.
+Maintenance, App updates lists every app that has a link and updates one or all of them. You can leave that page and edit apps meanwhile, but installs wait until it's done. A page that only starts its download in a browser doesn't work.
 
 ## Installers that ask questions
 
 A silent install asks nothing and takes the installer's own default choices. To make a different choice every time, add it to the silent switches, such as `/COMPONENTS=` for Inno Setup or a property for an MSI. Its maker's site lists what it accepts.
 
-To choose on the spot, set the app to install "In its own window". Its normal window opens and the queue waits for the answer. Silent Inno Setup and NSIS installs carry on in the meantime.
+To choose on the spot, set the app to install "In its own window". Its normal window opens and waits for the answer. These apps come after all the silent ones, one at a time, so nothing else is held up by a question. Commands, bookmarks and pins follow once the last window is done.
+
+### License numbers
+
+A silent install can't ask for a license number. Depending on its maker, the app installs without it and asks when it's first opened, or the install fails. So set such an app to install "In its own window", switch on License number and type it in. Copy license on the app's row then copies it, to paste into the installer or the app.
+
+Some installers take the number as a silent switch instead. Its maker's site says so.
+
+The number is kept as plain text in `apps.toml` and its backup on the drive, so whoever has the drive can read it. One that's in the silent switches also ends up in the log if that install fails.
 
 ## Bookmarks
 
-Under Maintenance, Bookmarks, write down the websites every customer should get, with folders if you like, or import a file that a browser exported. If Chrome, Brave or Firefox is installed in a run, that browser has them on its bookmark bar when it's first opened. They're normal bookmarks that the customer can change or delete.
+Under Maintenance, Bookmarks, write down the websites every customer should get, with folders if you like, or import a file that a browser exported. After a run they're on the bookmark bar of every browser on the PC: Edge, Chrome, Brave, Opera, Opera GX, Vivaldi and Firefox, whether it was there before or came with the run. They're normal bookmarks that the customer can change or delete.
 
-A browser only takes them on its very first start. One that was used on the PC before is left alone, and the run says how to import `bookmarks.html` from the drive by hand. One switch turns bookmarks off.
+A browser in which someone saved a bookmark of their own is left alone, and the run says how to import `bookmarks.html` from the drive by hand. The same goes for browsers that aren't on the list. A browser has to be closed to take them: one that only runs in the background is ended, and one with an open window is left alone until you close it and click Try again. One switch turns bookmarks off.
+
+## Start menu
+
+If an app's installer leaves no shortcut in the Start menu, the app gets one after the install, so Windows' search finds it and it can be pinned. The log lists what was added and which apps nothing was found for.
 
 ## Taskbar pins
 
@@ -139,7 +153,7 @@ You need [Rust](https://rustup.rs) with the MSVC tools and a Windows SDK.
 
 `demo.ps1` opens it with dummy data: the installers, antivirus and restart are all pretend. `cargo test --features dev` runs the tests. The rules the app follows are in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
-To release, set the version in `Cargo.toml`, then push a tag such as `v0.6.0`. A workflow tests, builds and publishes it.
+To release, set the version in `Cargo.toml`, then push a tag such as `v0.7.0`. A workflow tests, builds and publishes it.
 
 ## Licence
 

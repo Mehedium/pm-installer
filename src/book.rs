@@ -69,6 +69,9 @@ pub struct App {
     /// It gets a place on the taskbar once it's installed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pin: bool,
+    /// The number its installer or the app itself asks for, to copy during an install.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub license: String,
     /// The name Windows lists it under once installed.
     #[serde(default)]
     pub listed_as: String,
@@ -112,6 +115,24 @@ impl App {
             (_, true) => format!("{} in a zip", self.kind.label()),
             _ => self.kind.label().into(),
         }
+    }
+
+    /// Takes in what an update made of `was`. What was edited while it was going on stays, as long
+    /// as it still fits the installer.
+    pub fn take_over(&mut self, was: &App, new: &App) {
+        let fits = new.kind == was.kind && new.zipped() == was.zipped() && self.inside == was.inside;
+        let edited = (&self.args, self.silent, self.portable, self.from_drive) != (&was.args, was.silent, was.portable, was.from_drive);
+        if !(fits && edited) {
+            (self.args, self.silent, self.portable, self.from_drive) = (new.args.clone(), new.silent, new.portable, new.from_drive);
+        }
+        // Another link that was typed meanwhile hasn't been looked at yet.
+        if self.link == was.link || self.link.trim() == new.link {
+            (self.link, self.mark) = (new.link.clone(), new.mark.clone());
+        } else {
+            self.mark.clear();
+        }
+        (self.kind, self.inside, self.file) = (new.kind, new.inside.clone(), new.file.clone());
+        (self.files, self.version) = (new.files.clone(), new.version.clone());
     }
 
     /// Where its icon is kept, if not in its installer.
@@ -281,6 +302,7 @@ mod tests {
                 presets: vec!["Home".into()],
                 listed_as: "7-Zip 24.08 (x64)".into(),
                 pin: true,
+                license: "AB12-\"C\"-34".into(),
                 usual: 7,
                 files: vec![files::Record { path: "7z.exe".into(), size: 5, sha256: "00".into() }],
                 ..App::default()
@@ -323,6 +345,26 @@ mod tests {
         book.apps[0].inside.clear();
         book.apps[0].file = "..\\..\\evil.exe".into();
         assert!(refused(&book));
+    }
+
+    #[test]
+    fn an_update_keeps_what_was_edited_meanwhile() {
+        let was = App { link: "github.com/a/a".into(), mark: "1".into(), version: "1.0".into(), ..sample().apps.remove(0) };
+        let record = files::Record { path: "7z-2.exe".into(), size: 6, sha256: "01".into() };
+        let new = App { file: "7z-2.exe".into(), files: vec![record], version: "2.0".into(), mark: "2".into(), ..was.clone() };
+        let taken = |mut app: App, new: &App| {
+            app.take_over(&was, new);
+            app
+        };
+        assert_eq!(taken(was.clone(), &new), new, "nothing was edited");
+        let edited = App { name: "Zip".into(), pin: false, args: "/S /D=C:\\Zip".into(), presets: vec![], license: String::new(), ..was.clone() };
+        let both = App { file: new.file.clone(), files: new.files.clone(), version: new.version.clone(), mark: new.mark.clone(), ..edited.clone() };
+        assert_eq!(taken(edited.clone(), &new), both);
+        // Switches for one kind of installer are wrong for another.
+        let other = App { kind: Kind::Inno, args: "/VERYSILENT".into(), ..new.clone() };
+        assert_eq!(taken(edited, &other).args, "/VERYSILENT");
+        let link = taken(App { link: "github.com/b/b".into(), ..was.clone() }, &new);
+        assert_eq!((link.link.as_str(), link.mark.as_str(), link.version.as_str()), ("github.com/b/b", "", "2.0"));
     }
 
     #[test]

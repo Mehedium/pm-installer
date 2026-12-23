@@ -92,8 +92,15 @@ fn hovered(ui: &Ui, rect: Rect) -> bool {
     ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p)) && ui.ctx().layer_id_at(ui.ctx().input(|i| i.pointer.hover_pos()).unwrap_or_default()).is_none_or(|l| l == ui.layer_id())
 }
 
-pub(super) fn heading(ui: &Ui, area: Area, text: &str) {
-    line(ui, pos2(area.full.center().x, HEAD), Align2::CENTER_CENTER, text, kit::title(), TEXT, area.right - area.left);
+/// How wide a page's title can be with the arrow beside it. It's in the middle, so both sides count.
+fn title_width(area: Area) -> f32 {
+    area.right - area.left - 2.0 * (kit::PILL_H + 12.0)
+}
+
+/// A page's title and the arrow that leads back. True when that was pressed.
+pub(super) fn heading(ui: &Ui, area: Area, text: &str) -> bool {
+    line(ui, pos2(area.full.center().x, HEAD), Align2::CENTER_CENTER, text, kit::title(), TEXT, title_width(area));
+    kit::back(ui, pos2(area.left, HEAD)).clicked()
 }
 
 fn small(ui: &Ui, right: Pos2, text: &str, look: Look, enabled: bool) -> egui::Response {
@@ -171,7 +178,7 @@ impl App {
             line(ui, pos2(area.full.center().x, area.foot + kit::PILL_H / 2.0), Align2::CENTER_CENTER, &time, body(14.0), DIM, area.right - area.left - 440.0);
         }
         let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(add, Look::Glass, true), (&text, Look::Primary, !jobs.is_empty() && !waiting)]);
-        if clicked[1] {
+        if clicked[1] && !self.wait_to_install() {
             self.testing = false;
             self.install(jobs);
         }
@@ -239,7 +246,8 @@ impl App {
                 let here = installer::is_installed(&self.installed, &app.name, &app.listed_as);
                 line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &app.name, body(15.0), TEXT, wide);
                 let after = kit::origin(ui, pos2(x, mid + 11.0), !app.link.is_empty(), DIM);
-                line(ui, pos2(after, mid + 11.0), Align2::LEFT_CENTER, &if here { "Installed".to_owned() } else { size_text(app.size()) }, body(13.0), DIM, wide - after + x);
+                let about = size_text(app.size()) + if here { ", installed" } else { "" };
+                line(ui, pos2(after, mid + 11.0), Align2::LEFT_CENTER, &about, body(13.0), DIM, wide - after + x);
                 if edit.clicked() {
                     open = Some(app.clone());
                 } else if r.clicked() && !self.ticked.remove(&tick) {
@@ -256,14 +264,25 @@ impl App {
     }
 
     pub(super) fn open_app(&mut self, app: book::App, new: bool) {
+        // One that was left during its download has this page until it's saved.
+        let first = self.edit_app.as_ref().filter(|e| e.step.is_some() || self.unsaved()).map(|e| (e.app.id == app.id, e.step.is_some(), e.called().to_owned()));
+        match first {
+            Some((true, ..)) => return self.go(View::EditApp),
+            Some((_, true, _)) => {
+                self.wait();
+                return;
+            }
+            Some((.., name)) => return self.say(format!("Save or cancel {name} first")),
+            None => {}
+        }
         self.edit_app = Some(EditApp::new(app, new));
         self.list_programs();
         self.go(View::EditApp);
     }
 
     pub(super) fn edit_app_page(&mut self, ui: &mut Ui, area: Area) {
-        let Some(edit) = &self.edit_app else { return self.go(View::Apps) };
-        heading(ui, area, if edit.new { "Add app" } else { "Edit app" });
+        let Some(edit) = &self.edit_app else { return self.back(View::Apps) };
+        let left = heading(ui, area, if edit.new { "Add app" } else { "Edit app" }) || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape)));
         let presets = with_new(self.book.presets(), &edit.app.presets);
         let (step, reading) = (edit.step, edit.reading);
         let (l, r) = (area.left, area.right);
@@ -280,6 +299,7 @@ impl App {
             (Set::From, edit.zip(&self.folders).is_none()),
             (Set::Switches, edit.app.silent && !edit.app.portable),
             (Set::Pin, true),
+            (Set::License, true),
             (Set::Presets, true),
         ] {
             if wanted {
@@ -289,7 +309,7 @@ impl App {
         let presets_in = if asked.len() % 2 == 0 { two } else { all };
         let more = extra_lines(ui, presets_in.0, presets_in.1, &presets);
         let opened = self.opened;
-        let (mut pick, mut change, mut fetch) = (false, false, false);
+        let (mut pick, mut change, mut fetch, mut copied) = (false, false, false, false);
 
         scroll(ui, area, "edit-app", TOP, area.foot - 12.0, |ui| {
             ui.scope(|ui| {
@@ -300,7 +320,7 @@ impl App {
                 let head = if second { 108.0 } else { 64.0 };
                 let fields = (2 + asked.len().div_ceil(2)) as f32 * BLOCK - LAST;
                 let space = row(ui, area, head + 20.0 + fields + more).translate(vec2(0.0, drop));
-                if step.is_some() {
+                if edit.saving {
                     ui.disable();
                 }
 
@@ -396,6 +416,24 @@ impl App {
                                 app.pin ^= true;
                             }
                         }
+                        Set::License => {
+                            const LICENSE: &str = "License number";
+                            let field = below(at, y);
+                            if edit.licensed {
+                                kit::label(ui, pos2(at.0, y), LICENSE);
+                                kit::field(ui, Rect::from_min_max(field.min, field.max - vec2(60.0, 0.0)), "license", &mut app.license, "", mono(14.0));
+                                let number = app.license.trim();
+                                if !number.is_empty() && kit::link(ui, pos2(at.1 + 8.0, y + 8.0), Id::unique("copy-license"), "Copy", 1.0).0.clicked() {
+                                    ui.ctx().copy_text(number.to_owned());
+                                    copied = true;
+                                }
+                            } else {
+                                line(ui, field.left_center(), Align2::LEFT_CENTER, LICENSE, body(15.0), TEXT, field.width() - 60.0);
+                            }
+                            if kit::switch(ui, field.right_center(), LICENSE, edit.licensed).clicked() {
+                                edit.licensed ^= true;
+                            }
+                        }
                         Set::Presets => {
                             kit::label(ui, pos2(presets_in.0, y), "Presets");
                             preset_picker(ui, presets_in.0, presets_in.1, y + 22.0, &presets, &mut app.presets, &mut edit.preset);
@@ -404,8 +442,11 @@ impl App {
                 }
             });
         });
+        if copied {
+            self.say("Copied");
+        }
         if change {
-            return self.go(View::Inside);
+            return self.turn(View::Inside);
         }
         if pick {
             self.asks.push(Ask::Installer);
@@ -419,6 +460,8 @@ impl App {
             let (said, share) = words(step);
             if progress_row(ui, area, &said, share, edit.stop.load(Ordering::Relaxed)) {
                 self.stop_download();
+            } else if left {
+                self.back(View::Apps);
             }
             return;
         }
@@ -430,20 +473,24 @@ impl App {
             let c = kit::spread(ui, l, r, area.foot, &[cancel, save]);
             [false, c[0], false, c[1]]
         } else {
-            let c = kit::spread(ui, l, r, area.foot, &[("Delete", Look::Danger, true), cancel, ("Test install", Look::Glass, ready && edit.source.is_none()), save]);
-            [c[0], c[1], c[2], c[3]]
+            let c = kit::spread(ui, l, r, area.foot, &[("Delete", Look::Danger, true), ("Test install", Look::Glass, ready && edit.source.is_none()), cancel, save]);
+            [c[0], c[2], c[1], c[3]]
         };
         if keep || test {
             self.save_app(test);
-        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+        } else if left || back {
             self.edit_app = None;
-            self.go(View::Apps);
-        } else if delete {
+            self.back(View::Apps);
+        } else if delete && !self.wait() {
             self.dialog = Some(Dialog::DeleteApp(id));
         }
     }
 
     pub(super) fn save_app(&mut self, test: bool) {
+        // Only what was typed can be saved at any time.
+        if test && self.wait_to_install() || self.edit_app.as_ref().is_some_and(|e| e.source.is_some()) && self.wait() {
+            return;
+        }
         let edit = self.edit_app.as_mut().unwrap();
         let mut app = edit.app.clone();
         app.link = app.link.trim().to_owned();
@@ -461,6 +508,7 @@ impl App {
         app.name = app.name.trim().to_owned();
         app.args = app.args.trim().to_owned();
         app.listed_as = app.listed_as.trim().to_owned();
+        app.license = if edit.licensed { app.license.trim().to_owned() } else { String::new() };
         let typed = edit.preset.trim();
         if !typed.is_empty() && !app.presets.iter().any(|p| p == typed) {
             app.presets.push(typed.to_owned());
@@ -471,7 +519,7 @@ impl App {
             app.id = book::new_id(&app.name, self.book.apps.iter().map(|a| a.id.as_str()));
         }
         if let Some(source) = edit.source.clone() {
-            edit.step = Some(Step::Storing(0.0));
+            (edit.step, edit.saving) = (Some(Step::Storing(0.0)), true);
             // A different installer takes its own time.
             app.usual = 0;
             let (whole, ico, stop, folders) = (edit.whole_folder, edit.ico.clone(), edit.stop.clone(), self.folders.clone());
@@ -489,7 +537,7 @@ impl App {
                 drop(hold);
                 send(super::Msg::Stored(done));
             });
-            return;
+            return self.back(View::Apps);
         }
         if let Some(ico) = &edit.ico {
             // Another file in the same zip, with its own icon and its own time.
@@ -502,21 +550,21 @@ impl App {
         if test {
             // Forgetting the name makes the run find it again.
             app.listed_as.clear();
-            self.view = View::Apps;
+            self.back(View::Apps);
             self.testing = true;
             self.install(vec![Job::App(app)]);
         } else {
-            self.go(View::Apps);
+            self.back(View::Apps);
         }
     }
 
     /// All files in the zip that can be run, to pick another one.
     pub(super) fn inside_page(&mut self, ui: &mut Ui, area: Area) {
-        let Some(edit) = &self.edit_app else { return self.go(View::Apps) };
-        heading(ui, area, "File to run");
+        let Some(edit) = &self.edit_app else { return self.back(View::Apps) };
+        let back = heading(ui, area, "File to run");
         let opened = self.opened;
         let mut picked = None;
-        scroll(ui, area, "inside", TOP, area.foot - 12.0, |ui| {
+        scroll(ui, area, "inside", TOP, area.foot + kit::PILL_H, |ui| {
             grid(ui, area, edit.programs.len(), 60.0, opened, |ui, i, rect| {
                 let entry = &edit.programs[i];
                 let (folder, name) = entry.parts();
@@ -538,9 +586,8 @@ impl App {
             });
         });
         let same = picked.as_ref().is_some_and(|p| *p == edit.app.inside);
-        let back = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true)])[0];
         if picked.is_some() || back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
-            self.go(View::EditApp);
+            self.turn(View::EditApp);
         }
         if picked.is_some() && !same {
             self.look_inside(picked);
@@ -593,24 +640,34 @@ impl App {
             return self.go(View::Specs);
         }
         if let Some(command) = open {
-            self.edit_command = Some(EditCommand { command, new: false, preset: String::new() });
-            return self.go(View::EditCommand);
+            return self.open_command(command, false);
         }
         if let Some(command) = run {
             return self.install(vec![Job::Command(command)]);
         }
         if self.list_buttons(ui, area, "Add command", self.book.commands.is_empty() && self.ticked.is_empty()) {
             let command = book::Command { id: String::new(), name: String::new(), script: String::new(), presets: Vec::new(), sha256: String::new(), usual: 0 };
-            self.edit_command = Some(EditCommand { command, new: true, preset: String::new() });
-            self.go(View::EditCommand);
+            self.open_command(command, true);
         }
+    }
+
+    pub(super) fn open_command(&mut self, command: book::Command, new: bool) {
+        // One that was left for another page still has what was typed.
+        if let Some(name) = self.unsaved_command() {
+            if self.edit_command.as_ref().is_some_and(|e| e.command.id != command.id) {
+                return self.say(format!("Save or cancel {} first", if name.is_empty() { "the command" } else { name }));
+            }
+        } else {
+            self.edit_command = Some(EditCommand { command, new, preset: String::new() });
+        }
+        self.go(View::EditCommand);
     }
 
     pub(super) fn edit_command_page(&mut self, ui: &mut Ui, area: Area) {
         let saved = self.book.presets();
         let Some(edit) = &mut self.edit_command else { return self.go(View::Commands) };
         let presets = with_new(saved, &edit.command.presets);
-        heading(ui, area, if edit.new { "Add command" } else { "Edit command" });
+        let left = heading(ui, area, if edit.new { "Add command" } else { "Edit command" });
         let (l, r) = (area.left, area.right);
         let half = (r - l - 20.0) / 2.0;
         kit::label(ui, pos2(l, TOP), "Name");
@@ -647,7 +704,7 @@ impl App {
             }
             self.save();
             self.go(View::Commands);
-        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+        } else if left || back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.edit_command = None;
             self.go(View::Commands);
         } else if delete {
@@ -658,7 +715,7 @@ impl App {
     // ───────────────────────────────────────────────────────── PC specs
 
     pub(super) fn specs_page(&mut self, ui: &mut Ui, area: Area) {
-        heading(ui, area, "PC specs");
+        let back = heading(ui, area, "PC specs");
         let known = !self.specs.is_empty();
         if !known {
             kit::wave(ui, area.full.center() - vec2(99.0, 0.0), 198.0, 0);
@@ -688,13 +745,13 @@ impl App {
             }
         });
         let again = if self.reading_specs { "Reading" } else { "Read again" };
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), (again, Look::Glass, !self.reading_specs), ("Copy", Look::Primary, known)]);
-        if clicked[2] {
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(again, Look::Glass, !self.reading_specs), ("Copy", Look::Primary, known)]);
+        if clicked[1] {
             ui.ctx().copy_text(specs::text(&self.specs));
             self.say("Copied");
-        } else if clicked[1] {
+        } else if clicked[0] {
             self.read_specs();
-        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.go(View::Commands);
         }
     }
@@ -704,7 +761,7 @@ impl App {
     pub(super) fn maintenance_page(&mut self, ui: &mut Ui, area: Area) {
         self.tabs(ui, area);
         let opened = self.opened;
-        scroll(ui, area, "maintenance", TOP, area.full.bottom() - MARGIN + 8.0, |ui| {
+        scroll(ui, area, "maintenance", TOP, area.foot + kit::PILL_H, |ui| {
             for part in 0..8 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
@@ -755,6 +812,7 @@ impl App {
         }
         if let Some((label, look)) = act
             && part.button(ui, if self.guard_busy { "Working" } else { label }, look, !self.guard_busy)
+            && !(self.busy() && self.wait())
         {
             match &status {
                 Some(g) if g.trouble.is_none() => self.set_exclusion(!g.excluded, false),
@@ -804,11 +862,12 @@ impl App {
         let problems = if let Check::Over(p) = &self.check { p.clone() } else { Vec::new() };
         let text = match &self.check {
             Check::Never => format!("{}, {}", plural(total - commands, "file"), plural(commands, "command")),
+            Check::Copying => "Copying the files back".into(),
             Check::Running(n) => format!("Checking {} of {total}", (n + 1).min(total)),
             Check::Over(p) if p.is_empty() => "Nothing has changed since it was added".into(),
             Check::Over(p) => plural(p.len(), "problem"),
         };
-        let running = matches!(self.check, Check::Running(_));
+        let running = matches!(self.check, Check::Copying | Check::Running(_));
         let fixable = problems.iter().any(|p| p.file.is_some());
         let inside = area.right - area.left - 2.0 * (PAD + 4.0);
         // Files that are gone or changed for the same reason give it once.
@@ -816,10 +875,15 @@ impl App {
         let heights: Vec<f32> = reasons.iter().map(|why| if why.is_empty() { 36.0 } else { 44.0 + kit::height(ui, why, body(13.0), inside - 90.0) }).collect();
         let more = if problems.is_empty() { 0.0 } else { heights.iter().sum::<f32>() + 8.0 };
         let mut part = Part::new(ui, area, drop, "File integrity", &text, None, more, 1 + fixable as usize);
-        if fixable && part.button(ui, "Copy back", Look::Primary, true) {
+        if fixable && part.button(ui, "Copy back", Look::Primary, true) && !self.wait() {
             self.asks.push(Ask::MainFolder);
         }
-        if part.button(ui, if running { "Checking" } else { "Check" }, Look::Glass, !running && total > 0) {
+        let check = match self.check {
+            Check::Copying => "Copying",
+            Check::Running(_) => "Checking",
+            _ => "Check",
+        };
+        if part.button(ui, check, Look::Glass, !running && total > 0) {
             self.check_files();
         }
         let mut y = part.more;
@@ -867,7 +931,7 @@ impl App {
 
     pub(super) fn edit_shop_page(&mut self, ui: &mut Ui, area: Area) {
         let Some(edit) = &mut self.edit_shop else { return self.go(View::Maintenance) };
-        heading(ui, area, "Shop details");
+        let back = heading(ui, area, "Shop details");
         let opened = self.opened;
         let (l, r) = (area.left, area.right);
         let half = (r - l - 20.0) / 2.0;
@@ -901,7 +965,7 @@ impl App {
         });
         let ready = !edit.shop.is_empty() && !edit.busy;
         let here = edit.here;
-        let clicked = kit::spread(ui, l, r, area.foot, &[("Cancel", Look::Glass, true), (if here { "Remove from this PC" } else { "Try on this PC" }, Look::Glass, if here { !edit.busy } else { ready }), ("Save", Look::Primary, ready)]);
+        let clicked = kit::spread(ui, l, r, area.foot, &[(if here { "Remove from this PC" } else { "Try on this PC" }, Look::Glass, if here { !edit.busy } else { ready }), ("Cancel", Look::Glass, true), ("Save", Look::Primary, ready)]);
         if pick {
             self.asks.push(Ask::Logo);
         }
@@ -910,9 +974,11 @@ impl App {
                 self.edit_shop = None;
                 self.go(View::Maintenance);
             }
-        } else if clicked[1] {
-            self.try_shop(!here);
-        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+        } else if clicked[0] {
+            if !(self.busy() && self.wait()) {
+                self.try_shop(!here);
+            }
+        } else if back || clicked[1] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.edit_shop = None;
             self.go(View::Maintenance);
         }
@@ -933,7 +999,7 @@ impl App {
     }
 
     pub(super) fn logs_page(&mut self, ui: &mut Ui, area: Area) {
-        heading(ui, area, "Logs");
+        let back = heading(ui, area, "Logs");
         let opened = self.opened;
         let mut open = None;
         if self.logs.is_empty() {
@@ -965,12 +1031,12 @@ impl App {
             return self.open_log(entry);
         }
 
-        // Back, how old they have to be, and the button that says how many that is.
+        // How old they have to be, and the button that says how many that is.
         let days: Option<i64> = self.log_days.parse().ok();
         let today = logs::day(&win::now().0).unwrap_or_default();
         let old = days.map(|days| logs::older(&self.logs, days, today)).unwrap_or_default();
         let delete = if self.deleting_logs { "Deleting".to_owned() } else if old.is_empty() { "Delete logs".to_owned() } else { format!("Delete {}", plural(old.len(), "log")) };
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), (&delete, Look::Danger, !old.is_empty() && !self.deleting_logs)]);
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(&delete, Look::Danger, !old.is_empty() && !self.deleting_logs)]);
         if !self.logs.is_empty() {
             const FIELD: f32 = 72.0;
             let (mid, centre) = (area.foot + kit::PILL_H / 2.0, area.full.center().x);
@@ -981,17 +1047,17 @@ impl App {
             self.log_days.retain(|c| c.is_ascii_digit());
             self.log_days.truncate(4);
         }
-        if clicked[1] {
+        if clicked[0] {
             let before = logs::date(today - days.unwrap_or_default());
             self.dialog = Some(Dialog::DeleteLogs(old, before));
-        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.go(View::Maintenance);
         }
     }
 
     pub(super) fn log_page(&mut self, ui: &mut Ui, area: Area) {
         let Some((entry, text)) = &self.log else { return self.go(View::Logs) };
-        heading(ui, area, &format!("{}, {}", entry.pc, entry.when));
+        let back = heading(ui, area, &format!("{}, {}", entry.pc, entry.when));
         if let Some(text) = text {
             // Its first line is the heading.
             let mut rest = match text.split_once("\n\n") {
@@ -1001,11 +1067,11 @@ impl App {
             .to_owned();
             kit::text_box(ui, Rect::from_min_max(pos2(area.left, TOP), pos2(area.right, area.foot - 20.0)), &format!("log {}", entry.file.display()), &mut rest, false);
         }
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), ("Copy", Look::Primary, text.is_some())]);
-        if clicked[1] {
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Copy", Look::Primary, text.is_some())]);
+        if clicked[0] {
             ui.ctx().copy_text(text.clone().unwrap_or_default());
             self.say("Copied");
-        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+        } else if back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.log = None;
             self.go(View::Logs);
         }
@@ -1029,7 +1095,7 @@ impl App {
             Update::Checking => ("Looking for a newer version".to_owned(), None, "Checking", Look::Glass, false),
             Update::Newest => ("This is the newest version".to_owned(), None, "Check", Look::Glass, true),
             Update::Loading(v, share) => (format!("Downloading version {v}, {:.0}%", share * 100.0), None, "Loading", Look::Glass, false),
-            Update::Ready(v) => (format!("Version {v} is ready and takes over the next time PM Installer opens"), None, "Update now", Look::Primary, !self.working()),
+            Update::Ready(v) => (format!("Version {v} is ready and takes over the next time PM Installer opens"), None, "Update now", Look::Primary, true),
             Update::Failed(t) => (t.what.clone(), Some(t), "Try again", Look::Glass, true),
         };
         let mut part = Part::new(ui, area, drop, &format!("PM Installer {}", update::VERSION), &text, why, 44.0, 1);
@@ -1037,7 +1103,11 @@ impl App {
             self.dialog = why.cloned().map(Dialog::Trouble);
         }
         if part.button(ui, label, look, enabled) {
-            if matches!(update, Update::Ready(_)) { self.restart_into_update() } else { self.look_for_update(true) }
+            if !matches!(update, Update::Ready(_)) {
+                self.look_for_update(true);
+            } else if !(self.working() && self.wait()) {
+                self.restart_into_update();
+            }
         }
         const AUTO: &str = "Look for updates when it opens";
         let y = part.more + 14.0;
@@ -1051,7 +1121,7 @@ impl App {
     // ───────────────────────────────────────────────────────── a run
 
     pub(super) fn run_page(&mut self, ui: &mut Ui, area: Area) {
-        let Some(queue) = &self.queue else { return self.go(View::Apps) };
+        let Some(queue) = &self.queue else { return self.back(View::Apps) };
         let slowness = self.pc.slowness();
         let run = queue.run.lock().unwrap();
         let (good, items, over, restart) = (run.good(), run.items.clone(), run.over, run.restart);
@@ -1102,8 +1172,11 @@ impl App {
             under.push("The drive can be unplugged".into());
         }
         let up = ui.ctx().animate_value_with_time(Id::unique("run title"), if under.is_empty() { 0.0 } else { 8.0 }, 0.15);
-        line(ui, pos2(centre, HEAD - up), Align2::CENTER_CENTER, &title, kit::title(), TEXT, area.right - area.left);
-        line(ui, pos2(centre, HEAD + 18.0), Align2::CENTER_CENTER, &under.join(". "), body(14.0), DIM, area.right - area.left);
+        line(ui, pos2(centre, HEAD - up), Align2::CENTER_CENTER, &title, kit::title(), TEXT, title_width(area));
+        line(ui, pos2(centre, HEAD + 18.0), Align2::CENTER_CENTER, &under.join(". "), body(14.0), DIM, title_width(area));
+        // A step that's being tried again has the PC to itself.
+        let free = !again;
+        let back = kit::back(ui, pos2(area.left, HEAD)).clicked() || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape)));
         if !over {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -1152,6 +1225,16 @@ impl App {
         if copied {
             self.say("Copied");
         }
+        if back {
+            // It carries on without this page, which is only done with once the run is.
+            if over && free && self.settled {
+                self.queue = None;
+            }
+            return self.back(View::Apps);
+        }
+        if retry.is_some() && self.wait() {
+            return;
+        }
         let queue = self.queue.as_ref().unwrap();
         if let Some(step) = retry {
             queue.again(step);
@@ -1184,25 +1267,24 @@ impl App {
             }
             return;
         }
-        // A step that's being tried again has the PC to itself.
-        let free = !again;
-        let mut all = vec![("Back", Look::Glass, free)];
+        let mut all = Vec::new();
         if restart {
             all.push(("Restart", if failed.is_empty() { Look::Primary } else { Look::Glass }, free));
         }
         if !failed.is_empty() {
             all.push((if failed.len() == 1 { "Try again" } else { "Retry failed" }, Look::Primary, free));
         }
-        if all.len() == 1 {
-            all = vec![("OK", Look::Primary, free)];
+        let fine = all.is_empty();
+        if fine {
+            all.push(("OK", Look::Primary, free));
         }
         let clicked = kit::spread(ui, area.left, area.right, area.foot, &all);
-        if clicked[0] {
+        if fine && clicked[0] {
             self.queue = None;
-            self.go(self.back_to);
+            self.back(View::Apps);
         } else if !failed.is_empty() && clicked.last() == Some(&true) {
             self.install(failed);
-        } else if restart && clicked[1] {
+        } else if restart && clicked[0] && !self.wait() {
             self.dialog = Some(Dialog::Restart);
         }
     }
@@ -1216,6 +1298,7 @@ enum Set {
     From,
     Switches,
     Pin,
+    License,
     Presets,
 }
 
@@ -1335,6 +1418,8 @@ struct Entry<'a> {
     quiet: bool,
     trouble: Option<&'a Trouble>,
     output: &'a str,
+    /// To copy into its window, or into the app once it's installed.
+    license: &'a str,
     mark: Mark,
     /// It's at work, and how far if that's known.
     busy: Option<Option<f32>>,
@@ -1397,6 +1482,10 @@ impl<'a> Entry<'a> {
             quiet,
             trouble,
             output: &item.output,
+            license: match &item.job {
+                Job::App(a) if item.state != State::Skipped => &a.license,
+                _ => "",
+            },
             mark: match item.state {
                 State::Done { sure: true, .. } => Mark::Tick,
                 State::Done { .. } | State::Skipped => Mark::Dash,
@@ -1432,6 +1521,7 @@ impl<'a> Entry<'a> {
             quiet,
             trouble: step.trouble.as_ref().filter(|_| step.over()),
             output: "",
+            license: "",
             mark: match step.how {
                 How::Waiting | How::Working => Mark::None,
                 How::Done => Mark::Tick,
@@ -1454,7 +1544,7 @@ impl<'a> Entry<'a> {
 
 fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
     let mut wish = None;
-    let Entry { name, trouble, output, .. } = entry;
+    let Entry { name, trouble, output, license, .. } = entry;
     // Everything known about it, from the reason to what a command printed.
     let mut detail = trouble.map(|t| t.detail.clone()).unwrap_or_default();
     if !output.is_empty() {
@@ -1474,7 +1564,8 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons
     let why = trouble.map_or("", |t| t.why.as_str());
     let why_wide = button_left - x - 40.0;
     let why_h = if why.is_empty() { 0.0 } else { kit::height(ui, why, body(13.0), why_wide) + 4.0 };
-    let head = 60.0 + why_h.max(if below { SMALL.y + 8.0 } else { 0.0 });
+    let license_h = if license.is_empty() { 0.0 } else { 28.0 };
+    let head = 60.0 + why_h.max(if below { SMALL.y + 8.0 } else { 0.0 }) + license_h;
     let whole = detail.is_empty();
     let fix_wide = if fix.is_empty() { 0.0 } else if whole { r - x } else { (r - x) * 0.36 };
     let box_left = if fix.is_empty() { x } else { x + fix_wide + 20.0 };
@@ -1532,6 +1623,16 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons
     let text = line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &entry.said, body(13.0), entry.ink, wide);
     if !why.is_empty() {
         kit::words(ui, pos2(x, mid + 23.0), why, body(13.0), DIM, why_wide);
+    }
+    if !license.is_empty() {
+        const COPY: &str = "Copy license";
+        let link_w = kit::galley(ui.painter(), COPY, semi(13.0), DIM).size().x + 16.0;
+        let y = rect.top() + head - 22.0;
+        let number = line(ui, pos2(x, y), Align2::LEFT_CENTER, license, mono(13.0), TEXT, r - x - link_w - 4.0);
+        if kit::link(ui, pos2(number.right() + 4.0 + link_w, y), Id::unique(("copy-license", index)), COPY, 1.0).0.clicked() {
+            ui.ctx().copy_text(license.to_owned());
+            wish = Some(Wish::Copied);
+        }
     }
     let dots = (area.full.center().x - 20.0).max(title.right() + 20.0).max(text.right() + 20.0);
     match entry.busy {

@@ -183,7 +183,8 @@ impl Places {
     }
 
     /// Folders that programs put shortcuts to themselves in, the Start menu first, and whether to
-    /// look in the folders inside too.
+    /// look in the folders inside too. The folder above `Programs` is left out on purpose: Windows'
+    /// own list and search pass over what's there, which is where SumatraPDF 3.6.1 puts its shortcut.
     pub fn link_folders(&self) -> Vec<(PathBuf, bool)> {
         let [desktop, start] = self.shortcuts.clone();
         if self.pretend.is_some() {

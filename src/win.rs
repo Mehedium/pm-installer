@@ -2,7 +2,7 @@
 
 use crate::{pc::Disk, trouble::Trouble};
 use std::{
-    ffi::{OsStr, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
     fs, io, mem,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -16,20 +16,23 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{
         Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Diagnostics::ToolHelp::*,
         IO::DeviceIoControl,
         Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty},
         JobObjects::*,
+        LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
+        RemoteDesktop::ProcessIdToSessionId,
         SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::*,
         TpmBaseServices::{TPM_DEVICE_INFO, Tbsi_GetDeviceInfo},
     },
     UI::{
         Shell::{DefSubclassProc, SetWindowSubclass},
-        WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
+        WindowsAndMessaging::{EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
     },
 };
-use windows_sys::core::GUID;
+use windows_sys::core::{BOOL, GUID};
 
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
@@ -330,12 +333,10 @@ pub fn desktop_is_mine() -> bool {
     }
 }
 
-/// Ends the program behind the taskbar. Windows starts it again by itself, and it reads its
-/// settings anew.
-pub fn restart_shell() -> io::Result<()> {
-    let old = shell_program();
+/// Ends a program where it stands.
+fn end(pid: u32) -> io::Result<()> {
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, old);
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
         if process.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -343,10 +344,107 @@ pub fn restart_shell() -> io::Result<()> {
         let error = io::Error::last_os_error();
         WaitForSingleObject(process, 5_000);
         CloseHandle(process);
-        if !ended {
-            return Err(error);
-        }
+        if ended { Ok(()) } else { Err(error) }
     }
+}
+
+/// The running copies of a program, and whether any of them has a window open. One that runs for
+/// someone else who's signed in counts as having one, since that can't be seen from here.
+pub fn copies(program: &str) -> (Vec<u32>, bool) {
+    unsafe extern "system" fn look(window: HWND, shown: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(window) != 0 && GetWindowTextLengthW(window) > 0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid);
+                (*(shown as *mut Vec<u32>)).push(pid);
+            }
+        }
+        1
+    }
+    unsafe {
+        let mut all = Vec::new();
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if list != INVALID_HANDLE_VALUE {
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(list, &mut entry);
+            while more != 0 {
+                let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case(program) {
+                    all.push(entry.th32ProcessID);
+                }
+                more = Process32NextW(list, &mut entry);
+            }
+            CloseHandle(list);
+        }
+        let mut shown: Vec<u32> = Vec::new();
+        EnumWindows(Some(look), (&raw mut shown) as LPARAM);
+        let session = |pid: u32| {
+            let mut id = 0;
+            (ProcessIdToSessionId(pid, &mut id) != 0).then_some(id)
+        };
+        let mine = session(GetCurrentProcessId());
+        let open = all.iter().any(|pid| shown.contains(pid) || session(*pid).is_some_and(|id| Some(id) != mine));
+        (all, open)
+    }
+}
+
+/// Ends every copy of a program.
+pub fn end_all(program: &str) -> io::Result<()> {
+    // Some of them go together with the first.
+    copies(program).0.into_iter().for_each(|pid| _ = end(pid));
+    if copies(program).0.is_empty() { Ok(()) } else { Err(io::Error::new(io::ErrorKind::TimedOut, format!("{program} is still running"))) }
+}
+
+/// Asks an SQLite database something, with the SQLite that's part of Windows, and returns the first
+/// column of the answer. Creates a database that isn't there.
+pub fn sqlite(file: &Path, question: &str) -> io::Result<Vec<String>> {
+    type Open = unsafe extern "system" fn(*const c_char, *mut *mut c_void, i32, *const c_char) -> i32;
+    type Prepare = unsafe extern "system" fn(*mut c_void, *const c_char, i32, *mut *mut c_void, *mut *const c_char) -> i32;
+    type Text = unsafe extern "system" fn(*mut c_void, i32) -> *const c_char;
+    type Simple = unsafe extern "system" fn(*mut c_void) -> i32;
+    const READ_WRITE_CREATE: i32 = 2 | 4;
+    const ROW: i32 = 100;
+    const DONE: i32 = 101;
+    let (path, question) = (CString::new(file.to_string_lossy().as_bytes())?, CString::new(question)?);
+    unsafe {
+        let library = LoadLibraryExW(wide("winsqlite3.dll").as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if library.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let find = |name: &CStr| GetProcAddress(library, name.as_ptr().cast()).ok_or_else(io::Error::last_os_error);
+        let open: Open = mem::transmute(find(c"sqlite3_open_v2")?);
+        let prepare: Prepare = mem::transmute(find(c"sqlite3_prepare_v2")?);
+        let text: Text = mem::transmute(find(c"sqlite3_column_text")?);
+        let step: Simple = mem::transmute(find(c"sqlite3_step")?);
+        let finish: Simple = mem::transmute(find(c"sqlite3_finalize")?);
+        let close: Simple = mem::transmute(find(c"sqlite3_close")?);
+
+        let (mut database, mut asked, mut all) = (ptr::null_mut(), ptr::null_mut(), Vec::new());
+        let mut code = open(path.as_ptr(), &mut database, READ_WRITE_CREATE, ptr::null());
+        if code == 0 {
+            code = prepare(database, question.as_ptr(), -1, &mut asked, ptr::null_mut());
+        }
+        while code == 0 || code == ROW {
+            code = step(asked);
+            if code == ROW {
+                let value = text(asked, 0);
+                if !value.is_null() {
+                    all.push(CStr::from_ptr(value).to_string_lossy().into_owned());
+                }
+            }
+        }
+        // Both take nothing for an answer.
+        finish(asked);
+        close(database);
+        if code == DONE { Ok(all) } else { Err(io::Error::other(format!("SQLite error {code}"))) }
+    }
+}
+
+/// Ends the program behind the taskbar. Windows starts it again by itself, and it reads its
+/// settings anew.
+pub fn restart_shell() -> io::Result<()> {
+    let old = shell_program();
+    end(old)?;
     let since = std::time::Instant::now();
     let mut helped = false;
     while [0, old].contains(&shell_program()) {

@@ -30,6 +30,19 @@ pub fn clear(dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(dir)
 }
 
+/// Empties the work folder after a run. What's named after this process belongs to something else
+/// that may still be going on, such as a download that isn't saved yet, and goes with that.
+pub fn clear_work(work: &Path) {
+    let ours = format!("-{}-", std::process::id());
+    for entry in fs::read_dir(work).into_iter().flatten().flatten() {
+        if !format!("{}-", entry.file_name().display()).contains(&ours) {
+            let _ = if entry.path().is_dir() { clear(&entry.path()) } else { fs::remove_file(entry.path()) };
+        }
+    }
+    // Only if nothing's left in it.
+    let _ = fs::remove_dir(work);
+}
+
 /// Renames a file or folder that nothing should be using, with the same patience.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     for _ in 0..15 {
@@ -148,6 +161,24 @@ mod tests {
         assert_eq!(hash_text("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let (h, n) = hash(&b"abc"[..], None, &mut |_| true).unwrap();
         assert_eq!((h, n), (hash_text("abc"), 3));
+    }
+
+    #[test]
+    fn a_run_clears_up_only_what_it_left() {
+        let work = std::env::temp_dir().join(format!("pm installer work-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let ours = work.join(format!("run-{}-7", std::process::id()));
+        for dir in [work.join("vlc-media-player"), work.join("download-manager"), work.join("download-1-0"), ours.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("x"), "x").unwrap();
+        }
+        fs::write(work.join("vlc-media-player.log"), "x").unwrap();
+        clear_work(&work);
+        assert_eq!(fs::read_dir(&work).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>(), [ours.clone()]);
+        assert!(ours.join("x").exists());
+        fs::remove_dir_all(&ours).unwrap();
+        clear_work(&work);
+        assert!(!work.exists());
     }
 
     #[test]

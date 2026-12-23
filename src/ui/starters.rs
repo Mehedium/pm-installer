@@ -4,7 +4,7 @@
 use super::{
     App, Area, Dialog, Msg, View,
     kit::{self, DANGER, DIM, Look, TEXT},
-    links::{Fetch, Row, progress_row, teller, two_lines, words},
+    links::{Fetch, Row, progress_row, share_of, teller, two_lines, words},
     pages::{PAD, TOP, grid, heading, plural, scroll},
 };
 use crate::{book, icons, starter::{self, Starter}, tasks};
@@ -29,7 +29,11 @@ pub(super) struct Shelf {
 
 impl Shelf {
     pub fn busy(&self) -> bool {
-        self.apps.iter().any(|(_, row)| matches!(row, Row::Waiting | Row::Going(_)))
+        self.apps.iter().any(|(_, row)| row.busy())
+    }
+
+    fn failed(&self) -> bool {
+        self.apps.iter().any(|(_, row)| row.failed())
     }
 }
 
@@ -40,6 +44,10 @@ fn icon_key(id: &str) -> String {
 
 impl App {
     pub(super) fn open_starters(&mut self) {
+        // One that was left while it was going on is still there.
+        if self.shelf.as_ref().is_some_and(|s| s.busy() || s.failed()) {
+            return self.go(View::Starters);
+        }
         let apps = self.starters.iter().map(|s| (s.clone(), Row::Idle)).collect();
         self.shelf = Some(Shelf { apps, ticked: BTreeSet::new(), round: (0, 0), stop: Arc::default() });
         self.read_starter_icons();
@@ -91,6 +99,9 @@ impl App {
 
     /// Downloads everything that's ticked.
     pub(super) fn add_starters(&mut self) {
+        if self.wait() {
+            return;
+        }
         let Some(shelf) = &mut self.shelf else { return };
         let mut taken: Vec<String> = self.book.apps.iter().map(|a| a.id.clone()).collect();
         let mut wanted = Vec::new();
@@ -144,10 +155,12 @@ impl App {
             return;
         }
         // Nothing left to do here once they're all in.
-        if !shelf.apps.iter().any(|(_, r)| matches!(r, Row::Failed(_))) {
+        if !shelf.failed() {
             let n = shelf.round.1;
             self.shelf = None;
-            self.go(View::Apps);
+            if self.view == View::Starters {
+                self.back(View::Apps);
+            }
             self.say(match added {
                 Some(name) if n == 1 => format!("{name} added"),
                 _ => format!("{} added", plural(n, "app")),
@@ -160,13 +173,13 @@ impl App {
         shelf.stop.store(true, Ordering::Relaxed);
         // One that's being copied to the drive finishes the block it's on first.
         let storing = |r: &Row| matches!(r, Row::Going(crate::source::Step::Storing(_)));
-        shelf.apps.iter_mut().filter(|(_, r)| matches!(r, Row::Waiting | Row::Going(_)) && !storing(r)).for_each(|(_, r)| *r = Row::Idle);
+        shelf.apps.iter_mut().filter(|(_, r)| r.busy() && !storing(r)).for_each(|(_, r)| *r = Row::Idle);
     }
 
     pub(super) fn starters_page(&mut self, ui: &mut Ui, area: Area) {
-        let Some(shelf) = &self.shelf else { return self.go(View::Apps) };
-        heading(ui, area, "Add app");
+        let Some(shelf) = &self.shelf else { return self.back(View::Apps) };
         let (opened, busy) = (self.opened, shelf.busy());
+        let back = heading(ui, area, "Add app") || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape)));
         let (mut why, mut turned) = (None, None);
         scroll(ui, area, "starters", TOP, area.foot - 12.0, |ui| {
             grid(ui, area, shelf.apps.len(), 60.0, opened, |ui, i, rect| {
@@ -207,31 +220,35 @@ impl App {
         });
         if busy {
             let (done, all) = shelf.round;
-            // The one that's going on counts for as much as it has done.
-            let part = shelf.apps.iter().find_map(|(_, r)| if let Row::Going(step) = r { words(*step).1 } else { None }).unwrap_or(0.0);
             let said = if all > 1 { format!("{done} of {all} done") } else { String::new() };
-            if progress_row(ui, area, &said, Some((done as f32 + part * 0.95) / all.max(1) as f32), shelf.stop.load(Ordering::Relaxed)) {
+            let share = share_of(shelf.apps.iter().map(|(_, r)| r), shelf.round);
+            if progress_row(ui, area, &said, Some(share), shelf.stop.load(Ordering::Relaxed)) {
                 self.stop_starters();
+            } else if back {
+                self.back(View::Apps);
             }
             return;
         }
         let picked = shelf.ticked.len();
         let add = if picked == 0 { "Add".to_owned() } else { format!("Add {}", plural(picked, "app")) };
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), ("Add by hand", Look::Glass, true), (&add, Look::Primary, picked > 0)]);
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Add by hand", Look::Glass, true), (&add, Look::Primary, picked > 0)]);
         if let Some(why) = why {
             self.dialog = Some(Dialog::Trouble(why));
         } else if let (Some(id), Some(shelf)) = (turned, &mut self.shelf) {
             if !shelf.ticked.remove(&id) {
                 shelf.ticked.insert(id);
             }
-        } else if clicked[2] {
-            self.add_starters();
         } else if clicked[1] {
-            self.shelf = None;
+            self.add_starters();
+        } else if clicked[0] {
             self.open_app(book::App::default(), true);
-        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+            // It may say that another one has to be saved first.
+            if self.view != View::Starters {
+                self.shelf = None;
+            }
+        } else if back {
             self.shelf = None;
-            self.go(View::Apps);
+            self.back(View::Apps);
         }
     }
 }

@@ -1,8 +1,11 @@
 //! What kind of installer a file is, how to run it silently, and what its exit code means.
 
-use crate::trouble::{Trouble, exit_code};
+use crate::{
+    trouble::{Trouble, exit_code},
+    win,
+};
 use serde::{Deserialize, Serialize};
-use std::{fs::{self, File}, io::Read, path::Path};
+use std::{fs::{self, File}, io::Read, path::{Path, PathBuf}};
 use winreg::{HKEY, RegKey, enums::*};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,37 +191,87 @@ fn names(root: HKEY, path: &str, view: u32) -> Vec<String> {
 
 /// Where Windows says an app went, and its version. Empty for what it doesn't say.
 pub fn place(name: &str, listed_as: &str) -> (String, String) {
+    entry(name, listed_as).map(|key| (folder(&key), text(&key, "DisplayVersion"))).unwrap_or_default()
+}
+
+/// The program that opens an installed app, for one whose installer made no shortcut to it. None
+/// if it isn't clear which one that is.
+pub fn program(name: &str, listed_as: &str) -> Option<PathBuf> {
+    let key = entry(name, listed_as)?;
+    program_among([name, listed_as], &text(&key, "DisplayIcon"), &folder(&key))
+}
+
+/// `icon` is the line that says where the app's icon is, which often is in the program itself.
+fn program_among(names: [&str; 2], icon: &str, folder: &str) -> Option<PathBuf> {
+    /// Nobody opens these.
+    const PARTS: [&str; 4] = ["runtime", "redistributable", "driver", "drivers"];
+    /// In the names of programs that are for something else.
+    const OTHER: [&str; 8] = ["unins", "setup", "install", "update", "crash", "helper", "repair", "report"];
+    if names.iter().flat_map(|n| words(n)).any(|w| PARTS.contains(&w.as_str())) {
+        return None;
+    }
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let names: Vec<String> = names.iter().map(|n| plain(&words(n).concat())).filter(|n| n.chars().count() >= 3).collect();
+    let alike = |t: &str| {
+        let t = plain(t);
+        t.chars().count() >= 3 && names.iter().any(|n| n.starts_with(&t) || t.starts_with(n.as_str()))
+    };
+    let stem = |file: &Path| file.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let opens = |file: &PathBuf| {
+        let own = stem(file);
+        file.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && file.is_file() && !OTHER.iter().any(|o| own.contains(o)) && (alike(&own) || win::product_name(file).is_some_and(|n| alike(&n)))
+    };
+    if let Some(file) = folder_in(icon).and(file_in(icon)).map(PathBuf::from).filter(opens) {
+        return Some(file);
+    }
+    if folder.is_empty() {
+        return None;
+    }
+    let all: Vec<PathBuf> = fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(opens).collect();
+    let named = all.iter().filter(|f| alike(&stem(f))).min_by_key(|f| stem(f).len());
+    named.or(if all.len() == 1 { all.first() } else { None }).cloned()
+}
+
+/// What Windows' list of installed apps has on an app.
+fn entry(name: &str, listed_as: &str) -> Option<RegKey> {
     #[cfg(feature = "dev")]
     if let Ok(path) = std::env::var("PM_INSTALLER_UNINSTALL_KEY") {
-        return place_in(HKEY_CURRENT_USER, &path, 0, name, listed_as).unwrap_or_default();
+        return entry_in(HKEY_CURRENT_USER, &path, 0, name, listed_as);
     }
     const LIST: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
     [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY), (HKEY_CURRENT_USER, 0)]
         .into_iter()
-        .find_map(|(root, view)| place_in(root, LIST, view, name, listed_as))
-        .unwrap_or_default()
+        .find_map(|(root, view)| entry_in(root, LIST, view, name, listed_as))
 }
 
-fn place_in(root: HKEY, path: &str, view: u32, name: &str, listed_as: &str) -> Option<(String, String)> {
+fn entry_in(root: HKEY, path: &str, view: u32, name: &str, listed_as: &str) -> Option<RegKey> {
     let list = RegKey::predef(root).open_subkey_with_flags(path, KEY_READ | view).ok()?;
-    let key = list.enum_keys().flatten().filter_map(|key| list.open_subkey_with_flags(key, KEY_READ | view).ok()).find(|key| {
-        let here: String = key.get_value("DisplayName").unwrap_or_default();
-        is_installed(&[here], name, listed_as)
-    })?;
-    let text = |value: &str| key.get_value::<String, _>(value).unwrap_or_default().trim().to_owned();
-    let given = text("InstallLocation").trim_matches('"').trim_end_matches('\\').to_owned();
-    // Many only give away their folder through their icon or their uninstaller.
-    let folder = if given.is_empty() { [text("DisplayIcon"), text("UninstallString")].iter().find_map(|line| folder_in(line)).unwrap_or_default() } else { given };
-    Some((folder, text("DisplayVersion")))
+    list.enum_keys().flatten().filter_map(|key| list.open_subkey_with_flags(key, KEY_READ | view).ok()).find(|key| is_installed(&[text(key, "DisplayName")], name, listed_as))
 }
 
-/// The folder of the program a line starts with, such as `"C:\App\uninstall.exe" /S`.
+fn text(key: &RegKey, value: &str) -> String {
+    key.get_value::<String, _>(value).unwrap_or_default().trim().to_owned()
+}
+
+fn folder(key: &RegKey) -> String {
+    let given = text(key, "InstallLocation").trim_matches('"').trim_end_matches('\\').to_owned();
+    if !given.is_empty() {
+        return given;
+    }
+    // Many only give away their folder through their icon or their uninstaller.
+    ["DisplayIcon", "UninstallString"].iter().find_map(|value| folder_in(&text(key, value))).unwrap_or_default()
+}
+
+/// The file a line starts with, such as `"C:\App\uninstall.exe" /S`.
+fn file_in(line: &str) -> Option<&str> {
+    match line.strip_prefix('"') {
+        Some(rest) => rest.split('"').next(),
+        None => line.get(..line.to_lowercase().find(".exe").map_or(line.rfind(',').unwrap_or(line.len()), |i| i + 4)),
+    }
+}
+
 fn folder_in(line: &str) -> Option<String> {
-    let file = match line.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?,
-        None => &line[..line.to_lowercase().find(".exe").filter(|i| line.is_char_boundary(*i)).map_or(line.rfind(',').unwrap_or(line.len()), |i| i + 4)],
-    };
-    let (folder, _) = file.rsplit_once('\\')?;
+    let (folder, _) = file_in(line)?.rsplit_once('\\')?;
     // Windows Installer keeps icons and its own program in these.
     let lower = folder.to_lowercase();
     (!lower.contains("\\windows\\installer") && !lower.ends_with("\\system32") && !lower.contains("\\package cache")).then(|| folder.to_owned())
@@ -282,6 +335,28 @@ mod tests {
         assert_eq!(folder("MsiExec.exe /X{1234}"), "");
         assert_eq!(folder("C:\\Windows\\Installer\\{12}\\app.exe"), "");
         assert_eq!(folder(""), "");
+    }
+
+    #[test]
+    fn finds_the_program_of_an_app() {
+        let dir = std::env::temp_dir().join(format!("pm installer program-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["Blue Notes.exe", "Blue Notes Viewer.exe", "Blue Notes Setup.exe", "bn.exe", "Blue Notes.ico"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        let folder = dir.display().to_string();
+        let get = |name: &str, icon: &str| program_among([name, ""], &icon.replace("%", &folder), &folder).map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).unwrap_or_default();
+        assert_eq!(get("Blue Notes 4.2 (x64)", ""), "Blue Notes.exe");
+        assert_eq!(get("Blue Notes", "\"%\\Blue Notes Viewer.exe\",0"), "Blue Notes Viewer.exe");
+        // What only sets it up isn't it, and neither is a picture or something that's gone.
+        for icon in ["%\\Blue Notes Setup.exe", "%\\Blue Notes.ico,0", "%\\Blue Notes 3.exe,0", "C:\\Windows\\Installer\\{12}\\app.exe"] {
+            assert_eq!(get("Blue Notes", icon), "Blue Notes.exe");
+        }
+        for name in ["Red Notes", "Blue Notes Driver", "Blue Notes Runtime", "B", ""] {
+            assert_eq!(get(name, ""), "", "{name}");
+        }
+        assert_eq!(program_among(["Blue Notes", ""], "", ""), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

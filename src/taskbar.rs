@@ -290,8 +290,8 @@ fn layout(stay: &[&Pin], links: &[&Link]) -> String {
 
 /// A program's own shortcut, which is what gets pinned.
 #[derive(Clone, Debug, PartialEq)]
-struct Link {
-    file: PathBuf,
+pub struct Link {
+    pub file: PathBuf,
     target: PathBuf,
 }
 
@@ -306,7 +306,7 @@ const EXPLORER_LINK: &str = "File Explorer.lnk";
 
 /// Every shortcut to a program in these folders, in their order. One that can't be read costs
 /// nothing but itself.
-fn links(folders: &[(PathBuf, bool)]) -> Vec<Link> {
+pub fn links(folders: &[(PathBuf, bool)]) -> Vec<Link> {
     fn gather(dir: &Path, deeper: usize, all: &mut Vec<Link>) {
         let mut inside = Vec::new();
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -334,7 +334,7 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// The shortcut that opens an app, by its name or, failing that, by the folder it's in.
-fn find<'a>(all: &'a [Link], names: [&str; 2], folder: &str) -> Option<&'a Link> {
+pub fn find<'a>(all: &'a [Link], names: [&str; 2], folder: &str) -> Option<&'a Link> {
     /// What the shortcuts beside it are for.
     const OTHER: [&str; 16] = ["uninstall", "uninstaller", "remove", "help", "readme", "website", "manual", "license", "support", "reset", "documentation", "repair", "update", "updater", "safe", "news"];
     let folder = folder.trim_end_matches('\\').to_lowercase();

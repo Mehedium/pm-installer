@@ -5,10 +5,10 @@
 
 use crate::{
     book::{App, Book, Command, Folders, Settings, new_id},
-    bookmarks::{self, Bookmark},
+    bookmarks::{self, Bookmark, Browser},
     files,
     installer::Kind,
-    logs,
+    logs, profiles,
     shop::Shop,
     win,
 };
@@ -384,7 +384,8 @@ pub fn set_up() -> io::Result<()> {
         }
         let presets = presets.iter().map(|p| p.to_string()).collect();
         let pin = ["Google Chrome", "VLC media player", "LibreOffice"].contains(&plain);
-        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), pin, presets, files: vec![record], ..App::default() });
+        let license = if plain == "AnyDesk" { "DEMO-1234-5678-ABCD" } else { "" }.into();
+        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), pin, license, presets, files: vec![record], ..App::default() });
     }
     for (name, file, inside, args) in [("IrfanView (in a zip)", "IrfanView.zip", "IrfanView setup.exe", "ok 4 IrfanView 4.70 (64-bit)"), ("Rufus (portable)", "Rufus.zip", "Rufus 4.6\\Rufus portable.exe", "")] {
         let id = new_id(name.split(" (").next().unwrap(), [].into_iter());
@@ -427,10 +428,16 @@ pub fn set_up() -> io::Result<()> {
     Book { settings: Settings { main_folder: main.to_string_lossy().into_owned(), ..Settings::default() }, shop, apps, commands, bookmarks }.save(&folders)?;
     fs::create_dir_all(downloads())?;
     fs::write(downloads().join("Bookmarks to import.html"), bookmarks::html(&[mark("YouTube", "https://www.youtube.com/", ""), mark("Wikipedia", "https://www.wikipedia.org/", ""), mark("Speed test", "https://fast.com/", "Tools")]))?;
-    // The one who owns the pretend PC has used Firefox, and pinned something.
+    // The pretend PC comes with Edge. Its owner saved a bookmark in Brave, and pinned something.
+    // Firefox's installer has been at work, but nobody opened it.
     let pc = place().join("this PC");
-    fs::create_dir_all(pc.join("Users\\Owner\\AppData\\Roaming\\Mozilla\\Firefox"))?;
-    fs::write(pc.join("Users\\Owner\\AppData\\Roaming\\Mozilla\\Firefox\\profiles.ini"), "")?;
+    for browser in ["Edge", "Brave"] {
+        fs::create_dir_all(pc.join("Program Files").join(browser))?;
+    }
+    let home = pc.join("Users\\Owner\\AppData");
+    profiles::chromium_add(Browser::Brave, &home.join("Local\\BraveSoftware\\Brave-Browser\\User Data\\Default"), &[mark("Wikipedia", "https://www.wikipedia.org/", "")])?;
+    fs::create_dir_all(home.join("Roaming\\Mozilla\\Firefox"))?;
+    fs::write(home.join("Roaming\\Mozilla\\Firefox\\profiles.ini"), "[BackgroundTasksProfiles]\nMozillaBackgroundTask-308046B0AF4A39CB-defaultagent=ab.MozillaBackgroundTask\n")?;
     fs::write(pc.join("taskbar.txt"), "File Explorer.lnk|Microsoft.Windows.Explorer|w|\nMicrosoft Edge.lnk|MSEdge|w|\n|Microsoft.WindowsStore_8wekyb3d8bbwe!App|w|\nCalculator.lnk||p|\n")?;
     installer(&downloads().join("Paint Tool setup.exe"), 12)?;
     zipped(&downloads().join("Sketch pad.zip"), &["Sketch pad/Sketch pad portable.exe", "Sketch pad/tools/Converter portable.exe"])?;

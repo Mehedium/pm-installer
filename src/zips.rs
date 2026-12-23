@@ -223,7 +223,7 @@ pub fn look(zip: &Path, wanted: Option<&str>, side: usize, work: &Path) -> Resul
         return Err(Trouble::new("There's nothing to run in that zip", "It holds no installer and no program. It may be the source code, or another zip.", "Unpack it and look for the installer, or download a different file from the app's site.").path("Zip", zip));
     };
     let inside = run.path.clone();
-    let dir = work.join(format!("look-{}", files::hash_text(&format!("{}|{inside}|{}", zip.display(), std::process::id())).get(..12).unwrap_or("x")));
+    let dir = work.join(format!("look-{}-{}", std::process::id(), files::hash_text(&format!("{}|{inside}", zip.display())).get(..12).unwrap_or("x")));
     let file = dir.join(run.parts().1);
     let result = take_one(zip, run, &file).and_then(|()| {
         let (kind, args, silent) = installer::detect(&file).map_err(|e| Trouble::io("Couldn't read the file in the zip", &e).fact("File", &inside))?;

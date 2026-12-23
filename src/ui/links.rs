@@ -32,8 +32,10 @@ pub(super) enum Fetch {
     Several(Vec<Offer>),
     /// For an app that isn't on the list yet.
     Got(Got),
-    Same(book::App),
-    New(book::App),
+    /// Nothing newer, or something newer. Each has the app as it was on the list when this began,
+    /// and as it is now.
+    Same(book::App, book::App),
+    New(book::App, book::App),
     /// A ready-made app that's on the drive now.
     Added(book::App),
     Failed(Trouble),
@@ -48,6 +50,22 @@ pub(super) enum Row {
     Failed(Trouble),
 }
 
+impl Row {
+    pub fn busy(&self) -> bool {
+        matches!(self, Row::Waiting | Row::Going(_))
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(self, Row::Failed(_))
+    }
+}
+
+/// How much of a round is done. The one that's going on counts for as much as it has done.
+pub(super) fn share_of<'a>(mut rows: impl Iterator<Item = &'a Row>, (done, all): (usize, usize)) -> f32 {
+    let part = rows.find_map(|r| if let Row::Going(step) = r { words(*step).1 } else { None }).unwrap_or(0.0);
+    (done as f32 + part * 0.95) / all.max(1) as f32
+}
+
 /// The page with every app that has a link.
 pub(super) struct Updates {
     pub rows: Vec<(String, Row)>,
@@ -58,7 +76,11 @@ pub(super) struct Updates {
 
 impl Updates {
     pub fn busy(&self) -> bool {
-        self.rows.iter().any(|(_, r)| matches!(r, Row::Waiting | Row::Going(_)))
+        self.rows.iter().any(|(_, r)| r.busy())
+    }
+
+    pub fn failed(&self) -> bool {
+        self.rows.iter().any(|(_, r)| r.failed())
     }
 }
 
@@ -106,6 +128,9 @@ impl App {
     /// Gets the newest installer for the app on the edit page. One that's on the list has it from
     /// then on, a new one once it's saved.
     pub(super) fn download(&mut self, chosen: Option<Offer>) {
+        if self.wait() {
+            return;
+        }
         let Some(edit) = &mut self.edit_app else { return };
         let link = edit.app.link.trim().to_owned();
         if let Err(why) = source::read(&link) {
@@ -135,15 +160,16 @@ impl App {
 
     fn update_apps(&self, apps: Vec<book::App>, mut chosen: Option<Offer>, stop: Arc<AtomicBool>) {
         let folders = self.folders.clone();
+        let were: Vec<book::App> = apps.iter().map(|a| self.book.apps.iter().find(|b| b.id == a.id).unwrap_or(a).clone()).collect();
         self.spawn(move |send| {
-            for app in apps {
+            for (was, app) in were.into_iter().zip(apps) {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 let id = app.id.clone();
                 let what = match tasks::update(&folders, app, chosen.take(), &mut teller(send, &stop, &id)) {
-                    Ok(Updated::Same(app)) => Fetch::Same(app),
-                    Ok(Updated::New(app)) => Fetch::New(app),
+                    Ok(Updated::Same(app)) => Fetch::Same(was, app),
+                    Ok(Updated::New(app)) => Fetch::New(was, app),
                     Ok(Updated::Several(all)) => Fetch::Several(all),
                     Err(why) => Fetch::Failed(why),
                 };
@@ -152,12 +178,39 @@ impl App {
         });
     }
 
+    /// The list has to match what's on the drive, whatever page is open by now. So does the edit
+    /// page if it's about this app. Both may have been changed since the update began.
+    fn updated(&mut self, token: &Arc<AtomicBool>, was: &book::App, new: &book::App, newer: bool) {
+        if let Some(old) = self.book.apps.iter().find(|a| a.id == new.id) {
+            let mut app = old.clone();
+            app.take_over(was, new);
+            if app != *old {
+                self.put(app);
+            }
+        }
+        let Some(edit) = self.edit_app.as_mut().filter(|e| !e.new && e.app.id == new.id) else { return };
+        // Another file that was picked there only goes if the update was asked for on that page.
+        let picked = edit.source.is_some();
+        if picked && !Arc::ptr_eq(&edit.stop, token) {
+            return;
+        }
+        if !newer {
+            if edit.app.link.trim() == new.link {
+                (edit.app.link, edit.app.version, edit.app.mark) = (new.link.clone(), new.version.clone(), new.mark.clone());
+            }
+            return;
+        }
+        edit.app.take_over(was, new);
+        if picked {
+            (edit.app.args, edit.app.silent, edit.app.portable, edit.app.from_drive) = (new.args.clone(), new.silent, new.portable, new.from_drive);
+        }
+        (edit.source, edit.got, edit.ico, edit.programs) = (None, None, None, Vec::new());
+        self.list_programs();
+    }
+
     pub(super) fn fetched(&mut self, token: Arc<AtomicBool>, id: String, what: Fetch) {
-        // The list has to match what's on the drive, whatever page is open by now.
-        if let Fetch::Same(app) | Fetch::New(app) = &what
-            && self.book.apps.iter().any(|a| a.id == app.id && a != app)
-        {
-            self.put(app.clone());
+        if let Fetch::Same(was, app) | Fetch::New(was, app) = &what {
+            self.updated(&token, was, app, matches!(what, Fetch::New(..)));
         }
         if let Fetch::Added(app) = &what {
             self.put(app.clone());
@@ -165,33 +218,23 @@ impl App {
         if self.shelf.as_ref().is_some_and(|s| Arc::ptr_eq(&s.stop, &token)) {
             return self.starter_fetched(&id, what);
         }
-        let stopped = token.load(Ordering::Relaxed);
+        let (stopped, here) = (token.load(Ordering::Relaxed), self.editing());
         if let Some(edit) = self.edit_app.as_mut().filter(|e| Arc::ptr_eq(&e.stop, &token)) {
             edit.step = None;
             match what {
                 Fetch::Step(step) => edit.step = Some(step),
                 Fetch::Several(all) => {
                     edit.offers = all;
-                    self.go(View::Download);
+                    if here {
+                        self.turn(View::Download);
+                    }
                 }
                 Fetch::Got(got) => self.take(got.file.clone(), Some(got)),
-                Fetch::Same(app) => {
-                    (edit.app.link, edit.app.version, edit.app.mark) = (app.link, app.version.clone(), app.mark);
-                    self.say(if app.version.is_empty() { "Already the newest".to_owned() } else { format!("{} is already the newest", app.version) });
+                Fetch::Same(_, app) => {
+                    let which = if here { app.version } else { app.name };
+                    self.say(if which.is_empty() { "Already the newest".to_owned() } else { format!("{which} is already the newest") });
                 }
-                Fetch::New(app) => {
-                    let said = if app.version.is_empty() { format!("{} updated", app.name) } else { format!("{} updated to {}", app.name, app.version) };
-                    // What was typed and not saved yet stays, as long as it still fits.
-                    let page = &mut edit.app;
-                    if edit.source.is_some() || page.kind != app.kind || page.zipped() != app.zipped() {
-                        (page.args, page.silent, page.portable, page.from_drive) = (app.args, app.silent, app.portable, app.from_drive);
-                    }
-                    (page.kind, page.inside, page.file, page.files) = (app.kind, app.inside, app.file, app.files);
-                    (page.link, page.version, page.mark) = (app.link, app.version, app.mark);
-                    (edit.source, edit.got, edit.ico, edit.programs) = (None, None, None, Vec::new());
-                    self.list_programs();
-                    self.say(said);
-                }
+                Fetch::New(_, app) => self.say(if app.version.is_empty() { format!("{} updated", app.name) } else { format!("{} updated to {}", app.name, app.version) }),
                 Fetch::Added(_) => {}
                 Fetch::Failed(_) if stopped => edit.stop = Arc::default(),
                 Fetch::Failed(why) => self.complain(why),
@@ -205,8 +248,8 @@ impl App {
         }
         row.1 = match what {
             Fetch::Step(step) => Row::Going(step),
-            Fetch::New(_) | Fetch::Added(_) => Row::New,
-            Fetch::Same(_) | Fetch::Got(_) => Row::Same,
+            Fetch::New(..) | Fetch::Added(_) => Row::New,
+            Fetch::Same(..) | Fetch::Got(_) => Row::Same,
             Fetch::Failed(_) if stopped => Row::Idle,
             Fetch::Failed(why) => Row::Failed(why),
             Fetch::Several(all) => {
@@ -218,9 +261,18 @@ impl App {
         if stopped {
             updates.rows.iter_mut().filter(|(_, r)| matches!(r, Row::Waiting)).for_each(|(_, r)| *r = Row::Idle);
         }
-        if !updates.busy() && updates.round.1 > 1 {
+        if updates.busy() {
+            return;
+        }
+        if updates.round.1 > 1 {
             // What needs attention comes first.
-            updates.rows.sort_by_key(|(_, r)| !matches!(r, Row::Failed(_)));
+            updates.rows.sort_by_key(|(_, r)| !r.failed());
+        }
+        // Without its page, only what went wrong is still worth a look.
+        if self.view != View::Updates && !updates.failed() {
+            let new = updates.rows.iter().filter(|(_, r)| matches!(r, Row::New)).count();
+            self.updates = None;
+            self.say(if new == 0 { "No app has a newer version".to_owned() } else { format!("{} updated", plural(new, "app")) });
         }
     }
 
@@ -237,7 +289,7 @@ impl App {
         let Some(updates) = &mut self.updates else { return };
         updates.stop.store(true, Ordering::Relaxed);
         let storing = |r: &Row| matches!(r, Row::Going(Step::Storing(_)));
-        updates.rows.iter_mut().filter(|(_, r)| matches!(r, Row::Waiting | Row::Going(_)) && !storing(r)).for_each(|(_, r)| *r = Row::Idle);
+        updates.rows.iter_mut().filter(|(_, r)| r.busy() && !storing(r)).for_each(|(_, r)| *r = Row::Idle);
         if !updates.busy() {
             updates.stop = Arc::default();
         }
@@ -275,11 +327,11 @@ impl App {
 
     /// The files of a release, when only a person can tell which one it is.
     pub(super) fn download_page(&mut self, ui: &mut Ui, area: Area) {
-        let Some(edit) = &self.edit_app else { return self.go(View::Apps) };
-        heading(ui, area, "File to download");
+        let Some(edit) = &self.edit_app else { return self.back(View::Apps) };
+        let back = heading(ui, area, "File to download");
         let opened = self.opened;
         let mut picked = None;
-        scroll(ui, area, "download", TOP, area.foot - 12.0, |ui| {
+        scroll(ui, area, "download", TOP, area.foot + kit::PILL_H, |ui| {
             grid(ui, area, edit.offers.len(), 60.0, opened, |ui, i, rect| {
                 let offer = &edit.offers[i];
                 let (r, h) = kit::touch(ui, Id::unique(("offer", &offer.url)), rect, &offer.name, true);
@@ -290,9 +342,14 @@ impl App {
                 }
             });
         });
-        let back = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true)])[0];
+        if picked.is_some() && self.wait() {
+            return;
+        }
         if picked.is_some() || back || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
-            self.go(View::EditApp);
+            if let Some(edit) = &mut self.edit_app {
+                edit.offers = Vec::new();
+            }
+            self.turn(View::EditApp);
         }
         if picked.is_some() {
             self.download(picked);
@@ -311,13 +368,25 @@ impl App {
     }
 
     pub(super) fn open_updates(&mut self) {
-        let rows = self.book.apps.iter().filter(|a| !a.link.is_empty()).map(|a| (a.id.clone(), Row::Idle)).collect();
-        self.updates = Some(Updates { rows, round: (0, 0), stop: Arc::default() });
+        let linked: Vec<&String> = self.book.apps.iter().filter(|a| !a.link.is_empty()).map(|a| &a.id).collect();
+        // One that was left while it was going on is still there. Links may have come and gone since.
+        let old = self.updates.take().filter(|u| u.busy() || u.failed());
+        let mut updates = old.unwrap_or_else(|| Updates { rows: Vec::new(), round: (0, 0), stop: Arc::default() });
+        updates.rows.retain(|(id, row)| row.busy() || linked.contains(&id));
+        for id in linked {
+            if !updates.rows.iter().any(|(i, _)| i == id) {
+                updates.rows.push((id.clone(), Row::Idle));
+            }
+        }
+        self.updates = Some(updates);
         self.go(View::Updates);
     }
 
     /// Updates one app on that page, or all of them.
     pub(super) fn update_linked(&mut self, only: Option<String>) {
+        if self.wait() {
+            return;
+        }
         let Some(updates) = &mut self.updates else { return };
         let mut apps = Vec::new();
         for (id, row) in updates.rows.iter_mut().filter(|(id, _)| only.as_ref().is_none_or(|o| o == id)) {
@@ -333,9 +402,9 @@ impl App {
     }
 
     pub(super) fn updates_page(&mut self, ui: &mut Ui, area: Area) {
-        let Some(updates) = &self.updates else { return self.go(View::Maintenance) };
-        heading(ui, area, "App updates");
+        let Some(updates) = &self.updates else { return self.back(View::Maintenance) };
         let (opened, busy) = (self.opened, updates.busy());
+        let back = heading(ui, area, "App updates") || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape)));
         let (mut why, mut one) = (None, None);
         scroll(ui, area, "updates", TOP, area.foot - 12.0, |ui| {
             grid(ui, area, updates.rows.len(), 60.0, opened, |ui, i, rect| {
@@ -371,17 +440,18 @@ impl App {
         });
         let (done, all) = updates.round;
         if busy {
-            // The one that's going on counts for as much as it has done.
-            let part = updates.rows.iter().find_map(|(_, r)| if let Row::Going(step) = r { words(*step).1 } else { None }).unwrap_or(0.0);
             let said = if all > 1 { format!("{done} of {all} done") } else { String::new() };
-            if progress_row(ui, area, &said, Some((done as f32 + part * 0.95) / all.max(1) as f32), updates.stop.load(Ordering::Relaxed)) {
+            let share = share_of(updates.rows.iter().map(|(_, r)| r), updates.round);
+            if progress_row(ui, area, &said, Some(share), updates.stop.load(Ordering::Relaxed)) {
                 self.stop_updates();
+            } else if back {
+                self.back(View::Maintenance);
             }
             return;
         }
         if all > 1 && done == all {
             let count = |is: fn(&Row) -> bool| updates.rows.iter().filter(|(_, r)| is(r)).count();
-            let (new, failed) = (count(|r| matches!(r, Row::New)), count(|r| matches!(r, Row::Failed(_))));
+            let (new, failed) = (count(|r| matches!(r, Row::New)), count(Row::failed));
             let said = match (new, failed) {
                 (0, 0) => "Nothing newer".to_owned(),
                 (0, f) => format!("{f} failed"),
@@ -390,13 +460,14 @@ impl App {
             };
             line(ui, pos2(area.full.center().x, area.foot + kit::PILL_H / 2.0), Align2::CENTER_CENTER, &said, body(14.0), DIM, area.right - area.left - 440.0);
         }
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Back", Look::Glass, true), ("Update all", Look::Primary, true)]);
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Update all", Look::Primary, true)]);
         if let Some(why) = why {
             self.dialog = Some(Dialog::Trouble(why));
-        } else if clicked[1] || one.is_some() {
+        } else if clicked[0] || one.is_some() {
             self.update_linked(one);
-        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
-            self.go(View::Maintenance);
+        } else if back {
+            self.updates = None;
+            self.back(View::Maintenance);
         }
     }
 }

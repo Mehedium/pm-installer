@@ -273,6 +273,19 @@ pub fn button(ui: &Ui, rect: Rect, (text, look, enabled): Button) -> Response {
     r
 }
 
+/// The way back from a page: a round button with an arrow. `left` is the middle of its left edge.
+pub fn back(ui: &Ui, left: Pos2) -> Response {
+    let rect = Rect::from_min_size(left - vec2(0.0, PILL_H / 2.0), Vec2::splat(PILL_H));
+    let (r, h) = touch(ui, ui.scope_id().with("back"), rect, "Back", true);
+    let shape = rect.shrink(if r.is_pointer_button_down_on() { 1.0 } else { 0.0 });
+    liquid(ui.painter(), shape, shape.height() / 2.0, GROUND.gamma_multiply(0.42), h, 1.0);
+    let (c, stroke) = (rect.center(), Stroke::new(2.0, TEXT));
+    ui.painter().line_segment([c - vec2(6.0, 0.0), c + vec2(6.5, 0.0)], stroke);
+    ui.painter().add(Shape::line(vec![c + vec2(-1.0, -5.5), c - vec2(6.5, 0.0), c + vec2(-1.0, 5.5)], stroke));
+    focus_ring(ui, &r, rect, PILL_H / 2.0);
+    r
+}
+
 /// The one width shared by every button in a row: what the longest text needs.
 fn shared_width(ui: &Ui, all: &[Button], least: f32) -> f32 {
     all.iter().map(|b| galley(ui.painter(), b.0, semi(14.0), TEXT).size().x + 40.0).fold(least, f32::max).ceil()
@@ -645,7 +658,7 @@ pub fn floating(p: &Painter, rect: Rect, radius: u8) {
 
 // ───────────────────────────────────────────────────────────── toasts
 
-/// Good news, in a line that goes away by itself. Errors get a dialog instead.
+/// Good news, or what to wait for, in a line that goes away by itself. Errors get a dialog instead.
 #[derive(Default)]
 pub struct Toasts(Option<(String, f64)>);
 

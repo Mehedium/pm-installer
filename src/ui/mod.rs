@@ -7,6 +7,7 @@ mod pages;
 #[cfg(feature = "dev")]
 pub mod shots;
 mod starters;
+mod work;
 
 use crate::{
     book::{self, Book, Folders},
@@ -146,15 +147,25 @@ struct EditApp {
     /// `source` was downloaded, and this holds on to it.
     got: Option<Got>,
     preset: String,
+    /// It has a license number. Without this the one that was typed isn't saved.
+    licensed: bool,
     /// How far the download is, or the copying.
     step: Option<Step>,
+    /// It was saved, and is being copied. Nothing on the page can be changed any more.
+    saving: bool,
     /// Ends either.
     stop: Arc<AtomicBool>,
 }
 
 impl EditApp {
     fn new(app: book::App, new: bool) -> EditApp {
-        EditApp { app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, offers: Vec::new(), got: None, preset: String::new(), step: None, stop: Arc::default() }
+        EditApp { licensed: !app.license.is_empty(), app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, offers: Vec::new(), got: None, preset: String::new(), step: None, saving: false, stop: Arc::default() }
+    }
+
+    /// What to call the app in a sentence.
+    fn called(&self) -> &str {
+        let name = self.app.name.trim();
+        if name.is_empty() { "the new app" } else { name }
     }
 
     /// The version of the installer on this page, if it's known.
@@ -195,6 +206,8 @@ struct EditBookmarks {
 
 enum Check {
     Never,
+    /// Damaged files are being copied back. They're all checked again after that.
+    Copying,
     Running(usize),
     Over(Vec<Problem>),
 }
@@ -228,8 +241,8 @@ pub struct App {
     settled: bool,
     /// This run is a test of one app, most likely on the shop's own PC.
     testing: bool,
-    /// Where to go once a run is dismissed.
-    back_to: View,
+    /// The pages below this one, if it was opened on top of others. Its arrow leads to the last.
+    below: Vec<View>,
     /// The row of a run that shows its details.
     opened_row: Option<usize>,
     /// The row of a run that was last scrolled to, and whether the run was over then.
@@ -246,6 +259,8 @@ pub struct App {
     /// What was done on this PC since the app was opened.
     session: Arc<Mutex<Session>>,
     check: Check,
+    /// It found something, and nobody has looked at it yet.
+    unseen: bool,
     pc: Pc,
     /// What's in this PC, once someone has asked.
     specs: Vec<Block>,
@@ -320,7 +335,7 @@ impl App {
             queue: None,
             settled: true,
             testing: false,
-            back_to: View::Apps,
+            below: Vec::new(),
             opened_row: None,
             followed: None,
             installed: Vec::new(),
@@ -331,6 +346,7 @@ impl App {
             no_guard: None,
             session: Arc::default(),
             check: Check::Never,
+            unseen: false,
             pc: Pc::here(),
             specs: Vec::new(),
             reading_specs: false,
@@ -391,6 +407,8 @@ impl App {
 
     fn go(&mut self, view: View) {
         self.view = view;
+        self.below.clear();
+        self.unseen &= view != View::Maintenance;
         self.opened = self.ctx.input(|i| i.time);
         self.ctx.memory_mut(|m| m.stop_text_input());
         self.ctx.request_repaint();
@@ -411,6 +429,7 @@ impl App {
         if side > 0 && !wanted.is_empty() {
             self.spawn(move |send| {
                 for (key, file) in wanted {
+                    starter::renew(&file);
                     let icon = icons::read(&file, side, &scratch);
                     send(Msg::Icon(key, side, icon));
                 }
@@ -673,13 +692,17 @@ impl App {
                     }
                 }
                 Msg::Stored(Ok(app)) => {
-                    self.edit_app = None;
+                    let new = self.edit_app.take().is_none_or(|e| e.new);
+                    let said = format!("{} {}", app.name, if new { "added" } else { "saved" });
                     self.put(app);
-                    self.go(View::Apps);
+                    if self.editing() {
+                        self.back(View::Apps);
+                    }
+                    self.say(said);
                 }
                 Msg::Stored(Err(why)) => {
                     let cancelled = self.edit_app.as_mut().is_none_or(|edit| {
-                        edit.step = None;
+                        (edit.step, edit.saving) = (None, false);
                         edit.stop.swap(false, Ordering::Relaxed)
                     });
                     if !cancelled {
@@ -760,8 +783,16 @@ impl App {
                     }
                 }
                 Msg::Checked(n) => self.check = Check::Running(n),
-                Msg::Result(problems) => self.check = Check::Over(problems),
+                Msg::Result(problems) => {
+                    let away = self.view != View::Maintenance;
+                    if away && problems.is_empty() {
+                        self.say("File check: nothing has changed");
+                    }
+                    self.unseen = away && !problems.is_empty();
+                    self.check = Check::Over(problems);
+                }
                 Msg::Restored(result, problems) => {
+                    self.unseen = self.view != View::Maintenance && !problems.is_empty();
                     self.check = Check::Over(problems);
                     match result {
                         Ok(1) => self.say("1 file copied back"),
@@ -772,6 +803,7 @@ impl App {
             }
         }
         self.settle();
+        self.close_edit();
         if matches!(self.dialog, Some(Dialog::CloseWhileBusy)) && !self.working() {
             self.dialog = None;
         }
@@ -821,9 +853,19 @@ impl App {
                 }
             }
             for (id, name) in learned {
-                if let Some(app) = self.book.apps.iter_mut().find(|a| a.id == id) {
-                    app.listed_as = name;
+                let Some(app) = self.book.apps.iter_mut().find(|a| a.id == id) else { continue };
+                // What was typed there since stays.
+                if let Some(edit) = self.edit_app.as_mut().filter(|e| e.app.id == id && e.app.listed_as == app.listed_as) {
+                    edit.app.listed_as.clone_from(&name);
                 }
+                app.listed_as = name;
+            }
+            // An edit page that was opened during the run doesn't know the new times yet.
+            if let Some(edit) = &mut self.edit_app {
+                edit.app.usual = self.book.apps.iter().find(|a| a.id == edit.app.id).map_or(0, |a| a.usual);
+            }
+            if let Some(edit) = &mut self.edit_command {
+                edit.command.usual = self.book.commands.iter().find(|c| c.id == edit.command.id).map_or(0, |c| c.usual);
             }
             // With the drive already pulled out this can't be saved, and that's fine.
             let _ = self.book.save(&self.folders);
@@ -874,7 +916,7 @@ impl App {
 
     /// Starts a run, with the installer folders excluded from Windows Defender if they should be.
     fn install(&mut self, jobs: Vec<Job>) {
-        if jobs.is_empty() || self.busy() {
+        if jobs.is_empty() || self.wait_to_install() {
             return;
         }
         let has_apps = jobs.iter().any(|j| matches!(j, Job::App(_)));
@@ -884,9 +926,6 @@ impl App {
         }
         self.tried_guard = [false; 2];
         let ctx = self.ctx.clone();
-        if self.view != View::Run {
-            self.back_to = if self.view == View::EditApp { View::Apps } else { self.view };
-        }
         // A test of one app, most likely on the shop's own PC, is only about that app.
         let whole = has_apps && !self.testing;
         let shop = &self.book.shop;
@@ -903,7 +942,7 @@ impl App {
         self.busy_flag.store(true, Ordering::Relaxed);
         self.opened_row = None;
         self.followed = None;
-        self.go(View::Run);
+        self.over(View::Run);
     }
 
     fn set_exclusion(&mut self, on: bool, keep: bool) {
@@ -912,12 +951,18 @@ impl App {
         self.spawn(move |send| send(Msg::GuardChanged(if on { guard::exclude(&folders, keep) } else { guard::include_again(&folders) })));
     }
 
+    /// What's ticked, in the order it will run, which the estimate depends on.
     fn chosen(&self) -> Vec<Job> {
         let apps = self.book.apps.iter().cloned().map(Job::App);
-        apps.chain(self.book.commands.iter().cloned().map(Job::Command)).filter(|j| self.ticked.contains(&key(j))).collect()
+        let mut jobs: Vec<Job> = apps.chain(self.book.commands.iter().cloned().map(Job::Command)).filter(|j| self.ticked.contains(&key(j))).collect();
+        jobs.sort_by_key(Job::turn);
+        jobs
     }
 
     fn check_files(&mut self) {
+        if self.wait() {
+            return;
+        }
         self.check = Check::Running(0);
         let (book, folders) = (self.book.clone(), self.folders.clone());
         self.spawn(move |send| {
@@ -1005,7 +1050,7 @@ impl App {
             }
             Ask::Bookmarks => self.import_bookmarks(&path),
             Ask::MainFolder => {
-                let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Running(0)) else { return };
+                let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Copying) else { return };
                 self.book.settings.main_folder = path.to_string_lossy().into_owned();
                 self.save();
                 let (book, folders) = (self.book.clone(), self.folders.clone());
@@ -1041,13 +1086,14 @@ impl App {
             ui.input_mut(|i| [Key::Home, Key::End, Key::PageUp, Key::PageDown].map(|key| i.consume_key(Modifiers::NONE, key)));
         }
         let full = ui.ctx().viewport_rect();
-        let area = Area { full, left: MARGIN, right: full.right() - MARGIN, foot: full.bottom() - MARGIN - kit::PILL_H };
+        let mut area = Area { full, left: MARGIN, right: full.right() - MARGIN, foot: full.bottom() - MARGIN - kit::PILL_H };
         if self.closing {
             let c = full.center();
             kit::line(ui, c - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "Removing the exclusion", kit::title(), kit::TEXT, 440.0);
             kit::wave(ui, c + vec2(-99.0, 24.0), 198.0, 0);
             return;
         }
+        area.foot -= self.strip(ui, full);
         match self.view {
             View::Apps => self.apps_page(ui, area),
             View::Commands => self.commands_page(ui, area),
@@ -1187,6 +1233,10 @@ impl App {
     }
 
     fn open_shop(&mut self) {
+        // One that was left for another page still has what was typed.
+        if self.unsaved_shop() {
+            return self.go(View::EditShop);
+        }
         let logo = shop::logo_file(&self.folders);
         self.icons.remove(LOGO);
         if logo.exists() {
@@ -1201,7 +1251,7 @@ impl App {
     /// Saves what was typed. False if the drive refused.
     fn save_shop(&mut self) -> bool {
         let Some(edit) = &mut self.edit_shop else { return false };
-        self.book.shop = edit.shop.clone().trimmed();
+        self.book.shop = Shop { paused: self.book.shop.paused, ..edit.shop.clone().trimmed() };
         if let Some(Err(why)) = edit.logo.as_ref().map(|logo| logo.save(&self.folders)) {
             self.complain(why);
             return false;
@@ -1234,9 +1284,12 @@ impl App {
         }
         self.book.apps.retain(|a| a.id != id);
         self.ticked.remove(&format!("a:{id}"));
+        if let Some(updates) = &mut self.updates {
+            updates.rows.retain(|(i, _)| i != id);
+        }
         self.edit_app = None;
         self.save();
-        self.go(View::Apps);
+        self.back(View::Apps);
     }
 }
 

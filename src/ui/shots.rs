@@ -256,13 +256,13 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
             let step = steps::Step::new(which);
             let (said, trouble) = match (which, how) {
                 (_, How::Waiting | How::Working) => return steps::Step { how, ..step },
-                (Which::Bookmarks, How::Skipped) => ("Chrome was used on this PC before", Some(Trouble::new("", "A browser only takes ready-made bookmarks the first time it's opened. Changing them after that could damage what someone saved.", crate::bookmarks::Browser::Chrome.by_hand()).path("File", Path::new("E:\\bookmarks.html")))),
-                (Which::Bookmarks, _) => ("6 for Chrome, there when it's first opened", None),
+                (Which::Bookmarks, How::Skipped) => ("Chrome already has bookmarks", Some(Trouble::new("", "", crate::bookmarks::Browser::Chrome.by_hand()).path("Bookmarks", Path::new("E:\\bookmarks.html")))),
+                (Which::Bookmarks, _) => ("6 added to Edge, Chrome and Firefox", None),
                 (Which::Pins, How::Failed) => ("Google Chrome and VLC media player couldn't be pinned", Some(Trouble::new("", "This version of Windows didn't take the change from another program.", "Right-click the app in the Start menu and choose Pin to taskbar.").fact("Windows build", 26200).fact("Tried with", "a layout file").fact("Pinned before", "Microsoft Edge, File Explorer, Microsoft Store").fact("Pinned now", "File Explorer"))),
                 (Which::Pins, _) => ("2 apps pinned", None),
                 _ => ("Left on this PC", None),
             };
-            steps::Step { how, said: said.into(), again: trouble.is_some(), trouble, ..step }
+            steps::Step { how, said: said.into(), again: how == How::Failed, trouble, ..step }
         }).collect();
         let failed = steps.iter().position(|s| s.how == How::Failed);
         app.queue.as_ref().unwrap().run.lock().unwrap().steps = steps;
@@ -671,6 +671,68 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.edit_app = Some(edit(a, 1));
         a.view = View::EditApp;
     });
+    // AnyDesk opens its own window, so its license number can be typed there.
+    let license = |a: &mut App| a.book.apps[5].license = "DEMO-1234-5678-ABCD".into();
+    let license_page = |a: &mut App| {
+        license(a);
+        a.edit_app = Some(edit(a, 5));
+        a.view = View::EditApp;
+    };
+    let license_run = |a: &mut App| {
+        license(a);
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(1), done(6, ""), ""), (j(5), ago(12), ""), (j(6), State::Queued, "")];
+        run(a, false, false, states);
+    };
+    shoot(dir, "A0-license-edit", normal, 1.0, None, f, license_page);
+    shoot(dir, "A1-license-run", normal, 1.0, None, f, license_run);
+    shoot(dir, "A2-tiny-license-edit", (456, 900), 1.0, None, f, license_page);
+    shoot(dir, "A3-tiny-license-run", (456, 900), 1.0, None, f, license_run);
+
+    // The line for what goes on without its page.
+    let installing = |a: &mut App, view: View| {
+        let jobs = [0, 1, 2, 5, 9].map(|i| Job::App(a.book.apps[i].clone()));
+        let states = [done(41, ""), done(6, ""), ago(12), State::Copying(0.4), State::Queued];
+        run(a, false, false, jobs.into_iter().zip(states).map(|(job, state)| (job, state, "")).collect());
+        a.view = view;
+    };
+    shoot(dir, "B0-apps-during-run", normal, 1.0, None, f, |a| installing(a, View::Apps));
+    shoot(dir, "B1-maintenance-during-updates", normal, 1.0, None, f, |a| {
+        updates(a, false);
+        a.view = View::Maintenance;
+    });
+    shoot(dir, "B2-edit-during-starters", normal, 1.0, None, f, |a| {
+        shelf(a, 1);
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+    });
+    shoot(dir, "B3-apps-unsaved", normal, 1.0, None, f, |a| {
+        new_link(a);
+        a.view = View::Apps;
+    });
+    shoot(dir, "B4-apps-have-to-wait", normal, 1.0, None, f, |a| {
+        link_page(a, Some(Step::Loading(77 << 20, 180 << 20)));
+        a.view = View::Apps;
+        tick(a, &home);
+        a.install(a.chosen());
+    });
+    shoot(dir, "B5-commands-after-run", normal, 1.0, None, f, |a| {
+        installing(a, View::Commands);
+        a.queue.as_ref().unwrap().run.lock().unwrap().over = true;
+    });
+    shoot(dir, "B6-tiny-apps-during-run", (456, 900), 1.0, None, f, |a| installing(a, View::Apps));
+    shoot(dir, "B7-smallest-bookmarks-during-updates", (760, 560), 1.0, None, f, |a| {
+        updates(a, false);
+        pages(a, true);
+    });
+    shoot(dir, "B8-apps-after-check", normal, 1.0, None, f, |a| {
+        a.check = Check::Over((0..3).map(|i| Problem { name: a.book.apps[i].name.clone(), file: None, trouble: tasks::changed_command() }).collect());
+        a.unseen = true;
+    });
+    shoot(dir, "B9-run-with-shop-unsaved", normal, 1.0, None, f, |a| {
+        installing(a, View::Run);
+        a.edit_shop = Some(EditShop { shop: shop(), logo: None, here: false, busy: false });
+    });
 }
 
 #[cfg(test)]
@@ -775,6 +837,11 @@ mod tests {
     /// The tile at the bottom left of a list, and the middle of the bottom row of buttons.
     const LAST: (f32, f32) = (200.0, 560.0);
     const FOOT: f32 = 632.0;
+    /// The same row while the line for what's going on is under it, and that line.
+    const ABOVE: f32 = 600.0;
+    const STRIP: (f32, f32) = (300.0, 648.0);
+    /// The arrow at the top left that leads back.
+    const BACK: (f32, f32) = (48.0, 50.0);
     /// "Select all", behind the two presets of the app list or alone above the commands.
     const ALL: [(f32, f32); 2] = [(573.0, 104.0), (500.0, 104.0)];
 
@@ -810,6 +877,44 @@ mod tests {
     }
 
     #[test]
+    fn a_license_number_is_typed_copied_and_removed() {
+        let (mut app, mut hand, base) = long_app("license");
+        app.book.apps.truncate(1);
+        let first = &mut app.book.apps[0];
+        (first.silent, first.args) = (false, String::new());
+        // Its switch, its field and "Copy" above them.
+        let (switch, number, copy) = ((952.0, 458.0), (700.0, 458.0), (956.0, 424.0));
+        app.open_app(app.book.apps[0].clone(), false);
+        hand.wait(&mut app);
+        hand.click(&mut app, switch.0, switch.1);
+        hand.click(&mut app, number.0, number.1);
+        hand.frame(&mut app, Event::Text(" AB12-34 ".into()));
+        hand.click(&mut app, copy.0, copy.1);
+        assert!(app.toasts.shows("Copied"));
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!((app.view, app.book.apps[0].license.as_str()), (View::Apps, "AB12-34"));
+        assert_eq!(book::Book::load(&app.folders).0.apps[0].license, "AB12-34");
+
+        // While it installs, its row has the number too.
+        app.toasts = Default::default();
+        let item = Item { state: State::Running(Instant::now()), ..Item::new(Job::App(app.book.apps[0].clone())) };
+        app.queue = Some(Queue::pretend(Run { items: vec![item], started: Some(Instant::now()), ..Run::default() }));
+        (app.settled, app.view) = (true, View::Run);
+        hand.wait(&mut app);
+        hand.click(&mut app, 200.0, 158.0);
+        assert!(app.toasts.shows("Copied"));
+
+        // Switched off, it's gone.
+        app.queue = None;
+        app.open_app(app.book.apps[0].clone(), false);
+        hand.wait(&mut app);
+        hand.click(&mut app, switch.0, switch.1);
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!((app.view, app.book.apps[0].license.as_str()), (View::Apps, ""));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn select_all_and_unselect_all() {
         let (mut app, mut hand, _) = long_app("select all");
         app.ticked.insert("c:show-file-extensions".into());
@@ -837,7 +942,7 @@ mod tests {
         assert!(app.ticked.is_empty(), "it isn't something to install");
         hand.click(&mut app, 892.0, FOOT);
         assert!(app.toasts.shows("Copied"));
-        hand.click(&mut app, 108.0, FOOT);
+        hand.click(&mut app, BACK.0, BACK.1);
         assert_eq!(app.view, View::Commands);
 
         // When Windows doesn't answer there's nothing to show but the reason.
@@ -891,7 +996,7 @@ mod tests {
         let (mut app, mut hand, base) = long_app("shop page");
         app.open_shop();
         hand.wait(&mut app);
-        let (save, cancel) = (892.0, 108.0);
+        let (save, cancel) = (892.0, 500.0);
         hand.click(&mut app, save, FOOT);
         assert_eq!(app.view, View::EditShop, "it needs a name first");
         hand.click(&mut app, 200.0, 218.0);
@@ -1021,7 +1126,9 @@ mod tests {
         assert!(app.book.apps.is_empty() && app.folders.work.exists());
         hand.wait(&mut app);
         hand.click(&mut app, 892.0, FOOT);
-        until(&mut app, &mut hand, &|a| a.view == View::Apps);
+        assert_eq!(app.view, View::Apps, "nobody has to watch it being copied");
+        until(&mut app, &mut hand, &|a| !a.book.apps.is_empty());
+        assert!(app.toasts.shows("ui-one added") && app.edit_app.is_none());
         let saved = &app.book.apps[0];
         assert_eq!((saved.version.as_str(), saved.link.as_str(), saved.file.as_str()), ("1.0", "github.com/pm-demo/ui-one", "One-1.0-setup.exe"));
         assert!(!app.folders.work.exists(), "the download is gone from this PC");
@@ -1057,6 +1164,28 @@ mod tests {
         hand.click(&mut app, 892.0, FOOT);
         until(&mut app, &mut hand, &|a| a.updates.as_ref().unwrap().rows.iter().any(|(_, r)| matches!(r, Row::Going(Step::Loading(got, _)) if *got > 1 << 20)));
         assert!(app.working());
+        hand.click(&mut app, BACK.0, BACK.1);
+        assert!(app.view == View::Maintenance && app.working(), "it goes on without its page");
+
+        // Anything else that takes time has to wait, but the list can be edited.
+        app.install(vec![Job::App(app.book.apps[0].clone())]);
+        assert!(app.toasts.shows("Wait until the apps are updated") && app.queue.is_none() && app.held.is_none());
+        app.open_app(app.book.apps[2].clone(), false);
+        (app.edit_app.as_mut().unwrap().app.name, app.toasts) = ("Slow one".into(), Default::default());
+        hand.wait(&mut app);
+        hand.click(&mut app, button.0, button.1);
+        assert!(app.toasts.shows("Wait until the apps are updated") && app.edit_app.as_ref().unwrap().step.is_none());
+        hand.click(&mut app, 892.0, ABOVE);
+        assert_eq!((app.view, app.book.apps[2].name.as_str()), (View::Apps, "Slow one"));
+        // The line at the bottom opens the page again, and its arrow leads back to the list.
+        hand.wait(&mut app);
+        hand.click(&mut app, STRIP.0, STRIP.1);
+        assert!(app.view == View::Updates && app.working());
+        hand.click(&mut app, BACK.0, BACK.1);
+        assert_eq!(app.view, View::Apps);
+        hand.wait(&mut app);
+        hand.click(&mut app, STRIP.0, STRIP.1);
+        hand.wait(&mut app);
         hand.click(&mut app, 108.0, FOOT);
         assert!(!app.working());
         let rows: Vec<&str> = app.updates.as_ref().unwrap().rows.iter().map(|(_, r)| match r { Row::New => "new", Row::Failed(t) => t.what.as_str(), Row::Idle => "idle", _ => "?" }).collect();
@@ -1106,7 +1235,7 @@ mod tests {
         until(&mut app, &mut hand, &|a| a.icons.len() > 2);
         hand.wait(&mut app);
         let (one, two) = ((200.0, 122.0), (700.0, 122.0));
-        let (add, by_hand) = (892.0, 500.0);
+        let (add, by_hand) = (892.0, 108.0);
         hand.click(&mut app, add, FOOT);
         assert!(!app.working(), "nothing is ticked");
         for (x, y) in [one, two] {
@@ -1155,7 +1284,7 @@ mod tests {
         let list = base.join("drive\\bookmarks.html");
         app.open_bookmarks();
         hand.wait(&mut app);
-        let (save, add, line) = (892.0, 630.0, 198.0);
+        let (save, cancel, add, line) = (892.0, 630.0, 369.0, 198.0);
         // The cursor is in the new row already.
         hand.click(&mut app, add, FOOT);
         hand.wait(&mut app);
@@ -1193,7 +1322,7 @@ mod tests {
         app.open_bookmarks();
         app.edit_bookmarks.as_mut().unwrap().rows.clear();
         hand.wait(&mut app);
-        hand.click(&mut app, 108.0, FOOT);
+        hand.click(&mut app, cancel, FOOT);
         assert!(app.view == View::Maintenance && app.book.bookmarks.len() == 6 && list.exists());
         app.open_bookmarks();
         app.edit_bookmarks.as_mut().unwrap().rows.clear();
@@ -1285,7 +1414,8 @@ mod tests {
 
         // Thirty days, unless another number is typed.
         let left = |app: &App| std::fs::read_dir(app.folders.logs()).unwrap().count();
-        hand.click(&mut app, 892.0, FOOT);
+        let delete = 108.0;
+        hand.click(&mut app, delete, FOOT);
         assert!(matches!(&app.dialog, Some(Dialog::DeleteLogs(which, _)) if which.len() == 2));
         hand.answer(&mut app, 404.0);
         assert_eq!(left(&app), 4, "Cancel deletes nothing");
@@ -1297,14 +1427,148 @@ mod tests {
         hand.wait(&mut app);
         assert_eq!(app.log_days, "34");
         app.log_days = "60".into();
-        hand.click(&mut app, 892.0, FOOT);
+        hand.click(&mut app, delete, FOOT);
         hand.answer(&mut app, 595.0);
         until(&mut app, &mut hand, &|a| !a.deleting_logs && a.logs.len() == 3);
         assert_eq!(left(&app), 3);
         app.log_days.clear();
         hand.wait(&mut app);
-        hand.click(&mut app, 892.0, FOOT);
+        hand.click(&mut app, delete, FOOT);
         assert!(app.dialog.is_none(), "no number, nothing to delete");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_run_goes_on_without_its_page() {
+        let (mut app, mut hand, base) = long_app("leave run");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let items = [0, 1].map(|i| Item { state: State::Running(Instant::now()), ..Item::new(Job::App(app.book.apps[i].clone())) }).into();
+        app.queue = Some(Queue::pretend(Run { items, started: Some(Instant::now()), ..Run::default() }));
+        app.settled = false;
+        app.go(View::Commands);
+        app.over(View::Run);
+        hand.wait(&mut app);
+        hand.click(&mut app, BACK.0, BACK.1);
+        assert!(app.view == View::Commands && app.busy(), "it leads to where it was opened from");
+
+        // Nothing else starts, and nothing is deleted under it.
+        app.ticked = ["a:app-7".to_owned()].into();
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, ABOVE);
+        assert!(app.toasts.shows("Wait until the installs are over") && app.view == View::Commands);
+        app.toasts = Default::default();
+        app.open_app(app.book.apps[0].clone(), false);
+        hand.wait(&mut app);
+        hand.click(&mut app, 108.0, ABOVE);
+        assert!(app.toasts.shows("Wait until the installs are over") && app.dialog.is_none());
+
+        // It ends while something is being typed. That stays, and so does what the run found out.
+        app.edit_app.as_mut().unwrap().app.name = "Typed".into();
+        {
+            let mut run = app.queue.as_ref().unwrap().run.lock().unwrap();
+            run.items.iter_mut().for_each(|i| i.state = State::Done { took: Duration::from_secs(9), sure: true, restart: false });
+            run.learned = vec![("app-1".into(), "Listed".into())];
+            run.over = true;
+        }
+        hand.wait(&mut app);
+        let edit = &app.edit_app.as_ref().unwrap().app;
+        assert_eq!((app.view, edit.name.as_str(), edit.listed_as.as_str()), (View::EditApp, "Typed", "Listed"));
+        assert!(edit.usual > 0 && edit.usual == app.book.apps[0].usual);
+
+        // Its result waits to be looked at, and what was typed is still there after that.
+        hand.click(&mut app, STRIP.0, STRIP.1);
+        assert_eq!(app.view, View::Run);
+        hand.wait(&mut app);
+        // "OK", with the line for the edit page under it.
+        hand.click(&mut app, 892.0, ABOVE);
+        assert!(app.queue.is_none() && app.view == View::EditApp && app.edit_app.as_ref().unwrap().app.name == "Typed");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn what_was_typed_outlasts_other_pages() {
+        let (mut app, mut hand, base) = long_app("typed");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let items = vec![Item { state: State::Running(Instant::now()), ..Item::new(Job::App(app.book.apps[0].clone())) }];
+        app.queue = Some(Queue::pretend(Run { items, started: Some(Instant::now()), ..Run::default() }));
+        app.settled = false;
+        app.go(View::Maintenance);
+        app.open_shop();
+        app.edit_shop.as_mut().unwrap().shop.name = "Typed shop".into();
+        hand.wait(&mut app);
+        // To the run, from there to another page, and all the way back.
+        hand.click(&mut app, STRIP.0, STRIP.1);
+        assert_eq!((app.view, app.works()[1].said.as_str()), (View::Run, "The shop details aren't saved yet"));
+        app.over(View::Updates);
+        app.over(View::Run);
+        assert_eq!(app.below, [View::EditShop], "it doesn't go around in circles");
+        hand.wait(&mut app);
+        hand.press(&mut app, Key::Escape);
+        assert_eq!((app.view, app.edit_shop.as_ref().unwrap().shop.name.as_str(), app.below.len()), (View::EditShop, "Typed shop", 0));
+
+        // The same through the menu. What's switched there in the meantime counts.
+        app.go(View::Maintenance);
+        app.book.shop.paused = true;
+        app.open_shop();
+        assert!(app.edit_shop.as_ref().unwrap().shop.name == "Typed shop" && app.save_shop());
+        assert!(app.book.shop.paused && app.book.shop.name == "Typed shop" && !app.unsaved_shop());
+
+        app.open_bookmarks();
+        app.edit_bookmarks.as_mut().unwrap().rows = marks();
+        app.go(View::Maintenance);
+        app.open_bookmarks();
+        assert_eq!(app.edit_bookmarks.as_ref().unwrap().rows, marks());
+        app.edit_bookmarks = None;
+
+        // Only one command at a time can have its page.
+        let commands = sample(&app.folders).commands;
+        app.book.commands = commands.clone();
+        app.go(View::Commands);
+        app.edit_command = Some(EditCommand { command: book::Command { script: "typed".into(), ..commands[0].clone() }, new: false, preset: String::new() });
+        app.go(View::Commands);
+        hand.wait(&mut app);
+        assert_eq!(app.works()[1].said, format!("{} isn't saved yet", commands[0].name));
+        app.open_command(commands[1].clone(), false);
+        assert!(app.toasts.shows(&format!("Save or cancel {} first", commands[0].name)) && app.view == View::Commands);
+        app.open_command(commands[0].clone(), false);
+        assert!(app.view == View::EditCommand && app.edit_command.as_ref().unwrap().command.script == "typed");
+        app.edit_command.as_mut().unwrap().command = commands[0].clone();
+        app.open_command(commands[1].clone(), false);
+        assert_eq!(app.edit_command.as_ref().unwrap().command, commands[1]);
+
+        // The page with ready-made apps stays when another app has to be saved first.
+        app.open_app(app.book.apps[0].clone(), false);
+        app.edit_app.as_mut().unwrap().app.name = "Typed".into();
+        app.open_starters();
+        hand.wait(&mut app);
+        hand.click(&mut app, 108.0, ABOVE);
+        assert!(app.toasts.shows("Save or cancel Typed first") && app.view == View::Starters && app.shelf.is_some());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn what_needs_a_look_waits_for_it() {
+        let (mut app, mut hand, base) = long_app("a look");
+        let problem = Problem { name: "One".into(), file: None, trouble: tasks::changed_command() };
+        app.check = Check::Running(3);
+        app.go(View::Apps);
+        app.tx.send(super::super::Msg::Result(vec![problem.clone(), problem])).unwrap();
+        hand.wait(&mut app);
+        assert_eq!(app.works()[0].said, "File check: 2 problems");
+        assert!(!app.toasts.shows("File check: 2 problems") && !app.wait(), "said once, and nothing has to wait for it");
+        hand.click(&mut app, STRIP.0, STRIP.1);
+        assert_eq!((app.view, app.works().len()), (View::Maintenance, 0));
+
+        // A round with a failure is still there later, with the links there are by then.
+        let ids: Vec<String> = app.book.apps[..3].iter().map(|a| a.id.clone()).collect();
+        app.book.apps.iter_mut().for_each(|a| a.link.clear());
+        app.book.apps[1].link = "example.com/one.exe".into();
+        app.book.apps[2].link = "example.com/two.exe".into();
+        let failed = || Row::Failed(Trouble::new("It failed", "", ""));
+        app.updates = Some(super::super::links::Updates { rows: vec![(ids[0].clone(), failed()), (ids[1].clone(), failed())], round: (2, 2), stop: Default::default() });
+        app.open_updates();
+        let rows: Vec<(&str, bool)> = app.updates.as_ref().unwrap().rows.iter().map(|(id, r)| (id.as_str(), r.failed())).collect();
+        assert_eq!(rows, [(ids[1].as_str(), true), (ids[2].as_str(), false)]);
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1338,6 +1602,8 @@ mod tests {
         assert_eq!(app.opened_row, Some(90));
         hand.click(&mut app, button, first);
         assert_eq!(app.opened_row, None, "its button is at the top of the page");
+        hand.click(&mut app, BACK.0, BACK.1);
+        assert!(app.queue.is_none() && app.view != View::Run);
         let _ = std::fs::remove_dir_all(base);
     }
 }

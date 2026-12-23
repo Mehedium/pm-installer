@@ -893,6 +893,9 @@ mod tests {
         let Ok(Fetched::New(got)) = fetch(link, None, &old, &work, &mut |s| { steps.push(s); true }) else { panic!() };
         assert_eq!(got.file.file_name().unwrap(), "tool-2.0-x64-setup.exe");
         assert_eq!(steps.last(), Some(&Step::Loading(26, 26)));
+        // A run that ends before it's saved leaves it alone.
+        files::clear_work(&work);
+        assert!(got.file.exists());
         // The stored one is the newest already.
         let have = Have { file: "tool-2.0-x64-setup.exe".into(), sha256: all[0].sha256.clone(), mark: String::new() };
         assert!(matches!(go(link, &have, &work), Ok(Fetched::Same { version, .. }) if version == "2.0"));

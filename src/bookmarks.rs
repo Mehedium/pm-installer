@@ -1,17 +1,19 @@
-//! The bookmarks every customer gets, and how a freshly installed browser takes them.
+//! The bookmarks every customer gets, and how the browsers on a PC take them.
 //!
-//! Chrome, Brave and Firefox each have a documented way to start with bookmarks of someone's
-//! choice: files beside the program that are read on its very first start. What comes out of that
-//! are ordinary bookmarks. A browser that has been used before never reads them again, and its
-//! profile is no place for another program to write in, so it's left alone.
+//! Chrome, Brave and Firefox have a documented way to start with bookmarks of someone's choice:
+//! files beside the program. Chrome and Brave read them on their very first start, Firefox once for
+//! each profile. The others, and a Chrome or Brave that was opened already, get them written into
+//! the profile (`profiles`). Either way they're ordinary bookmarks, and a browser in which someone
+//! saved their own is left alone.
 
-use crate::{book::App, shop::Places, trouble::Trouble};
+use crate::{book::App, profiles, shop::Places, trouble::Trouble, win};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+use winreg::{HKEY, RegKey, enums::*};
 
 /// All of them on the drive, for browsers that only take them by hand.
 pub const FILE: &str = "bookmarks.html";
@@ -57,19 +59,19 @@ fn address(typed: &str) -> Option<String> {
     (!typed.contains(odd) && !host(&full).is_empty()).then_some(full)
 }
 
-fn host(address: &str) -> &str {
+pub fn host(address: &str) -> &str {
     address.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
 }
 
 // ───────────────────────────────────────────────────────────── bookmark files
 
 /// What a folder of bookmarks holds, in order.
-enum Entry<'a> {
+pub enum Entry<'a> {
     Folder(&'a str, Vec<Entry<'a>>),
     Link(&'a Bookmark),
 }
 
-fn tree(list: &[Bookmark]) -> Vec<Entry<'_>> {
+pub fn tree(list: &[Bookmark]) -> Vec<Entry<'_>> {
     let mut top = Vec::new();
     for bookmark in list {
         let mut level = &mut top;
@@ -208,20 +210,38 @@ fn unescape(text: &str) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Browser {
+    Edge,
     Chrome,
     Brave,
+    Opera,
+    OperaGx,
+    Vivaldi,
     Firefox,
 }
 
 impl Browser {
-    pub const ALL: [Browser; 3] = [Browser::Chrome, Browser::Brave, Browser::Firefox];
+    pub const ALL: [Browser; 7] = [Browser::Edge, Browser::Chrome, Browser::Brave, Browser::Opera, Browser::OperaGx, Browser::Vivaldi, Browser::Firefox];
+
+    /// Its name, its program, what Windows' list of browsers calls it, and where in someone's
+    /// AppData folder it keeps their things.
+    fn facts(self) -> [&'static str; 4] {
+        match self {
+            Browser::Edge => ["Edge", "msedge.exe", "microsoft edge", "Local\\Microsoft\\Edge\\User Data"],
+            Browser::Chrome => ["Chrome", "chrome.exe", "google chrome", "Local\\Google\\Chrome\\User Data"],
+            Browser::Brave => ["Brave", "brave.exe", "brave", "Local\\BraveSoftware\\Brave-Browser\\User Data"],
+            Browser::Opera => ["Opera", "opera.exe", "operastable", "Roaming\\Opera Software\\Opera Stable"],
+            Browser::OperaGx => ["Opera GX", "opera.exe", "opera gxstable", "Roaming\\Opera Software\\Opera GX Stable"],
+            Browser::Vivaldi => ["Vivaldi", "vivaldi.exe", "vivaldi", "Local\\Vivaldi\\User Data"],
+            Browser::Firefox => ["Firefox", "firefox.exe", "firefox", "Roaming\\Mozilla\\Firefox"],
+        }
+    }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Browser::Chrome => "Chrome",
-            Browser::Brave => "Brave",
-            Browser::Firefox => "Firefox",
-        }
+        self.facts()[0]
+    }
+
+    fn exe(self) -> &'static str {
+        self.facts()[1]
     }
 
     /// Which browser an app is, if it's one of these.
@@ -229,84 +249,215 @@ impl Browser {
         let all = format!("{} {}", app.name, app.listed_as).to_lowercase();
         let named = |word: &str| all.split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
         let file = app.file.to_lowercase();
-        if named("remote") {
+        if named("remote") || named("webview2") {
             return None;
         }
         match () {
             _ if named("firefox") || file.starts_with("firefox") => Some(Browser::Firefox),
             _ if named("brave") || file.starts_with("bravebrowser") => Some(Browser::Brave),
+            _ if named("vivaldi") || file.starts_with("vivaldi") => Some(Browser::Vivaldi),
+            _ if named("opera") || file.starts_with("opera") => Some(if named("gx") || file.contains("gx") { Browser::OperaGx } else { Browser::Opera }),
+            _ if named("edge") || file.starts_with("microsoftedge") => Some(Browser::Edge),
             _ if named("chrome") || file.starts_with("chromes") || file.starts_with("googlechrome") => Some(Browser::Chrome),
             _ => None,
         }
     }
 
-    fn exe(self) -> &'static str {
-        match self {
-            Browser::Chrome => "chrome.exe",
-            Browser::Brave => "brave.exe",
-            Browser::Firefox => "firefox.exe",
+    /// The ones on this PC, and any that `apps` should have brought.
+    pub fn here(apps: &[App], to: &Places) -> Vec<Browser> {
+        let new = |browser: &Browser| apps.iter().any(|app| Browser::of(app) == Some(*browser));
+        if let Some(pc) = &to.pretend {
+            // Pretend installers put nothing there themselves.
+            for browser in Browser::ALL.iter().filter(|b| new(b)) {
+                let _ = fs::create_dir_all(pc.join("Program Files").join(browser.name()));
+            }
         }
+        Browser::ALL.into_iter().filter(|b| new(b) || b.place(to).is_some()).collect()
     }
 
     /// Where Windows says it is.
     fn place(self, to: &Places) -> Option<PathBuf> {
         if let Some(pc) = &to.pretend {
-            // Pretend installers put nothing there themselves.
             let dir = pc.join("Program Files").join(self.name());
-            return fs::create_dir_all(&dir).ok().map(|()| dir.join(self.exe()));
+            return dir.is_dir().then(|| dir.join(self.exe()));
         }
-        use winreg::{RegKey, enums::*};
         let key = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}", self.exe());
-        [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY), (HKEY_CURRENT_USER, 0)]
-            .into_iter()
-            .filter_map(|(root, view)| RegKey::predef(root).open_subkey_with_flags(&key, KEY_READ | view).ok()?.get_value::<String, _>("").ok())
-            .map(|path| PathBuf::from(path.trim_matches('"')))
-            .find(|path| path.exists())
+        let paths = REGISTRY.into_iter().filter_map(|(root, view)| RegKey::predef(root).open_subkey_with_flags(&key, KEY_READ | view).ok()?.get_value::<String, _>("").ok()).map(|path| PathBuf::from(path.trim_matches('"')));
+        // Both kinds of Opera have a program of the same name.
+        let paths = paths.filter(|_| ![Browser::Opera, Browser::OperaGx].contains(&self));
+        paths.chain(listed(to).into_iter().filter(|l| l.is(self)).map(|l| l.program)).find(|path| path.exists())
     }
 
-    /// Whether anyone on this PC has opened it.
-    pub fn used(self, to: &Places) -> bool {
-        let users = to.pretend.as_ref().map_or_else(|| PathBuf::from(std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) + "\\Users"), |pc| pc.join("Users"));
-        let mut homes: Vec<PathBuf> = fs::read_dir(users).into_iter().flatten().flatten().map(|d| d.path().join("AppData")).collect();
-        if to.pretend.is_none() {
-            // A company's profiles can be somewhere else.
-            homes.extend(std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("AppData")));
+    /// The profiles that were used in someone's AppData folder.
+    fn profiles(self, home: &Path) -> Vec<PathBuf> {
+        let data = home.join(self.facts()[3]);
+        if self == Browser::Firefox { profiles::firefox(&data) } else { profiles::chromium(&data) }
+    }
+
+    /// What's wrong if someone has a window of it open.
+    fn open(self, to: &Places) -> Option<Trouble> {
+        let name = self.name();
+        (to.pretend.is_none() && win::copies(self.exe()).1).then(|| Trouble::new(format!("{name} is open"), "It only takes bookmarks while it's closed.", format!("Close {name}, then click Try again.")))
+    }
+
+    /// Ends it if it only runs in the background, as Edge does from the start.
+    fn close(self, to: &Places) -> Result<(), Trouble> {
+        match self.open(to) {
+            Some(open) => Err(open),
+            None if to.pretend.is_some() => Ok(()),
+            None => win::end_all(self.exe()).map_err(|e| Trouble::io(self.not_added(), &e)),
         }
-        homes.iter().any(|home| match self {
-            Browser::Chrome | Browser::Brave => {
-                let data = home.join(if self == Browser::Chrome { "Local\\Google\\Chrome\\User Data" } else { "Local\\BraveSoftware\\Brave-Browser\\User Data" });
-                ["First Run", "Local State", "Default\\Preferences"].iter().any(|file| data.join(file).exists())
-            }
-            Browser::Firefox => {
-                let data = home.join("Roaming\\Mozilla\\Firefox");
-                data.join("profiles.ini").exists() || fs::read_dir(data.join("Profiles")).is_ok_and(|mut all| all.next().is_some())
-            }
-        })
+    }
+
+    fn not_added(self) -> String {
+        format!("They couldn't be added to {}", self.name())
     }
 
     /// How the bookmarks get in by hand.
     pub fn by_hand(self) -> String {
-        let open = match self {
-            Browser::Firefox => "press Ctrl+Shift+O, click Import and Backup, then Import Bookmarks from HTML",
-            _ => "press Ctrl+Shift+O, click the three dots at the top right, then Import bookmarks",
-        };
-        format!("In {}, {open}, and pick bookmarks.html on the PM Installer drive.", self.name())
+        by_hand(
+            self.name(),
+            match self {
+                Browser::Firefox => "press Ctrl+Shift+O, click Import and Backup, then Import Bookmarks from HTML",
+                Browser::Edge => "press Ctrl+Shift+O, click the three dots, then Import favorites, choose the one for an HTML file",
+                Browser::Chrome | Browser::Brave => "press Ctrl+Shift+O, click the three dots at the top right, then Import bookmarks",
+                _ => IMPORT,
+            },
+        )
     }
 }
 
-/// What a browser that was just installed gets put beside it.
-pub fn put(browser: Browser, list: &[Bookmark], to: &Places) -> Result<(), Trouble> {
-    let what = || "They couldn't be added".to_owned();
+const IMPORT: &str = "look for Import bookmarks in its menu or settings, choose the one for an HTML file";
+
+fn by_hand(name: &str, how: &str) -> String {
+    format!("In {name}, {how}, and pick bookmarks.html on the PM Installer drive.")
+}
+
+/// How the bookmarks get into a browser this program knows nothing about.
+pub fn by_hand_in(name: &str) -> String {
+    by_hand(name, IMPORT)
+}
+
+const REGISTRY: [(HKEY, u32); 3] = [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY), (HKEY_CURRENT_USER, 0)];
+
+/// A browser on Windows' own list.
+struct Listed {
+    key: String,
+    name: String,
+    program: PathBuf,
+}
+
+impl Listed {
+    fn is(&self, browser: Browser) -> bool {
+        // Some have a number of their own behind a dot or a dash.
+        self.key.to_lowercase().split(['.', '-']).next() == Some(browser.facts()[2])
+    }
+}
+
+fn listed(to: &Places) -> Vec<Listed> {
+    let mut all: Vec<Listed> = Vec::new();
+    for (root, view) in REGISTRY.into_iter().filter(|_| to.pretend.is_none()) {
+        let Ok(list) = RegKey::predef(root).open_subkey_with_flags("SOFTWARE\\Clients\\StartMenuInternet", KEY_READ | view) else { continue };
+        for key in list.enum_keys().flatten() {
+            let text = |path: &str| list.open_subkey_with_flags(path, KEY_READ | view).and_then(|k| k.get_value::<String, _>("")).unwrap_or_default();
+            let (name, command) = (text(&key), text(&format!("{key}\\shell\\open\\command")));
+            let program = command.strip_prefix('"').map_or(command.as_str(), |rest| rest.split('"').next().unwrap_or_default());
+            all.push(Listed { name: if name.is_empty() { key.clone() } else { name }, program: PathBuf::from(program), key });
+        }
+    }
+    all
+}
+
+/// The names of the browsers here that only take bookmarks by hand.
+pub fn others(to: &Places) -> Vec<String> {
+    let mut all: Vec<String> = listed(to).into_iter().filter(|l| !Browser::ALL.iter().any(|b| l.is(*b))).map(|l| l.name).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// Someone's own AppData folder, for the account this runs as.
+fn own_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("AppData"))
+}
+
+/// Everyone's AppData folder.
+fn homes(to: &Places) -> Vec<PathBuf> {
+    let users = to.pretend.as_ref().map_or_else(|| PathBuf::from(std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) + "\\Users"), |pc| pc.join("Users"));
+    // These aren't anyone's.
+    let person = |dir: &fs::DirEntry| !["Default", "Default User", "All Users", "Public"].iter().any(|name| dir.file_name().eq_ignore_ascii_case(name));
+    let mut all: Vec<PathBuf> = fs::read_dir(users).into_iter().flatten().flatten().filter(person).map(|dir| dir.path().join("AppData")).filter(|home| home.is_dir()).collect();
+    // A company's profiles can be somewhere else.
+    all.extend(own_home().filter(|own| to.pretend.is_none() && !all.iter().any(|home| home.as_os_str().eq_ignore_ascii_case(own))));
+    all
+}
+
+/// Gives a browser the bookmarks. False if someone saved their own in it, which leaves it as it is.
+pub fn put(browser: Browser, list: &[Bookmark], to: &Places, work: &Path) -> Result<bool, Trouble> {
+    let homes = homes(to);
+    let (mut free, mut done, mut taken) = (Vec::new(), false, false);
+    // The browser may have added a slash at the end.
+    let same = |a: &str, b: &str| a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'));
+    for home in &homes {
+        for profile in browser.profiles(home) {
+            let saved = if browser == Browser::Firefox { profiles::firefox_saved(&profile, work) } else { profiles::chromium_saved(&profile) };
+            match saved {
+                Ok(saved) if saved.is_empty() => free.push((home, profile)),
+                // From an earlier run, or the try before this one.
+                Ok(saved) if saved.iter().all(|address| list.iter().any(|b| same(&b.address, address))) => done = true,
+                Ok(_) => taken = true,
+                Err(e) => {
+                    let unread = || Trouble::new(browser.not_added(), "Its bookmarks can't be read, so there's no telling whether someone saved their own. Nothing was changed.", browser.by_hand()).fact("Error", &e).path("Profile", &profile);
+                    return Err(browser.open(to).unwrap_or_else(unread));
+                }
+            }
+        }
+    }
+    let new = free.is_empty() && !done && !taken;
+    let failed = |e: io::Error, place: &Path| Trouble::io(browser.not_added(), &e).path("Profile", place);
+    if browser == Browser::Firefox {
+        // The one file is for everyone who uses this Firefox.
+        if taken {
+            return Ok(false);
+        }
+        if let Some(open) = browser.open(to).filter(|_| !free.is_empty()) {
+            return Err(open);
+        }
+        for (home, profile) in &free {
+            profiles::firefox_forget(home, profile).map_err(|e| failed(e, profile))?;
+        }
+        if new || !free.is_empty() {
+            beside(browser, list, to)?;
+        }
+        return Ok(true);
+    }
+    if new && [Browser::Chrome, Browser::Brave].contains(&browser) {
+        beside(browser, list, to)?;
+        return Ok(true);
+    }
+    if new {
+        // Edge is there for everyone. The others may be this account's alone.
+        let theirs = |home: &&PathBuf| browser == Browser::Edge || to.pretend.is_some() || own_home().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(home.as_path()));
+        free.extend(homes.iter().filter(theirs).map(|home| (home, home.join(browser.facts()[3]).join("Default"))));
+    }
+    if !free.is_empty() {
+        browser.close(to)?;
+    }
+    for (_, profile) in &free {
+        profiles::chromium_add(browser, profile, list).map_err(|e| failed(e, profile))?;
+    }
+    Ok(done || !free.is_empty())
+}
+
+/// Puts files beside a browser's program, for its next start or its very first one.
+fn beside(browser: Browser, list: &[Bookmark], to: &Places) -> Result<(), Trouble> {
+    let what = || browser.not_added();
     let Some(exe) = browser.place(to) else {
         return Err(Trouble::new(what(), format!("Windows doesn't say where {} is, so it may not be installed properly.", browser.name()), browser.by_hand()));
     };
     let dir = exe.parent().unwrap_or(Path::new("."));
     let failed = |path: &Path, e: &io::Error| Trouble::io(what(), e).path("File", path);
-    let write = |path: &Path, text: &str| {
-        // Written beside it first, so a browser never finds half a file.
-        let fresh = path.with_added_extension("new");
-        path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&fresh, text)).and_then(|()| fs::rename(&fresh, path)).map_err(|e| failed(path, &e))
-    };
+    let write = |path: &Path, text: &str| profiles::replace(path, text.as_bytes()).map_err(|e| failed(path, &e));
     if browser == Browser::Firefox {
         let file = dir.join("distribution\\distribution.ini");
         if let Ok(old) = fs::read_to_string(&file)
@@ -322,7 +473,7 @@ pub fn put(browser: Browser, list: &[Bookmark], to: &Places) -> Result<(), Troub
     // Under its old name it still counts, but only while there's no new one.
     let old = [file.clone(), dir.join("master_preferences")].into_iter().find(|f| f.exists());
     let old = old.map(|f| fs::read_to_string(&f).map_err(|e| failed(&f, &e))).transpose()?;
-    match preferences(old.as_deref(), &page) {
+    match preferences(browser, old.as_deref(), &page) {
         Some(text) => write(&file, &text),
         None => Err(Trouble::new(what(), format!("{} came with settings that can't be read, so they were left as they are.", browser.name()), browser.by_hand()).path("File", &file)),
     }
@@ -330,18 +481,14 @@ pub fn put(browser: Browser, list: &[Bookmark], to: &Places) -> Result<(), Troub
 
 /// The settings Chrome and Brave start with, on top of any that came with the browser. None if those
 /// make no sense.
-fn preferences(old: Option<&str>, page: &Path) -> Option<String> {
+fn preferences(browser: Browser, old: Option<&str>, page: &Path) -> Option<String> {
     let mut all: Value = match old.map(|t| t.trim_start_matches('\u{feff}').trim()).filter(|t| !t.is_empty()) {
         Some(text) => serde_json::from_str(text).ok()?,
         None => json!({}),
     };
-    let mut set = |part: &str, name: &str, value: Value| {
-        let part = all.as_object_mut()?.entry(part).or_insert_with(|| json!({}));
-        part.as_object_mut()?.insert(name.to_owned(), value);
-        Some(())
-    };
-    set("distribution", "import_bookmarks_from_file", json!(page.display().to_string()))?;
-    set("bookmark_bar", "show_on_all_tabs", json!(true))?;
+    let part = all.as_object_mut()?.entry("distribution").or_insert_with(|| json!({}));
+    part.as_object_mut()?.insert("import_bookmarks_from_file".to_owned(), json!(page.display().to_string()));
+    profiles::bar_on(browser, &mut all)?;
     serde_json::to_string_pretty(&all).ok()
 }
 
@@ -449,9 +596,9 @@ mod tests {
     #[test]
     fn keeps_what_came_with_the_browser() {
         let page = Path::new("C:\\Program Files\\ছবি\\b.html");
-        let read = |old: Option<&str>| preferences(old, page).map(|t| serde_json::from_str::<Value>(&t).unwrap());
+        let read = |old: Option<&str>| preferences(Browser::Chrome, old, page).map(|t| serde_json::from_str::<Value>(&t).unwrap());
         let fresh = read(None).unwrap();
-        assert_eq!(fresh, json!({"distribution": {"import_bookmarks_from_file": "C:\\Program Files\\ছবি\\b.html"}, "bookmark_bar": {"show_on_all_tabs": true}}));
+        assert_eq!(fresh, json!({"distribution": {"import_bookmarks_from_file": "C:\\Program Files\\ছবি\\b.html"}, "bookmark_bar": {"show_on_all_tabs": true, "visibility_state": 0}}));
         let merged = read(Some("\u{feff}{\"distribution\": {\"msi\": true}, \"variations_seed\": \"x\"}")).unwrap();
         assert_eq!((&merged["distribution"]["msi"], &merged["variations_seed"], &merged["bookmark_bar"]["show_on_all_tabs"]), (&json!(true), &json!("x"), &json!(true)));
         assert_eq!((read(Some("[1]")), read(Some("{\"distribution\": 1}")), read(Some("{broken"))), (None, None, None));
@@ -472,45 +619,82 @@ mod tests {
         assert_eq!(app("Browser", "", "ChromeStandaloneSetup64.exe"), Some(Browser::Chrome));
         assert_eq!(app("Firefox", "Mozilla Firefox (x64 en-US)", "x.exe"), Some(Browser::Firefox));
         assert_eq!(app("Web", "Brave", "x.exe"), Some(Browser::Brave));
+        assert_eq!((app("Microsoft Edge", "", "x.msi"), app("Vivaldi", "", "x.exe")), (Some(Browser::Edge), Some(Browser::Vivaldi)));
+        assert_eq!((app("Opera", "Opera Stable 115.0", "x.exe"), app("Gaming", "", "Opera_GX_115_Setup_x64.exe")), (Some(Browser::Opera), Some(Browser::OperaGx)));
+        assert_eq!(app("Microsoft Edge WebView2 Runtime", "", "x.exe"), None);
+        let listed = |key: &str| Browser::ALL.into_iter().find(|b| Listed { key: key.into(), name: String::new(), program: PathBuf::new() }.is(*b));
+        assert_eq!(["Microsoft Edge", "Google Chrome", "Brave", "OperaStable", "Opera GXStable", "Vivaldi.ABC", "Firefox-308046B0AF4A39CB"].map(listed), Browser::ALL.map(Some));
+        assert_eq!(["Google Chrome Beta", "IEXPLORE.EXE", "Waterfox-1", ""].map(listed), [None; 4]);
         assert_eq!((app("Chrome Remote Desktop Host", "", "chromeremotedesktophost.msi"), app("Chromecast setup", "", "x.exe"), app("7-Zip", "", "7z.exe")), (None, None, None));
     }
 
     #[cfg(feature = "dev")]
     #[test]
-    fn puts_them_beside_the_browser() {
+    fn puts_them_in_every_browser_without_any() {
         let pc = std::env::temp_dir().join(format!("pm installer bookmarks-{}", std::process::id()));
         let _ = fs::remove_dir_all(&pc);
-        let to = Places::pretend(&pc, "Software\\PM Installer Test none");
-        for browser in Browser::ALL {
-            assert!(!browser.used(&to));
-            put(browser, &sample(), &to).unwrap();
-            // Another run replaces them.
-            put(browser, &sample()[..1], &to).unwrap();
+        let (to, work) = (Places::pretend(&pc, "Software\\PM Installer Test none"), pc.join("work"));
+        let home = pc.join("Users\\Rahim\\AppData");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(pc.join("Users\\Default\\AppData")).unwrap();
+        // Edge is on every PC, the rest comes with the apps.
+        assert!(Browser::here(&[], &to).is_empty());
+        fs::create_dir_all(pc.join("Program Files\\Edge")).unwrap();
+        let app = |name: &str| App { name: name.into(), ..App::default() };
+        assert_eq!(Browser::here(&[app("Chrome"), app("7-Zip")], &to), [Browser::Edge, Browser::Chrome]);
+        assert_eq!(Browser::here(&["Brave", "Opera", "Opera GX", "Vivaldi", "Firefox"].map(app), &to), Browser::ALL);
+
+        // Nobody has opened any of them. Another run finds its own bookmarks and adds nothing.
+        for browser in [Browser::ALL, Browser::ALL].concat() {
+            assert!(put(browser, &sample(), &to, &work).unwrap(), "{browser:?}");
         }
         let read = |file: &str| fs::read_to_string(pc.join("Program Files").join(file)).unwrap();
         for browser in ["Chrome", "Brave"] {
             let settings: Value = serde_json::from_str(&read(&format!("{browser}\\initial_preferences"))).unwrap();
             let page = settings["distribution"]["import_bookmarks_from_file"].as_str().unwrap();
-            assert_eq!(read_file(&fs::read(page).unwrap()), sample()[..1]);
+            assert_eq!(read_file(&fs::read(page).unwrap()), sample());
         }
         assert!(read("Firefox\\distribution\\distribution.ini").contains("item.1.title=Google"));
+        for browser in [Browser::Edge, Browser::Opera, Browser::OperaGx, Browser::Vivaldi] {
+            assert_eq!(profiles::chromium_saved(&home.join(browser.facts()[3]).join("Default")).unwrap().len(), sample().len(), "{browser:?}");
+        }
+        assert_eq!(fs::read_dir(pc.join("Users\\Default\\AppData")).unwrap().count(), 0, "that's nobody's");
 
         // A manufacturer's own file stays, and so do settings nobody can read.
         fs::write(pc.join("Program Files\\Firefox\\distribution\\distribution.ini"), "[Global]\nid=maker\n").unwrap();
         fs::write(pc.join("Program Files\\Brave\\initial_preferences"), "{").unwrap();
         for browser in [Browser::Firefox, Browser::Brave] {
-            let t = put(browser, &sample(), &to).unwrap_err();
+            let t = put(browser, &sample(), &to, &work).unwrap_err();
             assert!(!t.why.is_empty() && t.fix.contains("bookmarks.html"), "{t:?}");
         }
         assert_eq!(read("Firefox\\distribution\\distribution.ini"), "[Global]\nid=maker\n");
+        fs::remove_file(pc.join("Program Files\\Firefox\\distribution\\distribution.ini")).unwrap();
 
-        for (browser, file) in [(Browser::Chrome, "Local\\Google\\Chrome\\User Data\\Local State"), (Browser::Firefox, "Roaming\\Mozilla\\Firefox\\profiles.ini")] {
-            let file = pc.join("Users\\Rahim\\AppData").join(file);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, "").unwrap();
-            assert!(browser.used(&to));
+        // Opened, with nothing saved yet.
+        let chrome = home.join(Browser::Chrome.facts()[3]).join("Default");
+        fs::create_dir_all(&chrome).unwrap();
+        fs::write(chrome.join("Preferences"), "{}").unwrap();
+        let firefox = home.join(Browser::Firefox.facts()[3]);
+        profiles::tests::make_firefox(&firefox.join("Profiles\\a.default"), &["https://support.mozilla.org/"]);
+        fs::write(firefox.join("profiles.ini"), "[Profile0]\nIsRelative=1\nPath=Profiles/a.default\n").unwrap();
+        for browser in [Browser::Chrome, Browser::Firefox] {
+            assert!(put(browser, &sample(), &to, &work).unwrap(), "{browser:?}");
         }
-        assert!(!Browser::Brave.used(&to));
+        assert_eq!(profiles::chromium_saved(&chrome).unwrap().len(), sample().len());
+        assert!(read("Firefox\\distribution\\distribution.ini").contains("item.1.title=Google"));
+
+        // Someone saved one of their own.
+        profiles::chromium_add(Browser::Chrome, &chrome, &[of("Mine", "https://mine.example/", "")]).unwrap();
+        fs::remove_dir_all(firefox.join("Profiles")).unwrap();
+        profiles::tests::make_firefox(&firefox.join("Profiles\\a.default"), &["https://mine.example/"]);
+        let before = fs::read(chrome.join("Bookmarks")).unwrap();
+        for browser in [Browser::Chrome, Browser::Firefox] {
+            assert!(!put(browser, &sample(), &to, &work).unwrap(), "{browser:?}");
+        }
+        assert_eq!(fs::read(chrome.join("Bookmarks")).unwrap(), before);
+        fs::write(chrome.join("Bookmarks"), "{").unwrap();
+        let t = put(Browser::Chrome, &sample(), &to, &work).unwrap_err();
+        assert!(t.what == "They couldn't be added to Chrome" && t.why.contains("Nothing was changed"), "{t:?}");
         fs::remove_dir_all(&pc).unwrap();
     }
 }

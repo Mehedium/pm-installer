@@ -109,8 +109,8 @@ pub struct Session {
     pub installed: Vec<App>,
     /// The ids of those it pinned.
     pinned: Vec<String>,
-    /// Browsers that were used before it came.
-    used: Option<Vec<Browser>>,
+    /// Browsers that were here before it came and only take bookmarks by hand.
+    others: Option<Vec<String>>,
 }
 
 /// What a run needs to know for its steps.
@@ -145,7 +145,7 @@ impl Extras {
     /// Before anything is installed.
     pub fn look(&self, places: &Places) {
         if !self.bookmarks.is_empty() {
-            self.session.lock().unwrap().used.get_or_insert_with(|| Browser::ALL.into_iter().filter(|b| b.used(places)).collect());
+            self.session.lock().unwrap().others.get_or_insert_with(|| bookmarks::others(places));
         }
     }
 
@@ -186,36 +186,53 @@ impl Extras {
         }
     }
 
+    /// Every browser on this PC gets them, whether this run brought it or not.
     fn bookmark(&self, step: Step, apps: &[App], folders: &Folders, places: &Places) -> Step {
-        let browsers: Vec<Browser> = Browser::ALL.into_iter().filter(|b| apps.iter().any(|a| Browser::of(a) == Some(*b))).collect();
-        if browsers.is_empty() {
-            return step.ended(How::Skipped, "No Chrome, Brave or Firefox in this run", None, false);
+        if apps.is_empty() {
+            return step.nothing_installed();
         }
-        let used = self.session.lock().unwrap().used.clone().unwrap_or_default();
         let file = folders.root.join(bookmarks::FILE);
-        let (mut done, mut skipped, mut failed) = (Vec::new(), None, None);
-        for browser in browsers {
-            let name = browser.name();
-            if browser.used(places) {
-                let what = if used.contains(&browser) { format!("{name} was used on this PC before") } else { format!("{name} was opened before they could be added") };
-                let why = "A browser only takes ready-made bookmarks the first time it's opened. Changing them after that could damage what someone saved.";
-                skipped = skipped.or(Some(Trouble::new(what, why, browser.by_hand()).path("File", &file)));
-                continue;
-            }
-            match bookmarks::put(browser, &self.bookmarks, places) {
-                Ok(()) => done.push(name),
-                Err(why) => failed = failed.or(Some(why.path("Bookmarks", &file))),
+        let (mut done, mut taken, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for browser in Browser::here(apps, places) {
+            match bookmarks::put(browser, &self.bookmarks, places, &folders.work) {
+                Ok(true) => done.push(browser.name()),
+                Ok(false) => taken.push(browser),
+                Err(why) => failed.push((browser.name(), why)),
             }
         }
-        let good = done.join(" and ");
-        if let Some(why) = failed {
-            return step.failed(why.fact("Added to", good));
+        if !failed.is_empty() {
+            let (_, first) = failed.remove(0);
+            let rest: Vec<&str> = failed.iter().map(|(name, _)| *name).collect();
+            return step.failed(first.path("Bookmarks", &file).fact("Added to", listed(&done)).fact("Also not added to", listed(&rest)));
         }
-        if let Some(why) = skipped {
-            return step.ended(How::Skipped, why.what.clone(), Some(why.fact("Added to", good)), true);
+        let before = self.session.lock().unwrap().others.clone().unwrap_or_default();
+        let others: Vec<String> = bookmarks::others(places).into_iter().filter(|name| !before.contains(name)).collect();
+
+        let mut said = Vec::new();
+        if !done.is_empty() {
+            said.push(format!("{} added to {}", self.bookmarks.len(), listed(&done)));
         }
-        let n = self.bookmarks.len();
-        step.ended(How::Done, format!("{n} for {good}, there when it's first opened"), None, false)
+        if !taken.is_empty() {
+            let names: Vec<&str> = taken.iter().map(|b| b.name()).collect();
+            said.push(format!("{} already {} {}", listed(&names), if names.len() == 1 { "has" } else { "have" }, if done.is_empty() { "bookmarks" } else { "some" }));
+        }
+        if !others.is_empty() {
+            said.push(format!("{} only {} them by hand", listed(&others), if others.len() == 1 { "takes" } else { "take" }));
+        }
+        if said.is_empty() {
+            return step.ended(How::Skipped, "There's no browser on this PC", None, false);
+        }
+        let by_hand = others.first().map(|name| bookmarks::by_hand_in(name)).or(taken.first().map(|b| b.by_hand()));
+        let trouble = by_hand.map(|how| Trouble::new("", "", how).path("Bookmarks", &file));
+        step.ended(if done.is_empty() { How::Skipped } else { How::Done }, said.join(". "), trouble, false)
+    }
+}
+
+fn listed(names: &[impl AsRef<str>]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.as_slice() {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => names.concat(),
     }
 }
 
@@ -254,25 +271,33 @@ mod tests {
         }
         extras.note(&[chrome.clone(), zip.clone()]);
         let all = [zip.clone(), chrome.clone()];
-        assert_eq!(go(Which::Bookmarks, &all).said, "1 for Chrome, there when it's first opened");
+        assert_eq!(go(Which::Bookmarks, &all).said, "1 added to Chrome");
         assert_eq!((go(Which::Shop, &all).how, places.used()), (How::Done, true));
         let pins = go(Which::Pins, &all);
         assert!(pins.how == How::Failed && pins.again && pins.said == "Chrome couldn't be pinned", "{pins:?}");
         crate::win::shortcuts(Path::new("C:\\Apps\\chrome.exe"), ("", 0), &[base.join("pc\\Start menu\\Chrome.lnk")]).unwrap();
         assert_eq!(go(Which::Pins, &all).said, "1 app pinned");
 
-        // It was opened in the meantime, by whoever set the PC up.
-        let data = base.join("pc\\Users\\R\\AppData\\Local\\Google\\Chrome\\User Data");
-        fs::create_dir_all(&data).unwrap();
-        fs::write(data.join("Local State"), "").unwrap();
-        let late = go(Which::Bookmarks, &all);
-        assert!(late.how == How::Skipped && late.again && late.said == "Chrome was opened before they could be added", "{late:?}");
-        let before = Extras { session: Arc::default(), ..extras.clone() };
-        before.look(&places);
-        assert_eq!(before.go(Step::new(Which::Bookmarks), &all, &folders, &places).said, "Chrome was used on this PC before");
+        // It was opened in the meantime, which is fine until someone saves a bookmark in it.
+        let profile = base.join("pc\\Users\\R\\AppData\\Local\\Google\\Chrome\\User Data\\Default");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("Preferences"), "{}").unwrap();
+        assert_eq!(go(Which::Bookmarks, &all).said, "1 added to Chrome");
+        let own = r#"{"roots": {"bookmark_bar": {"children": [{"type": "url", "url": "https://own.example/"}]}}}"#;
+        fs::write(profile.join("Bookmarks"), own).unwrap();
+        let taken = go(Which::Bookmarks, &all);
+        assert!(taken.how == How::Skipped && !taken.again && taken.said == "Chrome already has bookmarks", "{taken:?}");
+        // One that comes with Windows gets them in any run.
+        fs::create_dir_all(base.join("pc\\Program Files\\Edge")).unwrap();
+        let both = go(Which::Bookmarks, &[zip.clone()]);
+        assert!(both.how == How::Done && both.said == "1 added to Edge. Chrome already has some" && both.trouble.is_some_and(|t| t.fix.starts_with("In Chrome, ")));
+        fs::write(profile.join("Bookmarks"), "{").unwrap();
+        let odd = go(Which::Bookmarks, &all);
+        assert!(odd.how == How::Failed && odd.again && odd.said == "They couldn't be added to Chrome" && odd.trouble.is_some_and(|t| t.detail.contains("Added to: Edge")));
+        assert_eq!([&["A"][..], &["A", "B"], &["A", "B", "C"], &[]].map(listed), ["A", "A and B", "A, B and C", ""]);
 
         // However a step ends, the log doesn't count it as an install.
-        let steps = [pins, late, go(Which::Shop, &all), Step::new(Which::Pins).cancelled()];
+        let steps = [pins, taken, go(Which::Shop, &all), Step::new(Which::Pins).cancelled()];
         let text = steps.iter().flat_map(Step::log).collect::<Vec<_>>().join("\r\n");
         println!("{text}");
         assert_eq!(logs::count(&text), logs::Count::default());

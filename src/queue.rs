@@ -8,6 +8,7 @@ use crate::{
     pc::Pc,
     portable, shell,
     shop::Places,
+    startmenu,
     stats::{self, Facts},
     steps::{Extras, How, Step, Which},
     tasks,
@@ -38,6 +39,16 @@ impl Job {
         match self {
             Job::App(a) => &a.name,
             Job::Command(c) => &c.name,
+        }
+    }
+
+    /// What to sort a run by. Apps that need someone at their window come after the ones that
+    /// don't, so nothing waits for an answer that could have gone ahead. Commands run after all apps.
+    pub fn turn(&self) -> u8 {
+        match self {
+            Job::App(a) if a.quiet() => 0,
+            Job::App(_) => 1,
+            Job::Command(_) => 2,
         }
     }
 }
@@ -160,7 +171,8 @@ pub struct Setup {
 }
 
 impl Queue {
-    pub fn start(jobs: Vec<Job>, folders: Folders, setup: Setup, wake: impl Fn() + Send + Sync + 'static) -> Queue {
+    pub fn start(mut jobs: Vec<Job>, folders: Folders, setup: Setup, wake: impl Fn() + Send + Sync + 'static) -> Queue {
+        jobs.sort_by_key(Job::turn);
         let (limit, slowness, copy_speed) = (setup.pc.limit(), setup.pc.slowness(), setup.copy_speed);
         let expected = eta::before(&jobs, limit, slowness, copy_speed);
         let steps = setup.extras.plan(&jobs.iter().filter_map(|j| if let Job::App(a) = j { Some(a) } else { None }).collect::<Vec<_>>());
@@ -322,17 +334,21 @@ impl Shared {
             self.run_command(index, command);
         }
 
-        self.setup.extras.note(&self.installed());
+        let installed = self.installed();
+        // Pins need a shortcut too, so this comes before them.
+        let start = startmenu::complete(&installed, &self.setup.places);
+        self.setup.extras.note(&installed);
         let steps = self.run.lock().unwrap().steps.len();
         (0..steps).for_each(|step| self.step(step));
 
-        let _ = files::clear(&self.folders.work);
+        files::clear_work(&self.folders.work);
         // Goes if it's empty, because the portable apps in this run failed or were cancelled.
         let _ = fs::remove_dir(&self.setup.places.programs);
         let mut run = self.run.lock().unwrap();
         for item in &run.items {
             log.add(item);
         }
+        log.0.extend(start);
         log.0.extend(run.steps.iter().flat_map(Step::log));
         run.log = log.save(&self.folders, &format!("{pc} {date} {time}.txt"));
         run.log_elsewhere = run.log.as_ref().and_then(|file| file.parent()).filter(|dir| *dir != self.folders.logs()).map(Path::to_owned);
@@ -1007,7 +1023,7 @@ mod tests {
         assert_eq!(most_solo, 1, "installers that may use Windows Installer must run alone");
         assert!(run.log_elsewhere.is_none() && !folders.work.exists(), "copies are deleted");
         let steps: Vec<_> = run.steps.iter().map(|s| (s.which, s.how, s.said.as_str())).collect();
-        assert_eq!(steps, [(Which::Bookmarks, How::Skipped, "No Chrome, Brave or Firefox in this run"), (Which::Shop, How::Done, "Left on this PC"), (Which::Pins, How::Failed, "Zipped couldn't be pinned")]);
+        assert_eq!(steps, [(Which::Bookmarks, How::Skipped, "There's no browser on this PC"), (Which::Shop, How::Done, "Left on this PC"), (Which::Pins, How::Failed, "Zipped couldn't be pinned")]);
         assert!(pretend_pc(&root, &key).used(), "the shop's card is left behind");
         let taskbar = fs::read_to_string(root.join("this pc\\taskbar.txt")).unwrap();
         assert!(taskbar.contains("Carried.lnk") && !taskbar.contains("MSEdge"), "{taskbar}");
@@ -1023,6 +1039,7 @@ mod tests {
         println!("{}", read());
         let count = crate::logs::count(&read());
         assert_eq!((count.ok, count.failed, count.unsure), (9, 8, 1), "the steps don't count");
+        assert!(read().contains("\r\nStart menu: No program found for: Alpha One, Beta, ") && !read().contains("found for: Carried"));
 
         // Only that step runs again, and the installs stay as they were.
         crate::win::shortcuts(Path::new("C:\\Apps\\Zipped\\zipped.exe"), ("", 0), &[root.join("this pc\\Start menu\\Zipped.lnk")]).unwrap();
@@ -1052,6 +1069,15 @@ mod tests {
 
     fn pretend_pc(root: &Path, key: &str) -> Places {
         Places::pretend(&root.join("this pc"), &format!("{key} shop"))
+    }
+
+    #[test]
+    fn apps_with_a_window_come_last() {
+        let app = |name: &str, silent: bool, portable: bool| Job::App(App { name: name.into(), silent, portable, ..App::default() });
+        let command = Job::Command(Command { id: "c".into(), name: "Command".into(), script: String::new(), presets: vec![], sha256: String::new(), usual: 0 });
+        let mut jobs = vec![app("Window 1", false, false), app("Silent 1", true, false), command, app("Window 2", false, false), app("Portable", false, true), app("Silent 2", true, false)];
+        jobs.sort_by_key(Job::turn);
+        assert_eq!(jobs.iter().map(Job::name).collect::<Vec<_>>(), ["Silent 1", "Portable", "Silent 2", "Window 1", "Window 2", "Command"]);
     }
 
     #[test]

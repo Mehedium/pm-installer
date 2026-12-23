@@ -31,7 +31,10 @@ impl App {
     }
 
     pub(super) fn open_bookmarks(&mut self) {
-        self.edit_bookmarks = Some(EditBookmarks { rows: self.book.bookmarks.clone(), on: !self.book.settings.no_bookmarks, fresh: None });
+        // One that was left for another page still has what was typed.
+        if !self.unsaved_bookmarks() {
+            self.edit_bookmarks = Some(EditBookmarks { rows: self.book.bookmarks.clone(), on: !self.book.settings.no_bookmarks, fresh: None });
+        }
         self.go(View::Bookmarks);
     }
 
@@ -81,9 +84,9 @@ impl App {
 
     pub(super) fn bookmarks_page(&mut self, ui: &mut Ui, area: Area) {
         let Some(edit) = &mut self.edit_bookmarks else { return self.go(View::Maintenance) };
-        heading(ui, area, "Bookmarks");
+        let back = heading(ui, area, "Bookmarks");
         let (l, r) = (area.left, area.right);
-        const ON: &str = "Add them to a newly installed Chrome, Brave or Firefox";
+        const ON: &str = "Add them to every browser that has none";
         let bar = Rect::from_min_max(pos2(l, TOP), pos2(r, TOP + 48.0));
         kit::tile(ui, bar, 0.0);
         line(ui, pos2(l + PAD, bar.center().y), Align2::LEFT_CENTER, ON, body(14.0), TEXT, r - l - 2.0 * PAD - 56.0);
@@ -136,10 +139,10 @@ impl App {
             ui.memory_mut(|m| m.stop_text_input());
             edit.rows.remove(i);
         }
-        let clicked = kit::spread(ui, l, r, area.foot, &[("Cancel", Look::Glass, true), ("Import", Look::Glass, true), ("Add", Look::Glass, true), ("Save", Look::Primary, true)]);
-        if clicked[1] {
+        let clicked = kit::spread(ui, l, r, area.foot, &[("Import", Look::Glass, true), ("Add", Look::Glass, true), ("Cancel", Look::Glass, true), ("Save", Look::Primary, true)]);
+        if clicked[0] {
             self.asks.push(Ask::Bookmarks);
-        } else if clicked[2] {
+        } else if clicked[1] {
             edit.rows.push(Bookmark::default());
             edit.fresh = Some(edit.rows.len() - 1);
         } else if clicked[3] {
@@ -147,7 +150,7 @@ impl App {
                 self.edit_bookmarks = None;
                 self.go(View::Maintenance);
             }
-        } else if clicked[0] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+        } else if back || clicked[2] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.edit_bookmarks = None;
             self.go(View::Maintenance);
         }

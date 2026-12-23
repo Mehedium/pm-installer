@@ -29,9 +29,10 @@ One folder, copied anywhere, on any drive letter.
 3. Presets such as Home and Office tick a set of apps. One button above the list ticks or unticks all of it.
 4. Silent switches are filled in for installer types the app recognises. Anything else opens its own window.
 5. By default an app is copied to the PC first, then installed. Any app can be set to install straight from the drive. The app also does that by itself when disk space is low.
-6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed.
+6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed. Those show their size like the others.
 
 7. A small globe marks an app with a download link, a small drive one that was only added from a file.
+8. An app can have a license number, behind a switch. It can be copied from the edit page and from the app's row in a run, also after the install. The app itself never writes it to a log.
 
 ## Ready-made apps
 
@@ -39,7 +40,7 @@ One folder, copied anywhere, on any drive letter.
 2. The list is `starter/apps.toml` in the GitHub project. The exe has a copy that's shown at once and used when there's no internet.
 3. One that fails stays ticked and says why. The others are added all the same.
 4. An app that's on the user's list already can't be added twice. Several apps for the same job are fine, and nothing is said about it.
-5. AnyDesk is installed with a desktop shortcut only and doesn't start with Windows.
+5. AnyDesk is installed with a shortcut on the desktop and in the Start menu, and doesn't start with Windows.
 
 ## Zips
 
@@ -60,7 +61,15 @@ One folder, copied anywhere, on any drive letter.
 7. GitHub answers 60 questions an hour for each internet connection. After that its web page is read instead.
 8. Only encrypted addresses are used, also after a redirect.
 9. One page under Maintenance updates every app that has a link. One that fails doesn't stop the others.
-10. While that's going on nothing can be installed or edited.
+10. The page can be left while that's going on. Apps can be edited meanwhile, and an update doesn't undo what was changed.
+
+## While something is going on
+
+1. Installs, downloads, an app being saved and the file check go on without their page. No page keeps anyone waiting.
+2. Every other page then has one line at the bottom with what it is and how far. A click opens its page, and the arrow there leads back to where the user was.
+3. One thing at a time. Whatever would start another one, or delete an app, says what to wait for instead. Only an install can start during a file check, because the check only reads.
+4. When it ends, someone on another page stays there. A result that needs a look stays in that line until it's opened.
+5. A page that was left with something unsaved on it stays in that line too, and keeps what was typed. A new app that was downloaded but not saved yet outlasts a run.
 
 ## Long lists
 
@@ -76,12 +85,17 @@ One folder, copied anywhere, on any drive letter.
 3. All of it is in the log. None of it changes how an install is counted.
 4. A run with only commands and a test install do none of it.
 5. Cancel all skips the steps that haven't started.
+6. An installed app without a shortcut in the Start menu gets one before the pins, also in a test install: the one from the desktop, or one to its program if it's clear which that is. The log says which got one and which didn't.
 
 ## Bookmarks
 
 1. One list of names, addresses and folders for every customer, kept on the drive. It can be typed or imported from a file that a browser exported. One switch turns it off.
-2. Chrome, Brave and Firefox get it when they were installed in that run, with the bookmark bar on. They're normal bookmarks: the browser imports them itself on its very first start.
-3. A browser that was used on the PC before, by any of its users, is left alone, with the reason and how to import the list by hand. Existing profiles are never changed.
+2. After a run that installed something, every browser on the PC gets it, with the bookmark bar on: Edge, Chrome, Brave, Opera, Opera GX, Vivaldi and Firefox, whether it was there before or came with the run. They're normal bookmarks.
+3. A profile in which someone saved a bookmark is left alone, and the row says so and how to import the list by hand. Bookmarks that a browser came with don't count. If a profile can't be read, nothing in it is changed.
+   - A browser that was opened but has no bookmarks still gets them. What Firefox's own installer and updater leave behind doesn't count as opened.
+   - An open window is never closed. The row asks to close it and try again. A browser that only runs in the background is ended.
+   - Any other browser that came with the run is named, with how to do it by hand.
+   - Newer browsers keep a second, encrypted copy. If there's more in it than in the plain one, the profile counts as one that can't be read. Otherwise it's kept under the name of the browser's spare copy, never deleted.
 4. Settings that a browser came with stay. If they can't be read, nothing is written.
 
 ## Taskbar pins
@@ -95,6 +109,7 @@ One folder, copied anywhere, on any drive letter.
 ## Install queue
 
 1. Inno Setup and NSIS installers, which are known to be safe together, run side by side. MSI, installers that may contain an MSI, and installers that open a window run one at a time.
+   - Those that open a window come after all the silent ones, in the order of the list. Commands and the steps after the installs wait for them.
 2. At most 1 install at a time with 4 GB RAM, a hard disk or eMMC storage, 2 with 8 GB, 4 above that.
 3. If Windows reports another install running (1618), wait and retry.
 4. Success needs a good exit code and the app showing up in Windows' list of installed apps. When that can't be checked, the result says so.
@@ -175,7 +190,8 @@ One dark theme on every screen, built on the Rust APP Playbook.
 
 - Content uses the whole width of the window. Wider windows get more columns.
 - The still halftone artwork lies behind it, the same on the left and right, and dim in the middle.
-- Buttons are translucent glass. In a row they're all the same width, and the one that goes ahead is always on the right.
+- Buttons are translucent glass. In a row they're all the same width, and the one that goes ahead is always on the right. Cancel is directly left of it, and Delete is at the far left.
+- Every page behind the three main ones has a round arrow at the top left that goes back. Escape does the same.
 - Nothing is said twice on one screen.
 - Accent `#47C6FF`, text `#E8F6FC`, controls are white at low opacity, font Inter.
 - Running installs show a moving row of halftone dots.

@@ -4,9 +4,13 @@
 
 use crate::{
     book::{App, new_id},
-    net, source,
+    files, net, source,
 };
 use serde::Deserialize;
+use std::{
+    fs::{self, File},
+    path::Path,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -42,6 +46,24 @@ const ICONS: [(&str, &[u8]); 11] = [
     ("sumatrapdf", include_bytes!("../starter/icons/sumatrapdf.ico")),
     ("vlc-media-player", include_bytes!("../starter/icons/vlc-media-player.ico")),
 ];
+
+/// Size and SHA-256 of the Firefox logo in 0.6.0. It was the one of Firefox's installer, in a dark
+/// box that can hardly be seen in this app.
+const BOXED: (u64, &str) = (33199, "a288764434731a32c9e1224f3047045a93aa30fea96e9688df58fed9f4a38340");
+
+/// Gives an app that was added with that logo the right one.
+pub fn renew(ico: &Path) {
+    if let Some((_, logo)) = ICONS.iter().find(|(id, _)| *id == "firefox") {
+        swap(ico, BOXED, logo);
+    }
+}
+
+/// Replaces a file, but only if it's exactly the one that's meant.
+fn swap(file: &Path, (size, sha256): (u64, &str), new: &[u8]) {
+    if fs::metadata(file).is_ok_and(|m| m.len() == size) && File::open(file).and_then(|f| files::hash(f, None, &mut |_| true)).is_ok_and(|(hash, _)| hash == sha256) {
+        let _ = fs::write(file, new);
+    }
+}
 
 /// The folder on GitHub with the list and its icons. A development build has its own.
 fn home() -> String {
@@ -118,7 +140,20 @@ mod tests {
             assert!(ICONS.iter().any(|(id, data)| *id == starter.id() && data.starts_with(&[0, 0, 1, 0])), "no icon for {}", starter.name);
         }
         let anydesk = list.iter().find(|s| s.name == "AnyDesk").unwrap();
-        assert!(anydesk.args.contains("--create-desktop-icon") && !anydesk.args.contains("start-with-win") && !anydesk.args.contains("create-shortcuts"));
+        assert!(anydesk.args.contains("--create-desktop-icon") && anydesk.args.contains("--create-shortcuts") && !anydesk.args.contains("start-with-win"));
+    }
+
+    #[test]
+    fn only_the_old_logo_is_replaced() {
+        let file = std::env::temp_dir().join(format!("pm installer logo-{}.ico", std::process::id()));
+        let old = files::hash_text("old");
+        for (is, becomes) in [("old", "new one"), ("own", "own"), ("another", "another")] {
+            fs::write(&file, is).unwrap();
+            swap(&file, (3, old.as_str()), b"new one");
+            assert_eq!(fs::read_to_string(&file).unwrap(), becomes);
+        }
+        let _ = fs::remove_file(&file);
+        assert!(ICONS.iter().all(|(_, logo)| logo.len() as u64 != BOXED.0));
     }
 
     #[test]

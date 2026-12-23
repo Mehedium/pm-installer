@@ -14,12 +14,13 @@ link = "https://github.com/ip7z/7zip"
 file = "7z2606-x64.exe"
 args = "/S"
 
-# Desktop shortcut only. "--start-with-win" and "--create-shortcuts" are left out on purpose.
+# "--create-shortcuts" is the one in the Start menu, without which Windows' search doesn't find it.
+# "--start-with-win" is left out on purpose.
 [[app]]
 name = "AnyDesk"
 link = "https://download.anydesk.com/AnyDesk.exe"
 file = "AnyDesk.exe"
-args = '--install "C:\Program Files (x86)\AnyDesk" --create-desktop-icon --silent'
+args = '--install "C:\Program Files (x86)\AnyDesk" --create-shortcuts --create-desktop-icon --silent'
 
 [[app]]
 name = "Everything"

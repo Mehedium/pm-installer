@@ -1,6 +1,6 @@
 //! `apps.toml`: the list of apps and commands, and the folders beside the exe.
 
-use crate::{files, installer::Kind, shop::Shop, trouble::Trouble};
+use crate::{bookmarks::Bookmark, files, installer::Kind, shop::Shop, trouble::Trouble};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -17,6 +17,8 @@ pub struct Book {
     pub apps: Vec<App>,
     #[serde(rename = "command")]
     pub commands: Vec<Command>,
+    #[serde(rename = "bookmark", skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<Bookmark>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -29,6 +31,12 @@ pub struct Settings {
     /// How fast this drive was last time, in megabytes a second. 0 until it's known.
     #[serde(skip_serializing_if = "is_zero")]
     pub drive_speed: u32,
+    /// Windows Defender scans the installer folders during installs too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scan: bool,
+    /// The bookmarks are filled in, but no browser gets them for now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_bookmarks: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -58,6 +66,9 @@ pub struct App {
     pub from_drive: bool,
     #[serde(default)]
     pub presets: Vec<String>,
+    /// It gets a place on the taskbar once it's installed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pin: bool,
     /// The name Windows lists it under once installed.
     #[serde(default)]
     pub listed_as: String,
@@ -257,7 +268,7 @@ mod tests {
     fn sample() -> Book {
         let script = "Write-Output 'hi'\nexit 3\n".to_owned();
         Book {
-            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true, drive_speed: 31 },
+            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true, drive_speed: 31, scan: true, no_bookmarks: true },
             shop: Shop { name: "The \"shop\"".into(), phone: "01700-000000".into(), ..Shop::default() },
             apps: vec![App {
                 id: "7-zip".into(),
@@ -269,11 +280,13 @@ mod tests {
                 from_drive: false,
                 presets: vec!["Home".into()],
                 listed_as: "7-Zip 24.08 (x64)".into(),
+                pin: true,
                 usual: 7,
                 files: vec![files::Record { path: "7z.exe".into(), size: 5, sha256: "00".into() }],
                 ..App::default()
             }],
             commands: vec![Command { id: "x".into(), name: "X".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 }],
+            bookmarks: vec![Bookmark { name: "Banks & \"more\"".into(), address: "https://example.com/?a=1&b=2".into(), folder: "Money/Banks".into() }],
         }
     }
 

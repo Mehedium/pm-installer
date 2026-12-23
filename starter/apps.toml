@@ -1,0 +1,81 @@
+# The ready-made apps behind "Add app". PM Installer reads this file from GitHub, and uses the copy
+# inside itself when there's no internet, so a change here reaches everyone without a new version.
+#
+# name       what the app is called. Its icon is icons\<name in small letters, with dashes>.ico
+# link       a GitHub project, a link that always gives the newest installer, or the official web
+#            page that links to it
+# file       a file name from there. The one that looks like it, apart from the version, is taken
+# args       silent switches. Without them, the ones that fit the type of installer are filled in
+# listed_as  the name in Windows' list of apps, if it isn't the app's own
+
+[[app]]
+name = "7-Zip"
+link = "https://github.com/ip7z/7zip"
+file = "7z2606-x64.exe"
+args = "/S"
+
+# Desktop shortcut only. "--start-with-win" and "--create-shortcuts" are left out on purpose.
+[[app]]
+name = "AnyDesk"
+link = "https://download.anydesk.com/AnyDesk.exe"
+file = "AnyDesk.exe"
+args = '--install "C:\Program Files (x86)\AnyDesk" --create-desktop-icon --silent'
+
+[[app]]
+name = "Everything"
+link = "https://www.voidtools.com/downloads/"
+file = "Everything-1.4.1.1032.x64-Setup.exe"
+args = "/S"
+
+# It pins itself to the taskbar unless it's told not to. Whether it gets pinned is up to the app's
+# own switch in PM Installer.
+[[app]]
+name = "Firefox"
+link = "https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US"
+file = "Firefox Setup 162.0.2.exe"
+args = "/S /TaskbarShortcut=false"
+listed_as = "Mozilla Firefox"
+
+[[app]]
+name = "PdfCraft"
+link = "https://github.com/storytold/pdfcraft"
+file = "pdfcraft-0.23.2-windows-x64.msi"
+args = "/qn /norestart ALLUSERS=1"
+
+[[app]]
+name = "PotPlayer"
+link = "https://t1.daumcdn.net/potplayer/PotPlayer/Version/Latest/PotPlayerSetup64.exe"
+file = "PotPlayerSetup64.exe"
+args = "/S"
+listed_as = "PotPlayer-64 bit"
+
+[[app]]
+name = "Prism Download Manager"
+link = "https://github.com/FortoGraphy/prism-download-manager"
+file = "Prism_1.4.3_x64-setup.exe"
+args = "/S"
+listed_as = "Prism"
+
+[[app]]
+name = "qBittorrent"
+link = "https://github.com/qbittorrent/qBittorrent"
+file = "qbittorrent_5.3.1_x64_setup.exe"
+args = "/S"
+
+[[app]]
+name = "Steam"
+link = "https://cdn.fastly.steamstatic.com/client/installer/SteamSetup.exe"
+file = "SteamSetup.exe"
+args = "/S"
+
+[[app]]
+name = "SumatraPDF"
+link = "https://www.sumatrapdfreader.org/download-free-pdf-viewer"
+file = "SumatraPDF-3.6.1-64-install.exe"
+args = "-install -s -all-users"
+
+[[app]]
+name = "VLC media player"
+link = "https://download.videolan.org/pub/videolan/vlc/last/win64/"
+file = "vlc-3.0.24-win64.exe"
+args = "/S"

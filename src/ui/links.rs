@@ -5,6 +5,7 @@ use super::{
     App, Area, Dialog, Msg, View,
     kit::{self, DANGER, DIM, Look, TEXT, body, line},
     pages::{PAD, Part, TOP, grid, heading, plural, scroll},
+    starters::Shelf,
 };
 use crate::{
     book,
@@ -33,6 +34,8 @@ pub(super) enum Fetch {
     Got(Got),
     Same(book::App),
     New(book::App),
+    /// A ready-made app that's on the drive now.
+    Added(book::App),
     Failed(Trouble),
 }
 
@@ -60,7 +63,7 @@ impl Updates {
 }
 
 /// Passes on how far it is ten times a second, and whether to go on.
-fn teller<'a>(send: &'a dyn Fn(Msg), stop: &'a Arc<AtomicBool>, id: &'a str) -> impl FnMut(Step) -> bool + 'a {
+pub(super) fn teller<'a>(send: &'a dyn Fn(Msg), stop: &'a Arc<AtomicBool>, id: &'a str) -> impl FnMut(Step) -> bool + 'a {
     let mut last = None;
     move |step| {
         let kind = std::mem::discriminant(&step);
@@ -156,6 +159,12 @@ impl App {
         {
             self.put(app.clone());
         }
+        if let Fetch::Added(app) = &what {
+            self.put(app.clone());
+        }
+        if self.shelf.as_ref().is_some_and(|s| Arc::ptr_eq(&s.stop, &token)) {
+            return self.starter_fetched(&id, what);
+        }
         let stopped = token.load(Ordering::Relaxed);
         if let Some(edit) = self.edit_app.as_mut().filter(|e| Arc::ptr_eq(&e.stop, &token)) {
             edit.step = None;
@@ -183,6 +192,7 @@ impl App {
                     self.list_programs();
                     self.say(said);
                 }
+                Fetch::Added(_) => {}
                 Fetch::Failed(_) if stopped => edit.stop = Arc::default(),
                 Fetch::Failed(why) => self.complain(why),
             }
@@ -195,7 +205,7 @@ impl App {
         }
         row.1 = match what {
             Fetch::Step(step) => Row::Going(step),
-            Fetch::New(_) => Row::New,
+            Fetch::New(_) | Fetch::Added(_) => Row::New,
             Fetch::Same(_) | Fetch::Got(_) => Row::Same,
             Fetch::Failed(_) if stopped => Row::Idle,
             Fetch::Failed(why) => Row::Failed(why),
@@ -235,13 +245,13 @@ impl App {
 
     /// Something is being downloaded or put on the drive.
     pub(super) fn fetching(&self) -> bool {
-        self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy)
+        self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy) || self.shelf.as_ref().is_some_and(Shelf::busy)
     }
 
     /// Before the app closes: an installer that's being swapped in right now has to end up in the
     /// list as well, and a download has to take its files with it.
     pub(super) fn wind_down(&mut self) {
-        let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop)];
+        let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop), self.shelf.as_ref().map(|s| &s.stop)];
         stops.into_iter().flatten().for_each(|stop| stop.store(true, Ordering::Relaxed));
         let begun = Instant::now();
         while self.fetching() && begun.elapsed() < Duration::from_secs(3) {
@@ -392,7 +402,7 @@ impl App {
 }
 
 /// A tile's name, and what there is to say about it.
-fn two_lines(ui: &Ui, tile: Rect, left: f32, right: f32, name: &str, about: &str, ink: egui::Color32) {
+pub(super) fn two_lines(ui: &Ui, tile: Rect, left: f32, right: f32, name: &str, about: &str, ink: egui::Color32) {
     let (mid, wide) = (tile.center().y, right - left);
     line(ui, pos2(left, if about.is_empty() { mid } else { mid - 10.0 }), Align2::LEFT_CENTER, name, body(15.0), TEXT, wide);
     line(ui, pos2(left, mid + 11.0), Align2::LEFT_CENTER, about, body(13.0), ink, wide);

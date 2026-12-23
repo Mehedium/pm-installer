@@ -141,6 +141,8 @@ pub struct Places {
     /// The registry keys are the whole PC's, not one user's.
     pub machine: bool,
     key: String,
+    /// The folder that stands in for this PC, in a development build.
+    pub pretend: Option<PathBuf>,
 }
 
 impl Places {
@@ -164,6 +166,7 @@ impl Places {
                 list: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall".into(),
                 machine: true,
                 key: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OEMInformation".into(),
+                pretend: None,
             }
         }
     }
@@ -171,12 +174,24 @@ impl Places {
     #[cfg(feature = "dev")]
     pub fn pretend(pc: &Path, key: &str) -> Places {
         let list = std::env::var("PM_INSTALLER_UNINSTALL_KEY").unwrap_or_else(|_| format!("{key}\\list"));
-        Places { folder: pc.join("Shop details"), shortcuts: [pc.join("Desktop"), pc.join("Start menu")], programs: pc.join("Portable apps"), removers: pc.join("Program Files\\Portable apps"), list, machine: false, key: key.into() }
+        Places { folder: pc.join("Shop details"), shortcuts: [pc.join("Desktop"), pc.join("Start menu")], programs: pc.join("Portable apps"), removers: pc.join("Program Files\\Portable apps"), list, machine: false, key: key.into(), pretend: Some(pc.to_owned()) }
     }
 
     /// Where the shortcuts called `name` go.
     pub fn links(&self, name: &str) -> Vec<PathBuf> {
         self.shortcuts.iter().map(|dir| dir.join(format!("{name}.lnk"))).collect()
+    }
+
+    /// Folders that programs put shortcuts to themselves in, the Start menu first, and whether to
+    /// look in the folders inside too.
+    pub fn link_folders(&self) -> Vec<(PathBuf, bool)> {
+        let [desktop, start] = self.shortcuts.clone();
+        if self.pretend.is_some() {
+            return vec![(start, true), (desktop, false)];
+        }
+        let own = |name: &str, rest: &str| std::env::var_os(name).map(|dir| PathBuf::from(dir).join(rest));
+        let all = [(Some(start), true), (own("APPDATA", "Microsoft\\Windows\\Start Menu\\Programs"), true), (Some(desktop), false), (own("USERPROFILE", "Desktop"), false)];
+        all.into_iter().filter_map(|(dir, inside)| Some((dir?, inside))).collect()
     }
 
     pub fn card(&self) -> PathBuf {

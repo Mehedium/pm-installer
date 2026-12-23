@@ -12,7 +12,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
-    Security::SECURITY_ATTRIBUTES,
+    Security::{EqualSid, GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser},
     Storage::FileSystem::*,
     System::{
         Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
@@ -26,7 +26,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{DefSubclassProc, SetWindowSubclass},
-        WindowsAndMessaging::{SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
+        WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
     },
 };
 use windows_sys::core::GUID;
@@ -196,57 +196,169 @@ pub fn shortcuts(target: &Path, icon: (&str, i32), links: &[PathBuf]) -> Result<
     })
 }
 
-/// Straight from Windows, since its scripting can't do this for names in every alphabet.
-fn shortcut(target: &Path, icon: (&str, i32), link: &Path) -> io::Result<()> {
-    const SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
-    const AS_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
-    const AS_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
-    type Ask = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
-    type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
-    type SetTextAndNumber = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+/// Windows' own objects, for what it has no plain function for.
+pub mod com {
+    use super::*;
 
-    /// One of Windows' objects. It starts with a pointer to the list of its functions.
-    struct Object(*mut c_void);
+    /// One of them. It starts with a pointer to the list of its functions.
+    pub struct Object(pub *mut c_void);
+
+    type Ask = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+
     impl Object {
+        /// A new one of this class, seen as this kind. Only while a [`Use`] is around.
+        pub fn new(class: &GUID, kind: &GUID) -> io::Result<Object> {
+            let mut made = ptr::null_mut();
+            ok(unsafe { CoCreateInstance(class, ptr::null_mut(), CLSCTX_INPROC_SERVER, kind, &mut made) })?;
+            Ok(Object(made))
+        }
+
+        /// The same object, seen as another kind.
+        pub fn seen_as(&self, kind: &GUID) -> io::Result<Object> {
+            let mut made = ptr::null_mut();
+            ok(unsafe { self.at::<Ask>(0)(self.0, kind, &mut made) })?;
+            Ok(Object(made))
+        }
+
         /// `F` has to be the type of the function at this place.
-        unsafe fn at<F: Copy>(&self, place: usize) -> F {
+        pub unsafe fn at<F: Copy>(&self, place: usize) -> F {
             unsafe { (*self.0.cast::<*const F>()).add(place).read() }
         }
     }
+
     impl Drop for Object {
         fn drop(&mut self) {
             unsafe { self.at::<unsafe extern "system" fn(*mut c_void) -> u32>(2)(self.0) };
         }
     }
-    struct Com(bool);
-    impl Drop for Com {
+
+    /// Has to outlive the objects.
+    pub struct Use(bool);
+
+    impl Use {
+        pub fn start() -> Use {
+            Use(unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
+        }
+    }
+
+    impl Drop for Use {
         fn drop(&mut self) {
             if self.0 {
                 unsafe { CoUninitialize() };
             }
         }
     }
-    let ok = |result: i32| match result as u32 {
-        0..0x8000_0000 => Ok(()),
-        // A plain Windows error in another coat.
-        code if code >> 16 == 0x8007 => Err(io::Error::from_raw_os_error((code & 0xffff) as i32)),
-        _ => Err(io::Error::from_raw_os_error(result)),
-    };
-    let (file, target_w, folder) = (wide(link), wide(target), wide(target.parent().unwrap_or(target)));
-    unsafe {
-        // Dropped last, after the objects.
-        let _com = Com(CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0);
-        let mut made = ptr::null_mut();
-        ok(CoCreateInstance(&SHELL_LINK, ptr::null_mut(), CLSCTX_INPROC_SERVER, &AS_LINK, &mut made))?;
-        let shell_link = Object(made);
-        ok(shell_link.at::<SetText>(20)(shell_link.0, target_w.as_ptr()))?;
-        ok(shell_link.at::<SetText>(9)(shell_link.0, folder.as_ptr()))?;
-        ok(shell_link.at::<SetTextAndNumber>(17)(shell_link.0, wide(icon.0).as_ptr(), icon.1))?;
-        let mut made = ptr::null_mut();
-        ok(shell_link.at::<Ask>(0)(shell_link.0, &AS_FILE, &mut made))?;
-        let on_disk = Object(made);
-        ok(on_disk.at::<SetTextAndNumber>(6)(on_disk.0, file.as_ptr(), 1))
+
+    pub fn ok(result: i32) -> io::Result<()> {
+        match result as u32 {
+            0..0x8000_0000 => Ok(()),
+            // A plain Windows error in another coat.
+            code if code >> 16 == 0x8007 => Err(io::Error::from_raw_os_error((code & 0xffff) as i32)),
+            _ => Err(io::Error::from_raw_os_error(result)),
+        }
     }
+}
+
+const SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+const AS_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const AS_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+type SetTextAndNumber = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+
+/// Straight from Windows, since its scripting can't do this for names in every alphabet.
+fn shortcut(target: &Path, icon: (&str, i32), link: &Path) -> io::Result<()> {
+    type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+    let (file, target_w, folder) = (wide(link), wide(target), wide(target.parent().unwrap_or(target)));
+    let _com = com::Use::start();
+    let made = com::Object::new(&SHELL_LINK, &AS_LINK)?;
+    unsafe {
+        com::ok(made.at::<SetText>(20)(made.0, target_w.as_ptr()))?;
+        com::ok(made.at::<SetText>(9)(made.0, folder.as_ptr()))?;
+        com::ok(made.at::<SetTextAndNumber>(17)(made.0, wide(icon.0).as_ptr(), icon.1))?;
+        let on_disk = made.seen_as(&AS_FILE)?;
+        com::ok(on_disk.at::<SetTextAndNumber>(6)(on_disk.0, file.as_ptr(), 1))
+    }
+}
+
+/// What a shortcut opens, whether that's still there or not.
+pub fn shortcut_target(link: &Path) -> Option<PathBuf> {
+    type GetPath = unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32;
+    let _com = com::Use::start();
+    let made = com::Object::new(&SHELL_LINK, &AS_LINK).ok()?;
+    let mut path = [0u16; 1024];
+    unsafe {
+        let on_disk = made.seen_as(&AS_FILE).ok()?;
+        com::ok(on_disk.at::<SetTextAndNumber>(5)(on_disk.0, wide(link).as_ptr(), 0)).ok()?;
+        com::ok(made.at::<GetPath>(3)(made.0, path.as_mut_ptr(), path.len() as i32, ptr::null_mut(), 0)).ok()?;
+    }
+    let path = String::from_utf16_lossy(&path[..path.iter().position(|c| *c == 0)?]);
+    (!path.is_empty()).then(|| path.into())
+}
+
+/// The program behind the desktop and the taskbar, or 0 while there's none.
+pub fn shell_program() -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
+    pid
+}
+
+/// Whether the desktop belongs to the account this program runs as. On a PC with an ordinary user,
+/// an administrator's name and password in Windows' question make it run as someone else.
+pub fn desktop_is_mine() -> bool {
+    unsafe fn user(process: HANDLE) -> Option<Vec<u64>> {
+        unsafe {
+            let mut token = ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            // Numbers this large keep what's in it where Windows expects it.
+            let (mut data, mut len) = (vec![0u64; 64], 0);
+            let good = GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), size_of_val(&data[..]) as u32, &mut len) != 0;
+            CloseHandle(token);
+            good.then_some(data)
+        }
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_program());
+        if process.is_null() {
+            return true;
+        }
+        let both = (user(process), user(GetCurrentProcess()));
+        CloseHandle(process);
+        let (Some(theirs), Some(mine)) = both else { return true };
+        let sid = |data: &[u64]| (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        EqualSid(sid(&theirs), sid(&mine)) != 0
+    }
+}
+
+/// Ends the program behind the taskbar. Windows starts it again by itself, and it reads its
+/// settings anew.
+pub fn restart_shell() -> io::Result<()> {
+    let old = shell_program();
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, old);
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let ended = TerminateProcess(process, 1) != 0;
+        let error = io::Error::last_os_error();
+        WaitForSingleObject(process, 5_000);
+        CloseHandle(process);
+        if !ended {
+            return Err(error);
+        }
+    }
+    let since = std::time::Instant::now();
+    let mut helped = false;
+    while [0, old].contains(&shell_program()) {
+        if since.elapsed().as_secs() >= 5 && !std::mem::replace(&mut helped, true) {
+            let _ = std::process::Command::new("explorer.exe").spawn();
+        }
+        if since.elapsed().as_secs() >= 20 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "The desktop didn't come back within 20 seconds"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// The part of a window's screen that the taskbar leaves free: left, top, right and bottom.
@@ -296,14 +408,17 @@ pub fn now() -> (String, String) {
     (format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay), format!("{:02}-{:02}-{:02}", t.wHour, t.wMinute, t.wSecond))
 }
 
-/// Such as `Windows 10.0 build 19045, 8 GB memory`.
-pub fn version() -> String {
+/// Such as 19045. Windows 11 still calls itself 10, but its builds start at 22000.
+pub fn build() -> u32 {
     use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
     let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
-    let get = |name: &str| key.as_ref().ok().and_then(|k| k.get_value::<String, _>(name).ok()).unwrap_or_default();
-    // Windows 11 still calls itself 10 here. Its builds start at 22000.
-    let build = get("CurrentBuild");
-    let name = if build.parse::<u32>().is_ok_and(|b| b >= 22000) { "11" } else { "10" };
+    key.and_then(|k| k.get_value::<String, _>("CurrentBuild")).ok().and_then(|b| b.parse().ok()).unwrap_or(0)
+}
+
+/// Such as `Windows 10 build 19045, 8 GB memory`.
+pub fn version() -> String {
+    let build = build();
+    let name = if build >= 22000 { "11" } else { "10" };
     format!("Windows {name} build {build}, {:.0} GB memory", memory().0 as f64 / (1u64 << 30) as f64)
 }
 

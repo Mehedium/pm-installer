@@ -15,6 +15,11 @@ pub enum Glyph {
     Pc,
     Battery,
     Network,
+    /// What a run does besides installing.
+    Shield,
+    Bookmark,
+    Card,
+    Pin,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -13,7 +13,8 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
 ## On the drive
 
     PM Installer.exe
-    apps.toml      the list of apps and commands
+    apps.toml      the list of apps, commands, bookmarks and settings
+    bookmarks.html the bookmarks, for browsers that only take them by hand
     apps\          one folder per app
     logs\          one file per run, plus a backup of apps.toml
     shop\          the shop's logo
@@ -24,11 +25,21 @@ One folder, copied anywhere, on any drive letter.
 ## Apps
 
 1. Tick apps and install them all.
-2. Add, edit and delete apps inside the app. The user supplies every installer file.
+2. Add, edit and delete apps inside the app. An app comes from the ready-made list, from a link or from a file the user picks.
 3. Presets such as Home and Office tick a set of apps. One button above the list ticks or unticks all of it.
 4. Silent switches are filled in for installer types the app recognises. Anything else opens its own window.
 5. By default an app is copied to the PC first, then installed. Any app can be set to install straight from the drive. The app also does that by itself when disk space is low.
 6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed.
+
+7. A small globe marks an app with a download link, a small drive one that was only added from a file.
+
+## Ready-made apps
+
+1. Add app opens a list with icons. Ticked apps are downloaded to the drive one after another, with name, link, silent switches and icon filled in. Adding by hand is one button away.
+2. The list is `starter/apps.toml` in the GitHub project. The exe has a copy that's shown at once and used when there's no internet.
+3. One that fails stays ticked and says why. The others are added all the same.
+4. An app that's on the user's list already can't be added twice. Several apps for the same job are fine, and nothing is said about it.
+5. AnyDesk is installed with a desktop shortcut only and doesn't start with Windows.
 
 ## Zips
 
@@ -40,7 +51,7 @@ One folder, copied anywhere, on any drive letter.
 
 ## Download links
 
-1. An app can have a link: any address of a GitHub project, or a direct link to its installer. A new app can be added from a link alone.
+1. An app can have a link: any address of a GitHub project, a direct link to its installer, or a download page whose links lead to installers. On such a page the newest one for 64-bit Windows counts. A new app can be added from a link alone.
 2. Update downloads the newest installer and puts it in place of the stored one. It never installs anything, and never happens without a click. The next install uses the new one.
 3. The name, presets, silent switches and other files of the app stay as they are. The switches only change if the installer is of another type than before.
 4. From a GitHub release, only files for these PCs are offered: exe, MSI, MSIX and zip, not ARM, other systems or debugging files. If several are left the user picks one, and after that the same kind of file is recognised by its name. If none looks like it any more, the user picks again. It never switches by itself.
@@ -57,6 +68,29 @@ One folder, copied anywhere, on any drive letter.
 2. The scroll bar is in sight whenever there's more than fits. Page Up, Page Down, Home and End work too.
 3. A run keeps the install that's going on in view. When it ends, whatever needs attention comes first.
 4. Going back to a list returns to the same place in it.
+
+## One click
+
+1. Install does everything without a question: apps, commands, bookmarks, shop details, then taskbar pins.
+2. Bookmarks, shop details and pins each have a row that ends as done, skipped or failed, with the reason and what to do. One that could end differently can be tried again alone.
+3. All of it is in the log. None of it changes how an install is counted.
+4. A run with only commands and a test install do none of it.
+5. Cancel all skips the steps that haven't started.
+
+## Bookmarks
+
+1. One list of names, addresses and folders for every customer, kept on the drive. It can be typed or imported from a file that a browser exported. One switch turns it off.
+2. Chrome, Brave and Firefox get it when they were installed in that run, with the bookmark bar on. They're normal bookmarks: the browser imports them itself on its very first start.
+3. A browser that was used on the PC before, by any of its users, is left alone, with the reason and how to import the list by hand. Existing profiles are never changed.
+4. Settings that a browser came with stay. If they can't be read, nothing is written.
+
+## Taskbar pins
+
+1. Every app has a Pin to taskbar switch. File Explorer comes first, then the apps in the order of the list.
+2. The pins of Edge and the Microsoft Store are removed, and both stay installed. Pins that a person added are never removed or moved. If it isn't clear who added one, it stays.
+3. Windows' protection of its pin list is never written around or turned off. Pins go through Windows' own list, and on Windows 11, where that's no longer enough, through its layout policy for the moment it takes. A policy that's there already is left alone.
+4. It only counts as done when Windows' list says so afterwards.
+5. If the PC is used by another account than the administrator's, nothing is changed and the row says so.
 
 ## Install queue
 
@@ -113,7 +147,7 @@ One folder, copied anywhere, on any drive letter.
 1. Every file's SHA-256 is stored when it is added, and checked right before that file runs. A mismatch blocks the install.
 2. The file check compares every app file and saved command with its stored hash. It only runs when clicked.
 3. Missing or changed files can be copied back from the main PC's folder.
-4. A button excludes the apps folder and the copy folder from Windows Defender. It is never done without a click. On customer PCs it is removed when the app closes. On the main shop PC it can be kept.
+4. An install excludes the apps folder and the copy folder from Windows Defender by itself. A setting on the drive turns that off. The exclusion is removed when the app closes, or at the next start if it was cut short. On the main shop PC it can be kept. If Windows refuses it, the install goes on and has a row that says so.
 5. Other antivirus programs have to be set by hand. The app names the one that is active and shows the folder to add.
 
 An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a real threat through as well as a false alarm.
@@ -124,7 +158,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 2. Without internet it carries on: no message, no wait.
 3. A new version is downloaded beside the exe and its SHA-256 is checked. It takes over when the app closes, or right away with Update now.
 4. Only the exe is ever replaced. Nothing is downloaded or replaced during an install.
-5. Apart from this and the download links, the app never goes online.
+5. Apart from this, the ready-made list and the download links, the app never goes online.
 
 ## Trying it out
 

@@ -11,8 +11,10 @@ use crate::{
     installer, logs,
     queue::{Item, Job, State, clock},
     source::{self, Step},
-    specs::{self, Block, Row},
-    stats, tasks,
+    specs::{self, Block, Glyph, Row},
+    stats,
+    steps::{How, Step as Extra, Which},
+    tasks,
     trouble::Trouble,
     update, win, zips,
 };
@@ -61,7 +63,7 @@ pub(super) fn scroll(ui: &mut Ui, area: Area, name: &str, top: f32, bottom: f32,
 }
 
 /// The next `height` of a scrolling area, exactly as wide as the page.
-fn row(ui: &mut Ui, area: Area, height: f32) -> Rect {
+pub(super) fn row(ui: &mut Ui, area: Area, height: f32) -> Rect {
     let width = ui.available_width();
     let rect = ui.allocate_exact_size(vec2(width, height), Sense::hover()).0;
     Rect::from_x_y_ranges(area.left..=area.right, rect.y_range())
@@ -236,7 +238,8 @@ impl App {
                 let (x, wide) = (rect.left() + 62.0, edge - rect.left() - 66.0);
                 let here = installer::is_installed(&self.installed, &app.name, &app.listed_as);
                 line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &app.name, body(15.0), TEXT, wide);
-                line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &if here { "Installed".to_owned() } else { size_text(app.size()) }, body(13.0), DIM, wide);
+                let after = kit::origin(ui, pos2(x, mid + 11.0), !app.link.is_empty(), DIM);
+                line(ui, pos2(after, mid + 11.0), Align2::LEFT_CENTER, &if here { "Installed".to_owned() } else { size_text(app.size()) }, body(13.0), DIM, wide - after + x);
                 if edit.clicked() {
                     open = Some(app.clone());
                 } else if r.clicked() && !self.ticked.remove(&tick) {
@@ -248,7 +251,7 @@ impl App {
             return self.open_app(app, false);
         }
         if self.list_buttons(ui, area, "Add app", self.book.apps.is_empty()) {
-            self.open_app(book::App::default(), true);
+            self.open_starters();
         }
     }
 
@@ -276,6 +279,7 @@ impl App {
             (Set::Installs, !edit.app.portable),
             (Set::From, edit.zip(&self.folders).is_none()),
             (Set::Switches, edit.app.silent && !edit.app.portable),
+            (Set::Pin, true),
             (Set::Presets, true),
         ] {
             if wanted {
@@ -340,7 +344,7 @@ impl App {
                 kit::label(ui, pos2(l, y), "Download link");
                 let link = below((l, r - SMALL.x - GAP), y);
                 let ready = !edit.app.link.trim().is_empty() && step.is_none() && !reading;
-                let typed = kit::field(ui, link, "link", &mut edit.app.link, "GitHub project or direct link to the installer", body(15.0));
+                let typed = kit::field(ui, link, "link", &mut edit.app.link, "GitHub project, download page or link to the installer", body(15.0));
                 fetch = small(ui, pos2(r, link.center().y), if edit.new { "Download" } else { "Update" }, Look::Glass, ready).clicked();
                 fetch |= ready && typed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 y += BLOCK;
@@ -383,6 +387,14 @@ impl App {
                         Set::Switches => {
                             kit::label(ui, pos2(at.0, y), "Silent switches");
                             kit::field(ui, below(at, y), "args", &mut app.args, "", mono(14.0));
+                        }
+                        Set::Pin => {
+                            const PIN: &str = "Pin to taskbar";
+                            let field = below(at, y);
+                            line(ui, field.left_center(), Align2::LEFT_CENTER, PIN, body(15.0), TEXT, field.width() - 60.0);
+                            if kit::switch(ui, field.right_center(), PIN, app.pin).clicked() {
+                                app.pin ^= true;
+                            }
                         }
                         Set::Presets => {
                             kit::label(ui, pos2(presets_in.0, y), "Presets");
@@ -693,7 +705,7 @@ impl App {
         self.tabs(ui, area);
         let opened = self.opened;
         scroll(ui, area, "maintenance", TOP, area.full.bottom() - MARGIN + 8.0, |ui| {
-            for part in 0..7 {
+            for part in 0..8 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
                     match part {
@@ -701,8 +713,9 @@ impl App {
                         1 => self.integrity_part(ui, area, drop),
                         2 => self.updates_part(ui, area, drop),
                         3 => self.shop_part(ui, area, drop),
-                        4 => self.logs_part(ui, area, drop),
-                        5 => self.records_part(ui, area, drop),
+                        4 => self.bookmarks_part(ui, area, drop),
+                        5 => self.logs_part(ui, area, drop),
+                        6 => self.records_part(ui, area, drop),
                         _ => self.update_part(ui, area, drop),
                     }
                 });
@@ -715,7 +728,7 @@ impl App {
         let folders = [self.folders.apps(), self.folders.work.clone()];
         let text;
         let (mut why, mut act) = (None, None);
-        let (mut switch, mut list) = (false, false);
+        let (mut excluded, mut list) = (false, false);
         match &status {
             None => text = "Checking".into(),
             Some(g) if g.trouble.is_some() => {
@@ -726,8 +739,8 @@ impl App {
             Some(g) if g.defender => {
                 let where_to = if g.excluded { "The installer folders are excluded in Windows Defender" } else { "Windows Defender scans the installer folders" };
                 text = where_to.to_owned();
-                act = Some(if g.excluded { ("Remove", Look::Glass) } else { ("Exclude", Look::Primary) });
-                switch = g.excluded;
+                act = Some(if g.excluded { ("Remove", Look::Glass) } else { ("Exclude", Look::Glass) });
+                excluded = g.excluded;
             }
             Some(g) if g.active.is_empty() => text = "No antivirus is on".into(),
             Some(g) => {
@@ -735,7 +748,7 @@ impl App {
                 list = true;
             }
         }
-        let more = if switch { 44.0 } else if list { 72.0 } else { 0.0 };
+        let more = 44.0 + if excluded { 34.0 } else if list { 64.0 } else { 0.0 };
         let mut part = Part::new(ui, area, drop, "Antivirus", &text, why, more, act.is_some() as usize);
         if part.why_clicked {
             self.dialog = why.cloned().map(Dialog::Trouble);
@@ -744,10 +757,7 @@ impl App {
             && part.button(ui, if self.guard_busy { "Working" } else { label }, look, !self.guard_busy)
         {
             match &status {
-                Some(g) if g.trouble.is_none() => {
-                    self.asked_guard = true;
-                    self.set_exclusion(!g.excluded, false);
-                }
+                Some(g) if g.trouble.is_none() => self.set_exclusion(!g.excluded, false),
                 _ => {
                     self.guard = None;
                     self.look_around_guard();
@@ -755,11 +765,22 @@ impl App {
             }
         }
         let y = part.more + 14.0;
-        if switch {
+        let left = pos2(area.left + PAD + 4.0, y);
+        let wide = area.right - area.left - 2.0 * PAD - 60.0;
+        let folders_h = if list { 64.0 } else { 0.0 };
+        // The line above names it already, if it's on.
+        let named = status.as_ref().is_some_and(|g| g.defender && g.trouble.is_none());
+        let exclude = if named { "Exclude during installs" } else { "Exclude from Windows Defender during installs" };
+        line(ui, left + vec2(0.0, folders_h), Align2::LEFT_CENTER, exclude, body(14.0), TEXT, wide);
+        if kit::switch(ui, pos2(area.right - PAD, y + folders_h), exclude, !self.book.settings.scan).clicked() {
+            self.book.settings.scan ^= true;
+            self.save();
+        }
+        if excluded {
             let kept = !crate::guard::temporary(&self.folders);
             const KEEP: &str = "Keep excluded after closing";
-            line(ui, pos2(area.left + PAD + 4.0, y), Align2::LEFT_CENTER, KEEP, body(14.0), TEXT, 300.0);
-            if kit::switch(ui, pos2(area.right - PAD, y), KEEP, kept).clicked() && !self.guard_busy {
+            line(ui, left + vec2(0.0, 34.0), Align2::LEFT_CENTER, KEEP, body(14.0), TEXT, wide);
+            if kit::switch(ui, pos2(area.right - PAD, y + 34.0), KEEP, kept).clicked() && !self.guard_busy {
                 self.set_exclusion(true, !kept);
             }
         }
@@ -1034,6 +1055,7 @@ impl App {
         let slowness = self.pc.slowness();
         let run = queue.run.lock().unwrap();
         let (good, items, over, restart) = (run.good(), run.items.clone(), run.over, run.restart);
+        let (steps, again) = (run.steps.clone(), run.again);
         let took = if over { run.took } else { run.started.map_or(Duration::ZERO, |s| s.elapsed()) };
         let left = if over { 0.0 } else { eta::left(&run, self.pc.limit(), slowness) };
         let (drive_free, elsewhere) = (run.drive_free, run.log_elsewhere.clone());
@@ -1058,13 +1080,16 @@ impl App {
             all => format!("{good} of {} {}", all.len(), if only_apps { "installed" } else { "done" }),
         };
         let centre = area.full.center().x;
-        let cancelling = !over && items.iter().all(|i| i.state.over() || i.cancelling());
+        // Only what comes after the installs is left.
+        let finishing = !over && items.iter().all(|i| i.state.over());
+        let cancelling = !over && !finishing && items.iter().all(|i| i.state.over() || i.cancelling());
         let mut under = Vec::new();
         // The row of a single item shows its time already.
         if !matches!(&items[..], [Item { state: State::Running(_) | State::Done { sure: true, .. }, .. }]) {
             under.push(match (over, cancelling) {
                 (true, _) => format!("Took {}", clock(took)),
                 (_, true) => format!("{} so far, cancelling", clock(took)),
+                _ if finishing => format!("{} so far, almost done", clock(took)),
                 _ => format!("{} so far, {} left", clock(took), eta::text(left)),
             });
         }
@@ -1084,36 +1109,40 @@ impl App {
         }
 
         let opened = self.opened;
-        let mut cancel = None;
+        let (mut cancel, mut retry) = (None, None);
         let mut copied = false;
         // In the end, whatever needs attention comes first.
-        let mut order: Vec<usize> = (0..items.len()).collect();
+        let mut order: Vec<usize> = (0..items.len() + steps.len()).collect();
         if over {
-            order.sort_by_key(|i| items[*i].trouble.is_none());
+            order.sort_by_key(|i| items.get(*i).map_or_else(|| steps[*i - items.len()].trouble.is_none(), |item| item.trouble.is_none()));
         }
         // A long list keeps the install that's going on in view. It only moves when the next one
         // starts, and not while someone reads an error.
         let going = |s: fn(&State) -> bool| items.iter().position(|i| s(&i.state));
+        let ended = over && !self.followed.is_some_and(|(was_over, _)| was_over);
         let target = match self.opened_row {
             Some(row) => Some(row),
+            // The end starts at the top, where what needs attention is.
+            None if ended => order.first().copied(),
             None if over => None,
-            None => going(|s| matches!(s, State::Running(_) | State::Waiting)).or_else(|| going(|s| matches!(s, State::Copying(_)))),
+            None => going(|s| matches!(s, State::Running(_) | State::Waiting)).or_else(|| going(|s| matches!(s, State::Copying(_)))).or_else(|| steps.iter().position(|s| s.how == How::Working).map(|i| items.len() + i)),
         };
         let follow = target.filter(|t| self.followed != Some((over, *t)));
         let reading = self.opened_row.is_some();
         scroll(ui, area, "run", TOP, area.foot - 12.0, |ui| {
             for (place, i) in order.into_iter().enumerate() {
-                let item = &items[i];
+                let entry = items.get(i).map_or_else(|| Entry::step(&steps[i - items.len()], over && !again), |item| Entry::item(item, slowness));
                 let space = ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, place);
-                    match run_row(ui, area, i, item, drop, slowness, &self.icons, &mut self.opened_row) {
+                    match run_row(ui, area, i, entry, drop, &self.icons, &mut self.opened_row) {
                         Some(Wish::Cancel) => cancel = Some(i),
+                        Some(Wish::Again) => retry = Some(i - items.len()),
                         Some(Wish::Copied) => copied = true,
                         None => {}
                     }
                 });
                 if follow == Some(i) {
-                    ui.scroll_to_rect(space.response.rect, if reading { None } else { Some(Align::Center) });
+                    ui.scroll_to_rect(space.response.rect, if ended { Some(Align::Min) } else if reading { None } else { Some(Align::Center) });
                 }
             }
         });
@@ -1124,6 +1153,10 @@ impl App {
             self.say("Copied");
         }
         let queue = self.queue.as_ref().unwrap();
+        if let Some(step) = retry {
+            queue.again(step);
+            return;
+        }
         if let Some(i) = cancel {
             if items[i].delicate() {
                 self.dialog = Some(Dialog::CancelOne(i));
@@ -1136,7 +1169,7 @@ impl App {
         if !over {
             let waiting = items.iter().any(|i| matches!(i.state, State::Queued | State::Copying(_) | State::Waiting));
             let several = items.len() > 1;
-            let mut all = vec![("Cancel all", Look::Danger, !cancelling)];
+            let mut all = vec![("Cancel all", Look::Danger, !cancelling && !finishing)];
             if several && waiting && !cancelling {
                 all.push((if skipping { "Skipping" } else { "Skip the rest" }, Look::Glass, !skipping));
             }
@@ -1151,15 +1184,17 @@ impl App {
             }
             return;
         }
-        let mut all = vec![("Back", Look::Glass, true)];
+        // A step that's being tried again has the PC to itself.
+        let free = !again;
+        let mut all = vec![("Back", Look::Glass, free)];
         if restart {
-            all.push(("Restart", if failed.is_empty() { Look::Primary } else { Look::Glass }, true));
+            all.push(("Restart", if failed.is_empty() { Look::Primary } else { Look::Glass }, free));
         }
         if !failed.is_empty() {
-            all.push((if failed.len() == 1 { "Try again" } else { "Retry failed" }, Look::Primary, true));
+            all.push((if failed.len() == 1 { "Try again" } else { "Retry failed" }, Look::Primary, free));
         }
         if all.len() == 1 {
-            all = vec![("OK", Look::Primary, true)];
+            all = vec![("OK", Look::Primary, free)];
         }
         let clicked = kit::spread(ui, area.left, area.right, area.foot, &all);
         if clicked[0] {
@@ -1180,6 +1215,7 @@ enum Set {
     Installs,
     From,
     Switches,
+    Pin,
     Presets,
 }
 
@@ -1278,7 +1314,41 @@ impl Part {
 
 enum Wish {
     Cancel,
+    Again,
     Copied,
+}
+
+#[derive(PartialEq)]
+enum Mark {
+    None,
+    Tick,
+    Dash,
+    Cross,
+}
+
+/// One row of a run: an app, a command, or a step after them.
+struct Entry<'a> {
+    name: &'a str,
+    said: String,
+    ink: egui::Color32,
+    /// Not its turn, or it never came.
+    quiet: bool,
+    trouble: Option<&'a Trouble>,
+    output: &'a str,
+    mark: Mark,
+    /// It's at work, and how far if that's known.
+    busy: Option<Option<f32>>,
+    /// Whether these buttons work right now, if they're there.
+    cancel: Option<bool>,
+    again: Option<bool>,
+    picture: Picture<'a>,
+    key: String,
+}
+
+enum Picture<'a> {
+    App(&'a book::App),
+    Command,
+    Step(Glyph),
 }
 
 /// How a running item is doing against the time it usually takes.
@@ -1299,47 +1369,118 @@ fn progress(item: &Item, since: Instant, slowness: f32) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, slowness: f32, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
-    let mut wish = None;
-    let trouble = item.trouble.as_ref();
-    let from_drive = matches!(&item.job, Job::App(a) if a.from_drive) || !item.note.is_empty();
-    let mut said = match &item.state {
-        _ if item.cancelling() && !item.state.over() => "Cancelling".into(),
-        State::Queued if item.ready => "Copied, waiting for its turn".into(),
-        State::Queued => "Waiting for its turn".into(),
-        State::Copying(p) if matches!(&item.job, Job::App(a) if a.zipped()) => format!("Unpacking to this PC, {:.0}%", p * 100.0),
-        State::Copying(p) if from_drive => format!("Checking, {:.0}%", p * 100.0),
-        State::Copying(p) => format!("Copying to this PC, {:.0}%", p * 100.0),
-        State::Waiting => "Windows is busy with another install. Trying again every 10 seconds".into(),
-        State::Running(since) => progress(item, *since, slowness),
-        State::Done { sure: false, .. } | State::Failed => trouble.map(|t| t.what.clone()).unwrap_or_default(),
-        State::Done { took, .. } => format!("Took {}", clock(*took)),
-        State::Skipped => "Cancelled before it started".into(),
-    };
-    if !item.state.over() && !item.note.is_empty() {
-        said += &format!(". {}", item.note);
+impl<'a> Entry<'a> {
+    fn item(item: &'a Item, slowness: f32) -> Entry<'a> {
+        let trouble = item.trouble.as_ref();
+        let from_drive = matches!(&item.job, Job::App(a) if a.from_drive) || !item.note.is_empty();
+        let mut said = match &item.state {
+            _ if item.cancelling() && !item.state.over() => "Cancelling".into(),
+            State::Queued if item.ready => "Copied, waiting for its turn".into(),
+            State::Queued => "Waiting for its turn".into(),
+            State::Copying(p) if matches!(&item.job, Job::App(a) if a.zipped()) => format!("Unpacking to this PC, {:.0}%", p * 100.0),
+            State::Copying(p) if from_drive => format!("Checking, {:.0}%", p * 100.0),
+            State::Copying(p) => format!("Copying to this PC, {:.0}%", p * 100.0),
+            State::Waiting => "Windows is busy with another install. Trying again every 10 seconds".into(),
+            State::Running(since) => progress(item, *since, slowness),
+            State::Done { sure: false, .. } | State::Failed => trouble.map(|t| t.what.clone()).unwrap_or_default(),
+            State::Done { took, .. } => format!("Took {}", clock(*took)),
+            State::Skipped => "Cancelled before it started".into(),
+        };
+        if !item.state.over() && !item.note.is_empty() {
+            said += &format!(". {}", item.note);
+        }
+        let quiet = matches!(item.state, State::Queued | State::Skipped);
+        Entry {
+            name: item.job.name(),
+            said,
+            ink: if item.state == State::Failed { DANGER } else if quiet { FAINT } else { DIM },
+            quiet,
+            trouble,
+            output: &item.output,
+            mark: match item.state {
+                State::Done { sure: true, .. } => Mark::Tick,
+                State::Done { .. } | State::Skipped => Mark::Dash,
+                State::Failed => Mark::Cross,
+                _ => Mark::None,
+            },
+            busy: match item.state {
+                State::Running(_) => Some(None),
+                State::Copying(p) => Some(Some(p)),
+                _ => None,
+            },
+            cancel: (!item.state.over()).then(|| item.can_cancel()),
+            again: None,
+            picture: match &item.job {
+                Job::App(a) => Picture::App(a),
+                Job::Command(_) => Picture::Command,
+            },
+            key: key(&item.job),
+        }
     }
+
+    /// `free` is whether it could be tried again right now.
+    fn step(step: &'a Extra, free: bool) -> Entry<'a> {
+        let quiet = step.how == How::Waiting;
+        Entry {
+            name: step.which.name(),
+            said: match step.how {
+                How::Waiting => "Waiting for its turn".into(),
+                How::Working => step.which.doing().into(),
+                _ => step.said.clone(),
+            },
+            ink: if step.how == How::Failed { DANGER } else if quiet { FAINT } else { DIM },
+            quiet,
+            trouble: step.trouble.as_ref().filter(|_| step.over()),
+            output: "",
+            mark: match step.how {
+                How::Waiting | How::Working => Mark::None,
+                How::Done => Mark::Tick,
+                How::Skipped => Mark::Dash,
+                How::Failed => Mark::Cross,
+            },
+            busy: (step.how == How::Working).then_some(None),
+            cancel: None,
+            again: (step.over() && step.again).then_some(free),
+            picture: Picture::Step(match step.which {
+                Which::Defender => Glyph::Shield,
+                Which::Bookmarks => Glyph::Bookmark,
+                Which::Shop => Glyph::Card,
+                Which::Pins => Glyph::Pin,
+            }),
+            key: format!("s:{}", step.which.name()),
+        }
+    }
+}
+
+fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
+    let mut wish = None;
+    let Entry { name, trouble, output, .. } = entry;
     // Everything known about it, from the reason to what a command printed.
     let mut detail = trouble.map(|t| t.detail.clone()).unwrap_or_default();
-    if !item.output.is_empty() {
-        detail += &if detail.is_empty() { item.output.clone() } else { format!("\nOutput:\n{}", item.output) };
+    if !output.is_empty() {
+        detail += &if detail.is_empty() { output.to_owned() } else { format!("\nOutput:\n{output}") };
     }
-    let open = *opened == Some(index) && !detail.is_empty();
+    let fix = trouble.map_or("", |t| t.fix.as_str());
+    let more_to_say = !detail.is_empty() || !fix.is_empty();
+    let open = *opened == Some(index) && more_to_say;
 
     let (l, r) = (area.left + PAD, area.right - PAD);
     let x = l + 46.0;
-    let button_left = r - SMALL.x;
+    // The second button goes below the first one where there's no room beside it.
+    let first = entry.cancel.is_some() || more_to_say;
+    let below = first && entry.again.is_some() && r - l < 520.0;
+    let columns = if below { 1 } else { first as usize + entry.again.is_some() as usize };
+    let button_left = r - columns.max(1) as f32 * (SMALL.x + GAP) + GAP;
     let why = trouble.map_or("", |t| t.why.as_str());
     let why_wide = button_left - x - 40.0;
     let why_h = if why.is_empty() { 0.0 } else { kit::height(ui, why, body(13.0), why_wide) + 4.0 };
-    let head = 60.0 + why_h;
-    let fix = trouble.map_or("", |t| t.fix.as_str());
-    let fix_wide = if fix.is_empty() { 0.0 } else { (r - x) * 0.36 };
+    let head = 60.0 + why_h.max(if below { SMALL.y + 8.0 } else { 0.0 });
+    let whole = detail.is_empty();
+    let fix_wide = if fix.is_empty() { 0.0 } else if whole { r - x } else { (r - x) * 0.36 };
     let box_left = if fix.is_empty() { x } else { x + fix_wide + 20.0 };
     let more = if open {
-        let text = kit::height(ui, &detail, mono(13.0), r - box_left - 28.0) + 22.0;
-        text.clamp(44.0, 230.0).max(kit::height(ui, fix, body(14.0), fix_wide)) + 26.0 + PAD
+        let text = if whole { 0.0 } else { (kit::height(ui, &detail, mono(13.0), r - box_left - 28.0) + 22.0).clamp(44.0, 230.0) };
+        text.max(kit::height(ui, fix, body(14.0), fix_wide)) + 26.0 + PAD
     } else {
         0.0
     };
@@ -1348,55 +1489,55 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, slowne
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    let busy = matches!(item.state, State::Running(_) | State::Copying(_));
     kit::tile(ui, rect, 0.0);
 
     let mid = rect.top() + 30.0;
     let picture = pos2(l + 16.0, mid);
-    match &item.job {
-        Job::App(a) => kit::icon(ui, picture, icons.get(&a.id), &a.name),
-        Job::Command(_) => {
+    match entry.picture {
+        Picture::App(a) => kit::icon(ui, picture, icons.get(&a.id), &a.name),
+        Picture::Command => {
             ui.painter().rect_filled(Rect::from_center_size(picture, Vec2::splat(kit::ICON)), 8.0, kit::glass(0.10));
             line(ui, picture, Align2::CENTER_CENTER, ">_", mono(13.0), DIM, kit::ICON);
         }
+        Picture::Step(glyph) => kit::part_icon(ui, picture, glyph),
     }
 
     // Right side: what can be done about it, or how it ended.
-    let mut edge = r;
-    let key = ("run", index, key(&item.job));
-    if !item.state.over() {
-        if ui.push_id(key, |ui| small(ui, pos2(r, mid), "Cancel", Look::Glass, item.can_cancel())).inner.clicked() {
+    let key = ("run", index, &entry.key);
+    if let Some(can) = entry.cancel {
+        if ui.push_id(key, |ui| small(ui, pos2(r, mid), "Cancel", Look::Glass, can)).inner.clicked() {
             wish = Some(Wish::Cancel);
         }
-        edge = button_left;
-    } else if !detail.is_empty() {
-        if ui.push_id(key, |ui| small(ui, pos2(r, mid), if open { "Hide" } else if trouble.is_some() { "Details" } else { "Output" }, Look::Glass, true)).inner.clicked() {
-            *opened = if open { None } else { Some(index) };
-        }
-        edge = button_left;
+    } else if more_to_say && ui.push_id(key, |ui| small(ui, pos2(r, mid), if open { "Hide" } else if trouble.is_some() { "Details" } else { "Output" }, Look::Glass, true)).inner.clicked() {
+        *opened = if open { None } else { Some(index) };
     }
+    if let Some(free) = entry.again {
+        let at = if below { pos2(r, mid + SMALL.y + 8.0) } else { pos2(button_left + SMALL.x, mid) };
+        if ui.push_id((key, "again"), |ui| small(ui, at, "Try again", Look::Glass, free)).inner.clicked() {
+            wish = Some(Wish::Again);
+        }
+    }
+    let edge = if columns > 0 { button_left } else { r };
     let mark = pos2(if edge < r { edge - 24.0 } else { r - 12.0 }, mid);
-    match item.state {
-        State::Done { sure: true, .. } => kit::tick(ui.painter(), mark, ACCENT),
-        State::Done { .. } | State::Skipped => kit::dash(ui.painter(), mark, DIM),
-        State::Failed => kit::cross(ui.painter(), mark, DANGER),
-        _ => {}
+    match entry.mark {
+        Mark::Tick => kit::tick(ui.painter(), mark, ACCENT),
+        Mark::Dash => kit::dash(ui.painter(), mark, DIM),
+        Mark::Cross => kit::cross(ui.painter(), mark, DANGER),
+        Mark::None => {}
     }
 
     // Left side: its name and how it's going. The dots fill what's left between the two.
-    let quiet = matches!(item.state, State::Queued | State::Skipped);
     let wide = mark.x - 24.0 - x;
-    let name = line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, item.job.name(), body(15.0), if quiet { DIM } else { TEXT }, if busy { wide * 0.55 } else { wide });
-    let ink = if item.state == State::Failed { DANGER } else if quiet { FAINT } else { DIM };
-    let text = line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &said, body(13.0), ink, wide);
+    let title = line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, name, body(15.0), if entry.quiet { DIM } else { TEXT }, if entry.busy.is_some() { wide * 0.55 } else { wide });
+    let text = line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, &entry.said, body(13.0), entry.ink, wide);
     if !why.is_empty() {
         kit::words(ui, pos2(x, mid + 23.0), why, body(13.0), DIM, why_wide);
     }
-    let dots = (area.full.center().x - 20.0).max(name.right() + 20.0).max(text.right() + 20.0);
-    match item.state {
-        State::Running(_) => kit::wave(ui, pos2(dots, mid), (edge - 20.0 - dots).max(0.0), index),
-        State::Copying(p) => kit::dots(ui, pos2(dots, mid), (edge - 20.0 - dots).max(0.0), p),
-        _ => {}
+    let dots = (area.full.center().x - 20.0).max(title.right() + 20.0).max(text.right() + 20.0);
+    match entry.busy {
+        Some(None) => kit::wave(ui, pos2(dots, mid), (edge - 20.0 - dots).max(0.0), index),
+        Some(Some(p)) => kit::dots(ui, pos2(dots, mid), (edge - 20.0 - dots).max(0.0), p),
+        None => {}
     }
 
     if open {
@@ -1405,9 +1546,12 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, item: &Item, drop: f32, slowne
             kit::label(ui, pos2(x, top), "What to do");
             kit::words(ui, pos2(x, top + 22.0), fix, body(14.0), TEXT, fix_wide);
         }
+        if whole {
+            return wish;
+        }
         kit::label(ui, pos2(box_left, top), if trouble.is_some() { "Details" } else { "Output" });
         if kit::link(ui, pos2(r + 8.0, top + 8.0), Id::unique(("copy-row", index)), "Copy", 1.0).0.clicked() {
-            let all = trouble.map(|t| format!("{}\n{}\n", item.job.name(), Trouble { detail: detail.clone(), ..t.clone() }.text())).unwrap_or_else(|| detail.clone());
+            let all = trouble.map(|t| format!("{name}\n{}\n", Trouble { detail: detail.clone(), ..t.clone() }.text())).unwrap_or_else(|| detail.clone());
             ui.ctx().copy_text(all);
             wish = Some(Wish::Copied);
         }

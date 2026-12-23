@@ -75,7 +75,7 @@ fn entry(file: &Path) -> Option<Entry> {
 }
 
 /// Counts the lines the queue writes, one for each app or command.
-fn count(text: &str) -> Count {
+pub fn count(text: &str) -> Count {
     let mut n = Count::default();
     for result in text.lines().filter(|l| !l.starts_with(' ')).filter_map(|l| l.rsplit_once(": ")).map(|(_, r)| r) {
         match result {

@@ -6,6 +6,7 @@
 
 mod art;
 mod book;
+mod bookmarks;
 #[cfg(feature = "dev")]
 mod demo;
 mod eta;
@@ -24,7 +25,10 @@ mod shell;
 mod shop;
 mod source;
 mod specs;
+mod starter;
 mod stats;
+mod steps;
+mod taskbar;
 mod tasks;
 mod trouble;
 mod ui;
@@ -205,6 +209,7 @@ impl Host {
             let path = match ask {
                 ui::Ask::Installer => dialog.add_filter("Installers", &["exe", "msi", "msix", "appx", "msixbundle", "appxbundle", "bat", "cmd", "zip"]).pick_file(),
                 ui::Ask::Logo => dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "gif", "ico"]).pick_file(),
+                ui::Ask::Bookmarks => dialog.add_filter("Bookmarks", &["html", "htm"]).pick_file(),
                 ui::Ask::MainFolder => dialog.set_title("PM Installer folder on the main PC").set_directory(self.app.main_folder()).pick_folder(),
             };
             if let Some(path) = path {

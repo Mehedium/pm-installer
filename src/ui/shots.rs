@@ -1,15 +1,19 @@
 //! Development only: draws every screen with sample data, without a window, and saves pictures.
 
+#[cfg(test)]
+use super::Starter;
 use super::{App, Check, Dialog, EditApp, EditCommand, EditShop, LOGO, Update, View, links::Row};
 use crate::{
     Painter, book,
     files::{Record, hash_text},
+    bookmarks::Bookmark,
     guard,
     installer::Kind,
     logs,
     queue::{Item, Job, Queue, Run, State},
     shop::{Card, Logo, Shop},
     source::{Offer, Step},
+    steps::{self, How, Which},
     tasks::{self, Problem},
     trouble::{Trouble, exit_code},
     zips,
@@ -56,7 +60,20 @@ fn sample(root: &book::Folders) -> book::Book {
         ],
         settings: book::Settings::default(),
         shop: Default::default(),
+        bookmarks: vec![],
     }
+}
+
+fn marks() -> Vec<Bookmark> {
+    let mark = |name: &str, address: &str, folder: &str| Bookmark { name: name.into(), address: address.into(), folder: folder.into() };
+    vec![
+        mark("Your shop", "https://example.com/", ""),
+        mark("Gmail", "https://mail.google.com/", ""),
+        mark("YouTube", "https://www.youtube.com/", ""),
+        mark("Government services and forms for everyone", "https://www.example.org/services/forms/all?language=en&page=1", "Useful"),
+        mark("Google Docs", "https://docs.google.com/", "Office"),
+        mark("Google Drive", "https://drive.google.com/", "Office"),
+    ]
 }
 
 /// A list far longer than any window.
@@ -114,7 +131,16 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
         let icon = file.and_then(|f| crate::icons::read(&f, app.icon_side, &std::env::temp_dir()));
         app.icons.insert(a.id.clone(), icon.map(|i| ctx.load_texture("icon", i, egui::TextureOptions::LINEAR)));
     }
+    app.folders.work = std::env::temp_dir().join("pm installer shots");
+    for id in ["google-chrome", "firefox", "zoom", "notepad"] {
+        app.book.apps.iter_mut().filter(|a| a.id == id).for_each(|a| a.link = format!("https://example.com/{id}.exe"));
+    }
     set(&mut app);
+    let begun = Instant::now();
+    while app.shelf.as_ref().is_some_and(|s| !s.apps.iter().all(|(app_, _)| app.icons.contains_key(&format!("?starter {}", app_.id())))) && begun.elapsed().as_secs() < 5 {
+        std::thread::sleep(Duration::from_millis(10));
+        app.receive();
+    }
     let mut painter = Painter::default();
     let mut pixels = vec![0u32; w * h];
     let mut spent = Duration::ZERO;
@@ -221,10 +247,28 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         let c = Job::Command(a.book.commands[2].clone());
         run(a, true, false, vec![(c, State::Failed, "Set-TimeZone : The time zone ID 'Nowhere Standard Time' was not found on the local computer.\nAt C:\\ProgramData\\PM Installer\\work\\run-1\\command.ps1:1 char:1\n+ Set-TimeZone 'Nowhere Standard Time'")]);
     });
-    shoot(dir, "12-exclude-dialog", normal, 1.0, None, f, |a| {
-        tick(a, &home);
-        a.dialog = Some(Dialog::Exclude(vec![]));
-    });
+    // What comes after the installs, by how each of them went.
+    let with_steps = |app: &mut App, over: bool, how: [How; 3]| {
+        let j = |i: usize| Job::App(app.book.apps[i].clone());
+        let states = vec![(j(0), done(41, ""), ""), (j(1), done(6, ""), ""), (j(2), done(12, ""), "")];
+        run(app, over, false, states);
+        let steps: Vec<steps::Step> = [Which::Bookmarks, Which::Shop, Which::Pins].into_iter().zip(how).map(|(which, how)| {
+            let step = steps::Step::new(which);
+            let (said, trouble) = match (which, how) {
+                (_, How::Waiting | How::Working) => return steps::Step { how, ..step },
+                (Which::Bookmarks, How::Skipped) => ("Chrome was used on this PC before", Some(Trouble::new("", "A browser only takes ready-made bookmarks the first time it's opened. Changing them after that could damage what someone saved.", crate::bookmarks::Browser::Chrome.by_hand()).path("File", Path::new("E:\\bookmarks.html")))),
+                (Which::Bookmarks, _) => ("6 for Chrome, there when it's first opened", None),
+                (Which::Pins, How::Failed) => ("Google Chrome and VLC media player couldn't be pinned", Some(Trouble::new("", "This version of Windows didn't take the change from another program.", "Right-click the app in the Start menu and choose Pin to taskbar.").fact("Windows build", 26200).fact("Tried with", "a layout file").fact("Pinned before", "Microsoft Edge, File Explorer, Microsoft Store").fact("Pinned now", "File Explorer"))),
+                (Which::Pins, _) => ("2 apps pinned", None),
+                _ => ("Left on this PC", None),
+            };
+            steps::Step { how, said: said.into(), again: trouble.is_some(), trouble, ..step }
+        }).collect();
+        let failed = steps.iter().position(|s| s.how == How::Failed);
+        app.queue.as_ref().unwrap().run.lock().unwrap().steps = steps;
+        app.opened_row = failed.filter(|_| over).map(|i| i + 3);
+    };
+    shoot(dir, "12-steps-going", normal, 1.0, None, f, |a| with_steps(a, false, [How::Done, How::Working, How::Waiting]));
     shoot(dir, "13-delete-dialog-toast", normal, 1.0, None, f, |a| {
         a.edit_app = Some(edit(a, 1));
         a.view = View::EditApp;
@@ -361,6 +405,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     shoot(dir, "39-maintenance-shop", normal, 1.0, None, f, |a| {
         a.book.shop = shop();
         a.records = 214;
+        a.book.bookmarks = marks();
         let one = |day: i64| logs::Entry { file: PathBuf::new(), pc: "PC".into(), when: format!("{} 14:05", logs::date(day)), day, count: None };
         a.logs = (0..38).map(|i| one(20_810 - i)).collect();
         a.view = View::Maintenance;
@@ -553,6 +598,79 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.dialog = Some(Dialog::CloseWhileBusy);
     });
     shoot(dir, "81-tiny-link", (456, 900), 1.0, None, f, |a| link_page(a, None));
+
+    // Ready-made apps.
+    let shelf = |a: &mut App, how: u8| {
+        a.open_starters();
+        let s = a.shelf.as_mut().unwrap();
+        s.ticked = ["anydesk", "everything", "qbittorrent", "steam"].map(str::to_owned).into();
+        let failed = Trouble::new("Couldn't reach voidtools.com", "This PC isn't online, its network blocks that site, or there's no such site.", "Connect it to the internet and try again. Everything else works without it.");
+        for (app, row) in &mut s.apps {
+            *row = match (how, app.id().as_str()) {
+                (1, "qbittorrent") => Row::Going(Step::Loading(17 << 20, 41 << 20)),
+                (1, "steam") => Row::Waiting,
+                (1 | 2, "everything") => Row::Failed(failed.clone()),
+                _ => continue,
+            };
+        }
+        s.round = (2, 4);
+        if how == 2 {
+            s.ticked = ["everything".to_owned()].into();
+        }
+        if how > 0 {
+            a.book.apps[5].name = "AnyDesk".into();
+        } else {
+            a.book.apps.retain(|app| app.id != "anydesk");
+        }
+    };
+    shoot(dir, "82-starters", normal, 1.0, Some(Pos2::new(200.0, 180.0)), f, |a| shelf(a, 0));
+    shoot(dir, "83-starters-going", normal, 1.0, None, f, |a| shelf(a, 1));
+    shoot(dir, "84-starters-failed", normal, 1.0, None, f, |a| shelf(a, 2));
+    shoot(dir, "85-tiny-starters", (456, 900), 1.0, None, f, |a| shelf(a, 0));
+    shoot(dir, "86-tiny-starters-going", (456, 900), 1.0, None, f, |a| shelf(a, 1));
+
+    // Bookmarks.
+    let pages = |a: &mut App, full: bool| {
+        a.book.bookmarks = if full { marks() } else { vec![] };
+        a.open_bookmarks();
+    };
+    shoot(dir, "87-bookmarks", normal, 1.0, None, f, |a| pages(a, true));
+    shoot(dir, "88-bookmarks-empty", normal, 1.0, None, f, |a| pages(a, false));
+    shoot(dir, "89-tiny-bookmarks", (456, 900), 1.0, None, f, |a| pages(a, true));
+
+    // Steps after a run.
+    shoot(dir, "90-steps-done", normal, 1.0, None, f, |a| with_steps(a, true, [How::Done; 3]));
+    shoot(dir, "91-steps-mixed", normal, 1.0, None, f, |a| with_steps(a, true, [How::Skipped, How::Done, How::Failed]));
+    shoot(dir, "92-steps-skipped-open", normal, 1.0, None, f, |a| {
+        with_steps(a, true, [How::Skipped, How::Done, How::Done]);
+        a.opened_row = Some(3);
+    });
+    shoot(dir, "93-steps-again", normal, 1.0, None, f, |a| {
+        with_steps(a, true, [How::Skipped, How::Done, How::Working]);
+        a.queue.as_ref().unwrap().run.lock().unwrap().again = true;
+    });
+    shoot(dir, "94-tiny-steps", (456, 900), 1.0, None, f, |a| with_steps(a, true, [How::Skipped, How::Done, How::Failed]));
+
+    let whole_page = |a: &mut App| {
+        a.book.shop = shop();
+        a.records = 214;
+        a.book.bookmarks = marks();
+        a.guard.as_mut().unwrap().excluded = true;
+        a.view = View::Maintenance;
+    };
+    shoot(dir, "95-tall-maintenance", (1000, 1100), 1.0, None, f, whole_page);
+    shoot(dir, "96-tiny-maintenance", (456, 1100), 1.0, None, f, whole_page);
+    shoot(dir, "97-tiny-apps", (456, 900), 1.0, None, f, |a| tick(a, &home));
+    shoot(dir, "98-tiny-edit", (456, 900), 1.0, None, f, |a| {
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+    });
+    shoot(dir, "99-edit-portable-pin", normal, 1.0, None, f, |a| {
+        a.book.apps[1].portable = true;
+        a.book.apps[1].pin = true;
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+    });
 }
 
 #[cfg(test)]
@@ -959,6 +1077,181 @@ mod tests {
         hand.answer(&mut app, 595.0);
         assert!(app.quit && !app.fetching());
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Runs the app until something from another thread has arrived.
+    fn until(app: &mut App, hand: &mut Hand, ok: &dyn Fn(&App) -> bool) {
+        let begun = Instant::now();
+        while !ok(app) {
+            let run = || app.queue.as_ref().map(|q| q.run.lock().unwrap().items.iter().map(|i| i.state.clone()).collect::<Vec<_>>());
+            assert!(begun.elapsed() < Duration::from_secs(40), "it took too long: {:?}, {:?}, {:?}", app.view, app.held.is_some(), run());
+            std::thread::sleep(Duration::from_millis(5));
+            hand.frame(app, Event::PointerGone);
+        }
+    }
+
+    #[test]
+    fn ready_made_apps_are_ticked_and_added() {
+        use crate::demo::web::{self, Reply};
+        let (mut app, mut hand, base) = long_app("starters");
+        app.book.apps.clear();
+        app.icon_side = 32;
+        web::put("/ui-starters/one.exe", Reply { headers: "Content-Disposition: attachment; filename=\"One-2.1-setup.exe\"\r\n".into(), ..Reply::new(200, b"MZ Nullsoft.NSIS one") });
+        let starter = |name: &str, file: &str| Starter { name: name.into(), link: format!("{}/ui-starters/{file}", web::base()), file: file.into(), args: "/S /own".into(), listed_as: format!("{name} listed") };
+        app.starters = vec![starter("One", "one.exe"), starter("Two", "two.exe"), starter("Three", "three.exe")];
+        // "Add app" is the only button of an empty list.
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!(app.view, View::Starters);
+        until(&mut app, &mut hand, &|a| a.icons.len() > 2);
+        hand.wait(&mut app);
+        let (one, two) = ((200.0, 122.0), (700.0, 122.0));
+        let (add, by_hand) = (892.0, 500.0);
+        hand.click(&mut app, add, FOOT);
+        assert!(!app.working(), "nothing is ticked");
+        for (x, y) in [one, two] {
+            hand.click(&mut app, x, y);
+        }
+        assert_eq!(app.shelf.as_ref().unwrap().ticked.len(), 2);
+
+        // The list on GitHub has grown in the meantime. What was ticked stays so.
+        let mut more = app.starters.clone();
+        more.push(starter("Four", "four.exe"));
+        app.restock(more);
+        assert_eq!((app.shelf.as_ref().unwrap().ticked.len(), app.shelf.as_ref().unwrap().apps.len()), (2, 4));
+        hand.wait(&mut app);
+        hand.click(&mut app, add, FOOT);
+        until(&mut app, &mut hand, &|a| !a.working());
+        // The second one's file isn't there, so the page stays open with it still ticked.
+        assert_eq!((app.view, app.book.apps.len()), (View::Starters, 1));
+        let shelf = app.shelf.as_ref().unwrap();
+        assert!(matches!(shelf.apps[1].1, Row::Failed(_)) && shelf.ticked.iter().eq(["two"]));
+        let saved = app.book.apps[0].clone();
+        assert_eq!((saved.name.as_str(), saved.args.as_str(), saved.listed_as.as_str(), saved.file.as_str(), saved.silent), ("One", "/S /own", "One listed", "One-2.1-setup.exe", true));
+        assert_eq!(std::fs::read(app.folders.app("one").join(&saved.file)).unwrap(), b"MZ Nullsoft.NSIS one");
+        assert_eq!(book::Book::load(&app.folders).0.apps, [saved]);
+
+        // It's there now. The first can't be ticked a second time.
+        web::put("/ui-starters/two.exe", Reply::new(200, b"MZ Nullsoft.NSIS two"));
+        hand.wait(&mut app);
+        hand.click(&mut app, one.0, one.1);
+        hand.click(&mut app, add, FOOT);
+        until(&mut app, &mut hand, &|a| a.view == View::Apps);
+        assert!(app.toasts.shows("Two added") && app.book.apps.len() == 2 && app.shelf.is_none());
+        hand.wait(&mut app);
+
+        // One of its own can still be added by hand.
+        app.open_starters();
+        hand.wait(&mut app);
+        hand.click(&mut app, by_hand, FOOT);
+        assert!(app.view == View::EditApp && app.edit_app.as_ref().unwrap().new);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn bookmarks_are_typed_imported_and_saved() {
+        let (mut app, mut hand, base) = long_app("bookmarks page");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let list = base.join("drive\\bookmarks.html");
+        app.open_bookmarks();
+        hand.wait(&mut app);
+        let (save, add, line) = (892.0, 630.0, 198.0);
+        // The cursor is in the new row already.
+        hand.click(&mut app, add, FOOT);
+        hand.wait(&mut app);
+        hand.frame(&mut app, Event::Text("My shop".into()));
+        hand.click(&mut app, save, FOOT);
+        hand.wait(&mut app);
+        assert!(app.view == View::Bookmarks && app.dialog.is_some(), "a name needs an address");
+        app.dialog = None;
+        hand.wait(&mut app);
+        hand.click(&mut app, 450.0, line);
+        hand.frame(&mut app, Event::Text("shop.example".into()));
+
+        let file = base.join("export.html");
+        std::fs::write(&file, crate::bookmarks::html(&marks())).unwrap();
+        app.picked(super::super::Ask::Bookmarks, file.clone());
+        assert!(app.toasts.shows("6 bookmarks imported"));
+        app.picked(super::super::Ask::Bookmarks, file.clone());
+        assert!(app.toasts.shows("They're all here already"));
+        std::fs::write(&file, "<p>Hello").unwrap();
+        app.picked(super::super::Ask::Bookmarks, file);
+        hand.wait(&mut app);
+        assert!(app.dialog.is_some());
+        app.dialog = None;
+        // The switch, and the cross beside the second row.
+        hand.click(&mut app, 935.0, 116.0);
+        hand.click(&mut app, 958.0, line + 48.0);
+        hand.click(&mut app, save, FOOT);
+        assert_eq!(app.view, View::Maintenance);
+        let (saved, trouble) = book::Book::load(&app.folders);
+        let names: Vec<&str> = saved.bookmarks.iter().map(|b| b.name.as_str()).collect();
+        assert!(trouble.is_none() && saved.settings.no_bookmarks && names.len() == 6 && names[..2] == ["My shop", "Gmail"], "{names:?}");
+        assert_eq!(crate::bookmarks::read_file(&std::fs::read(&list).unwrap()).len(), 6);
+
+        // Cancel changes nothing, and an empty list takes the file with it.
+        app.open_bookmarks();
+        app.edit_bookmarks.as_mut().unwrap().rows.clear();
+        hand.wait(&mut app);
+        hand.click(&mut app, 108.0, FOOT);
+        assert!(app.view == View::Maintenance && app.book.bookmarks.len() == 6 && list.exists());
+        app.open_bookmarks();
+        app.edit_bookmarks.as_mut().unwrap().rows.clear();
+        hand.wait(&mut app);
+        hand.click(&mut app, save, FOOT);
+        assert!(app.book.bookmarks.is_empty() && !list.exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn one_click_does_everything() {
+        let (mut app, mut hand, base) = long_app("one click");
+        let pc = std::env::temp_dir().join("pm installer pretend pc");
+        let _ = std::fs::remove_dir_all(&pc);
+        let text = "MZ not a real one";
+        let record = Record { path: "tool.exe".into(), size: text.len() as u64, sha256: hash_text(text) };
+        let one = book::App { id: "chrome".into(), name: "Chrome".into(), file: "tool.exe".into(), portable: true, pin: true, files: vec![record], ..book::App::default() };
+        std::fs::create_dir_all(app.folders.app("chrome")).unwrap();
+        std::fs::write(app.folders.app("chrome").join("tool.exe"), text).unwrap();
+        (app.book.apps, app.book.bookmarks) = (vec![one], marks());
+        app.ticked = ["a:chrome".to_owned()].into();
+        // It would be excluded, but that fails. The run goes ahead anyway, without a question.
+        app.guard = Some(guard::Status { active: vec!["Windows Defender".into()], defender: true, excluded: false, trouble: None });
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.held.is_some() && app.dialog.is_none());
+        until(&mut app, &mut hand, &|a| a.settled && a.queue.is_some());
+        let steps = |app: &App| app.queue.as_ref().unwrap().run.lock().unwrap().steps.iter().map(|s| (s.which, s.how)).collect::<Vec<_>>();
+        let first = steps(&app);
+        assert!(app.dialog.is_none() && app.held.is_none() && app.troubles.is_empty());
+
+        // With everything scanned nobody asks Windows Defender for anything.
+        app.queue = None;
+        app.view = View::Apps;
+        app.book.settings.scan = true;
+        app.ticked = ["a:chrome".to_owned()].into();
+        app.session = Default::default();
+        std::fs::remove_file(pc.join("taskbar.txt")).unwrap();
+        std::fs::write(pc.join("taskbar.busy"), "").unwrap();
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.held.is_none());
+        until(&mut app, &mut hand, &|a| a.settled && a.queue.is_some());
+        let second = steps(&app);
+        assert_eq!(app.opened_row, Some(2), "what failed is open");
+
+        // Its own button does only that step again.
+        hand.wait(&mut app);
+        hand.click(&mut app, 784.0, 122.0);
+        until(&mut app, &mut hand, &|a| !a.busy());
+        let third = steps(&app);
+        let good = app.queue.as_ref().unwrap().run.lock().unwrap().good();
+        let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all("Software\\PM Installer demo PC");
+        let _ = std::fs::remove_dir_all(&pc);
+        let _ = std::fs::remove_dir_all(base);
+        assert_eq!(first, [(Which::Defender, How::Failed), (Which::Bookmarks, How::Done), (Which::Pins, How::Done)]);
+        assert_eq!(second, [(Which::Bookmarks, How::Done), (Which::Pins, How::Failed)]);
+        assert_eq!((third, good), (vec![(Which::Bookmarks, How::Done), (Which::Pins, How::Done)], 1));
     }
 
     #[test]

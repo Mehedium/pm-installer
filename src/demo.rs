@@ -5,6 +5,7 @@
 
 use crate::{
     book::{App, Book, Command, Folders, Settings, new_id},
+    bookmarks::{self, Bookmark},
     files,
     installer::Kind,
     logs,
@@ -142,7 +143,7 @@ pub fn act_as_installer() {
     let Some(own_name) = stem.to_lowercase().strip_suffix("setup").map(|s| stem[..s.len()].trim().to_owned()) else { return };
     let args: Vec<String> = env::args().skip(1).collect();
     let what = args.first().map_or("window", String::as_str);
-    let name = if args.len() > 2 { args[2..].join(" ") } else { own_name };
+    let name = if args.len() > 2 { args[2..].join(" ") } else { own_name.clone() };
     thread::sleep(Duration::from_secs(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0)));
     match what {
         "fail" => exit(1603),
@@ -161,6 +162,12 @@ pub fn act_as_installer() {
         _ => {}
     }
     register(&name);
+    if let Some(pc) = env::var_os("PM_INSTALLER_PC").map(PathBuf::from) {
+        let _ = win::shortcuts(&PathBuf::from(format!("C:\\Program Files\\{own_name}\\{own_name}.exe")), ("", 0), &[pc.join("Start menu").join(format!("{own_name}.lnk"))]);
+        if what == "busy" {
+            let _ = fs::write(pc.join("taskbar.busy"), "");
+        }
+    }
     exit(if what == "restart" { 3010 } else { 0 })
 }
 
@@ -213,6 +220,37 @@ fn projects(apps: &mut [App]) -> io::Result<()> {
     }
     let more = [("Paint.Tool.3.2.x64.setup.exe", 24), ("Paint.Tool.3.2.x86.setup.exe", 21), ("Paint.Tool.3.2.x64.portable.exe", 24)];
     publish("paint-tool", "v3.2", &more.map(|(name, megabytes)| (name, exe.clone(), megabytes, "")), 8);
+    Ok(())
+}
+
+/// The ready-made apps, with pretend installers behind the links of a GitHub of its own.
+fn starters() -> io::Result<()> {
+    let exe = env::current_exe()?;
+    let apps = [
+        ("7-Zip", 2, 0),
+        ("AnyDesk", 5, 6),
+        ("Everything", 2, 0),
+        ("Firefox", 66, 25),
+        ("PdfCraft", 24, 12),
+        ("PotPlayer", 38, 20),
+        ("Prism Download Manager", 9, 6),
+        ("qBittorrent", 41, 20),
+        ("Steam", 2, 0),
+        ("SumatraPDF", 9, 6),
+        ("VLC media player", 44, 20),
+    ];
+    let mut list = String::new();
+    for (name, megabytes, speed) in apps {
+        let (file, path) = (format!("{name} setup.exe"), format!("/starter/files/{}.exe", new_id(name, [].into_iter())));
+        // Steam's is gone.
+        if name != "Steam" {
+            let size = fs::metadata(&exe)?.len().max(megabytes << 20);
+            let headers = format!("Content-Disposition: attachment; filename=\"{file}\"\r\n");
+            web::put(&path, web::Reply { headers, file: Some((exe.clone(), size)), speed, ..web::Reply::new(200, b"") });
+        }
+        list += &format!("[[app]]\nname = '{name}'\nlink = '{}{path}'\nfile = '{file}'\nargs = 'ok 3 {name}'\n\n", web::base());
+    }
+    web::put("/starter/apps.toml", web::Reply::new(200, list.as_bytes()));
     Ok(())
 }
 
@@ -324,7 +362,7 @@ pub fn set_up() -> io::Result<()> {
         ("VLC media player", Kind::Nsis, "ok 4 VLC media player", 20, &["Home"]),
         ("Notepad++", Kind::Nsis, "ok 5 Notepad++ (64-bit x64)", 11, &["Home"]),
         ("AnyDesk (own window)", Kind::Unknown, "", 10, &["Home"]),
-        ("LibreOffice", Kind::Unknown, "ok 8 LibreOffice 24.8", 60, &["Office"]),
+        ("LibreOffice (a pin fails once)", Kind::Unknown, "busy 8 LibreOffice 24.8", 60, &["Office"]),
         ("Visual C++ Runtime (needs restart)", Kind::Burn, "restart 3 Visual C++ Runtime", 14, &["Office"]),
         ("Adobe Reader (fails)", Kind::Unknown, "fail 3", 30, &["Problems"]),
         ("Discord (can't be confirmed)", Kind::Unknown, "quiet 2", 22, &["Problems"]),
@@ -345,7 +383,8 @@ pub fn set_up() -> io::Result<()> {
             damaged.write_all(b"damaged!")?;
         }
         let presets = presets.iter().map(|p| p.to_string()).collect();
-        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), presets, files: vec![record], ..App::default() });
+        let pin = ["Google Chrome", "VLC media player", "LibreOffice"].contains(&plain);
+        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), pin, presets, files: vec![record], ..App::default() });
     }
     for (name, file, inside, args) in [("IrfanView (in a zip)", "IrfanView.zip", "IrfanView setup.exe", "ok 4 IrfanView 4.70 (64-bit)"), ("Rufus (portable)", "Rufus.zip", "Rufus 4.6\\Rufus portable.exe", "")] {
         let id = new_id(name.split(" (").next().unwrap(), [].into_iter());
@@ -354,6 +393,7 @@ pub fn set_up() -> io::Result<()> {
         apps.push(App { id, name: name.into(), file: file.into(), inside: inside.into(), portable, args: args.into(), silent: !portable, presets: vec!["Home".into()], files: vec![record], ..App::default() });
     }
     projects(&mut apps)?;
+    starters()?;
     let command = |name: &str, script: &str, presets: &[&str]| Command {
         id: new_id(name, [].into_iter()),
         name: name.into(),
@@ -375,7 +415,23 @@ pub fn set_up() -> io::Result<()> {
         command("Show free disk space", "Get-PSDrive C | Format-List Used, Free", &[]),
         command("Command that fails", "Get-Item 'C:\\no such file'", &["Problems"]),
     ];
-    Book { settings: Settings { main_folder: main.to_string_lossy().into_owned(), ..Settings::default() }, shop, apps, commands }.save(&folders)?;
+    let mark = |name: &str, address: &str, folder: &str| Bookmark { name: name.into(), address: address.into(), folder: folder.into() };
+    let bookmarks = vec![
+        mark("Your shop", "https://example.com/", ""),
+        mark("Gmail", "https://mail.google.com/", ""),
+        mark("YouTube", "https://www.youtube.com/", ""),
+        mark("Google Docs", "https://docs.google.com/", "Office"),
+        mark("Google Drive", "https://drive.google.com/", "Office"),
+    ];
+    fs::write(folders.root.join(bookmarks::FILE), bookmarks::html(&bookmarks))?;
+    Book { settings: Settings { main_folder: main.to_string_lossy().into_owned(), ..Settings::default() }, shop, apps, commands, bookmarks }.save(&folders)?;
+    fs::create_dir_all(downloads())?;
+    fs::write(downloads().join("Bookmarks to import.html"), bookmarks::html(&[mark("YouTube", "https://www.youtube.com/", ""), mark("Wikipedia", "https://www.wikipedia.org/", ""), mark("Speed test", "https://fast.com/", "Tools")]))?;
+    // The one who owns the pretend PC has used Firefox, and pinned something.
+    let pc = place().join("this PC");
+    fs::create_dir_all(pc.join("Users\\Owner\\AppData\\Roaming\\Mozilla\\Firefox"))?;
+    fs::write(pc.join("Users\\Owner\\AppData\\Roaming\\Mozilla\\Firefox\\profiles.ini"), "")?;
+    fs::write(pc.join("taskbar.txt"), "File Explorer.lnk|Microsoft.Windows.Explorer|w|\nMicrosoft Edge.lnk|MSEdge|w|\n|Microsoft.WindowsStore_8wekyb3d8bbwe!App|w|\nCalculator.lnk||p|\n")?;
     installer(&downloads().join("Paint Tool setup.exe"), 12)?;
     zipped(&downloads().join("Sketch pad.zip"), &["Sketch pad/Sketch pad portable.exe", "Sketch pad/tools/Converter portable.exe"])?;
     old_logs(&folders)?;

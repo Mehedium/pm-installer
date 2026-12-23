@@ -1,7 +1,8 @@
 //! Which antivirus is active, and the Windows Defender exclusion for the installer folders.
 //!
-//! Exclusions are only ever added on a click. Those meant for one session are written down
-//! first, so if the app is killed the next start on that PC still removes them.
+//! An install adds it by itself, unless the drive is set to have everything scanned. Those meant
+//! for one session are written down first, so if the app is killed the next start on that PC still
+//! removes them.
 
 use crate::{book::Folders, shell, trouble::Trouble};
 use std::{fs, path::PathBuf, time::Duration};
@@ -36,6 +37,9 @@ fn power(f: &Folders, script: &str) -> Result<String, Trouble> {
     #[cfg(feature = "dev")]
     if crate::demo::on() {
         return Ok(crate::demo::defender(script, f));
+    } else if !script.contains("Get-MpComputerStatus") {
+        // Tests may look at the real one, but never change it.
+        return Err(refused("A development build leaves it alone"));
     }
     power_within(f, script, PATIENCE)
 }

@@ -1,4 +1,5 @@
-//! The install queue: copy and check each app, install it, prove it worked, then run commands.
+//! The install queue: copy and check each app, install it, prove it worked, then run commands and
+//! whatever else the PC gets.
 
 use crate::{
     book::{App, Command, Folders},
@@ -6,8 +7,9 @@ use crate::{
     installer::{self, Kind, Verdict},
     pc::Pc,
     portable, shell,
-    shop::{Card, Places},
+    shop::Places,
     stats::{self, Facts},
+    steps::{Extras, How, Step, Which},
     tasks,
     trouble::{Trouble, this_pc},
     win, zips,
@@ -100,6 +102,10 @@ impl Item {
 #[derive(Default)]
 pub struct Run {
     pub items: Vec<Item>,
+    /// What comes after them, or went wrong before. None of it says anything about an install.
+    pub steps: Vec<Step>,
+    /// One of those is being tried again.
+    pub again: bool,
     /// Nothing left to read from the drive.
     pub drive_free: bool,
     pub restart: bool,
@@ -108,8 +114,8 @@ pub struct Run {
     pub learned: Vec<(String, String)>,
     /// Where the log ended up, if not on the drive.
     pub log_elsewhere: Option<PathBuf>,
-    /// Why the shop's details couldn't be left on this PC.
-    pub no_card: Option<Trouble>,
+    /// The log itself, for what's added to it later.
+    pub log: Option<PathBuf>,
     pub started: Option<Instant>,
     /// How long all of it took, once it's over.
     pub took: Duration,
@@ -137,6 +143,10 @@ impl Run {
 pub struct Queue {
     pub run: Arc<Mutex<Run>>,
     skip: Arc<AtomicBool>,
+    /// Everything was cancelled, the steps too.
+    stop: Arc<AtomicBool>,
+    /// None for a pretend one, where nothing can be tried again.
+    shared: Option<Shared>,
 }
 
 /// What a run needs to know besides its jobs.
@@ -145,26 +155,27 @@ pub struct Setup {
     pub pc: Pc,
     /// Bytes a second last time, or 0.
     pub copy_speed: f32,
-    /// Left on this PC once something has been installed.
-    pub card: Option<Card>,
     pub places: Places,
+    pub extras: Extras,
 }
 
 impl Queue {
     pub fn start(jobs: Vec<Job>, folders: Folders, setup: Setup, wake: impl Fn() + Send + Sync + 'static) -> Queue {
         let (limit, slowness, copy_speed) = (setup.pc.limit(), setup.pc.slowness(), setup.copy_speed);
         let expected = eta::before(&jobs, limit, slowness, copy_speed);
+        let steps = setup.extras.plan(&jobs.iter().filter_map(|j| if let Job::App(a) = j { Some(a) } else { None }).collect::<Vec<_>>());
         let items = jobs.into_iter().map(|job| Item { facts: Facts { expected: eta::usual(&job, slowness), ..Facts::default() }, ..Item::new(job) }).collect();
-        let run = Arc::new(Mutex::new(Run { items, started: Some(Instant::now()), copy_speed, expected, ..Run::default() }));
-        let skip = Arc::new(AtomicBool::new(false));
-        let shared = Shared { run: run.clone(), skip: skip.clone(), folders, setup, wake: Arc::new(wake) };
-        thread::spawn(move || shared.work(limit));
-        Queue { run, skip }
+        let run = Arc::new(Mutex::new(Run { items, steps, started: Some(Instant::now()), copy_speed, expected, ..Run::default() }));
+        let (skip, stop) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+        let shared = Shared { run: run.clone(), skip: skip.clone(), stop: stop.clone(), folders, setup, wake: Arc::new(wake) };
+        let own = shared.clone();
+        thread::spawn(move || own.work(limit));
+        Queue { run, skip, stop, shared: Some(shared) }
     }
 
     #[cfg(feature = "dev")]
     pub fn pretend(run: Run) -> Queue {
-        Queue { run: Arc::new(Mutex::new(run)), skip: Arc::default() }
+        Queue { run: Arc::new(Mutex::new(run)), skip: Arc::default(), stop: Arc::default(), shared: None }
     }
 
     /// Lets running installs finish and drops everything still waiting.
@@ -187,6 +198,7 @@ impl Queue {
     }
 
     pub fn cancel_all(&self) {
+        self.stop.store(true, Ordering::Relaxed);
         self.skip_rest();
         for item in &self.run.lock().unwrap().items {
             item.stop.store(true, Ordering::Relaxed);
@@ -196,12 +208,31 @@ impl Queue {
     pub fn skipping(&self) -> bool {
         self.skip.load(Ordering::Relaxed)
     }
+
+    /// Does one step of a finished run once more. How its installs went stays as it was.
+    pub fn again(&self, step: usize) {
+        let Some(shared) = self.shared.clone() else { return };
+        {
+            let mut run = self.run.lock().unwrap();
+            if !run.over || run.again || run.steps.get(step).is_none_or(|s| !s.again) {
+                return;
+            }
+            run.again = true;
+        }
+        thread::spawn(move || {
+            shared.step(step);
+            shared.write_down(step);
+            shared.run.lock().unwrap().again = false;
+            (shared.wake)();
+        });
+    }
 }
 
 #[derive(Clone)]
 struct Shared {
     run: Arc<Mutex<Run>>,
     skip: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     folders: Folders,
     setup: Setup,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -284,14 +315,16 @@ impl Shared {
                 Job::Command(c) => commands.push((index, c)),
             }
         }
+        self.setup.extras.look(&self.setup.places);
         self.install_all(apps, limit.max(1));
         self.run.lock().unwrap().drive_free = true;
         for (index, command) in commands {
             self.run_command(index, command);
         }
 
-        let installed = self.run.lock().unwrap().items.iter().any(|i| matches!((&i.job, &i.state), (Job::App(_), State::Done { .. })));
-        let card = self.setup.card.as_ref().filter(|_| installed).map(|card| card.put(&self.setup.places));
+        self.setup.extras.note(&self.installed());
+        let steps = self.run.lock().unwrap().steps.len();
+        (0..steps).for_each(|step| self.step(step));
 
         let _ = files::clear(&self.folders.work);
         // Goes if it's empty, because the portable apps in this run failed or were cancelled.
@@ -300,15 +333,9 @@ impl Shared {
         for item in &run.items {
             log.add(item);
         }
-        match card {
-            Some(Ok(())) => log.0.push("Shop details: left on this PC".into()),
-            Some(Err(trouble)) => {
-                log.0.extend(trouble.text().lines().map(str::to_owned));
-                run.no_card = Some(trouble);
-            }
-            None => {}
-        }
-        run.log_elsewhere = log.save(&self.folders, &format!("{pc} {date} {time}.txt"));
+        log.0.extend(run.steps.iter().flat_map(Step::log));
+        run.log = log.save(&self.folders, &format!("{pc} {date} {time}.txt"));
+        run.log_elsewhere = run.log.as_ref().and_then(|file| file.parent()).filter(|dir| *dir != self.folders.logs()).map(Path::to_owned);
         run.took = run.started.map_or(Duration::ZERO, |s| s.elapsed());
         let rows = stats::rows(&run, &self.setup.pc, &format!("{date} {}", time.replace('-', ":")));
         if !rows.is_empty() && stats::add(&self.folders, &rows).is_err() {
@@ -318,6 +345,41 @@ impl Shared {
         drop(run);
         win::stay_awake(false);
         (self.wake)();
+    }
+
+    /// The apps this run has put on the PC, as Windows lists them.
+    fn installed(&self) -> Vec<App> {
+        let run = self.run.lock().unwrap();
+        let done = run.items.iter().filter_map(|i| if let (Job::App(a), State::Done { .. }) = (&i.job, &i.state) { Some(a.clone()) } else { None });
+        done.map(|app| App { listed_as: run.learned.iter().find(|(id, _)| *id == app.id).map_or(app.listed_as.clone(), |(_, name)| name.clone()), ..app }).collect()
+    }
+
+    fn step(&self, index: usize) {
+        let old = self.run.lock().unwrap().steps[index].clone();
+        if old.which == Which::Defender {
+            return;
+        }
+        let ended = if old.how == How::Waiting && self.stop.load(Ordering::Relaxed) {
+            old.cancelled()
+        } else {
+            self.run.lock().unwrap().steps[index].how = How::Working;
+            (self.wake)();
+            // One that breaks down still has to end its row.
+            let work = std::panic::AssertUnwindSafe(|| self.setup.extras.go(Step::new(old.which), &self.installed(), &self.folders, &self.setup.places));
+            std::panic::catch_unwind(work).unwrap_or_else(|_| Step::new(old.which).failed(Trouble::new("PM Installer lost track of it", "An error inside PM Installer ended it halfway.", "Try again. If it keeps happening, look at the crash log in the logs folder.")))
+        };
+        self.run.lock().unwrap().steps[index] = ended;
+        (self.wake)();
+    }
+
+    /// Adds how another try went to the log of its run.
+    fn write_down(&self, index: usize) {
+        use std::io::Write;
+        let run = self.run.lock().unwrap();
+        let Some(file) = &run.log else { return };
+        let lines = [vec![String::new(), format!("Tried again at {}", win::now().1.replace('-', ":"))], run.steps[index].log()].concat();
+        // With the drive already pulled out it stays on the screen only.
+        let _ = fs::OpenOptions::new().append(true).open(file).and_then(|mut f| f.write_all((lines.join("\r\n") + "\r\n").as_bytes()));
     }
 
     fn install_all(&self, apps: Vec<(usize, App)>, limit: usize) {
@@ -792,14 +854,11 @@ impl Log {
         self.0.extend(item.output.lines().map(|l| format!("    {l}")));
     }
 
-    /// Saves beside the exe, or on this PC when the drive is gone or write-protected.
+    /// Saves beside the exe, or on this PC when the drive is gone or write-protected. Returns where.
     fn save(self, folders: &Folders, name: &str) -> Option<PathBuf> {
         let text = self.0.join("\r\n") + "\r\n";
-        let put = |dir: PathBuf| fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(name), &text)).map(|()| dir);
-        if put(folders.logs()).is_ok() {
-            return None;
-        }
-        put(folders.logs_here()).ok()
+        let put = |dir: PathBuf| fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(name), &text)).map(|()| dir.join(name));
+        put(folders.logs()).or_else(|_| put(folders.logs_here())).ok()
     }
 }
 
@@ -847,7 +906,7 @@ mod tests {
             crate::zips::tests::make(&file, all);
             let (sha256, size) = files::hash(File::open(&file).unwrap(), None, &mut |_| true).unwrap();
             let record = files::Record { path: "app.zip".into(), size, sha256 };
-            App { id, name: name.into(), file: "app.zip".into(), inside: all[0].0.replace('/', "\\"), portable, kind: Kind::Nsis, silent: true, files: vec![record], ..App::default() }
+            App { id, name: name.into(), file: "app.zip".into(), inside: all[0].0.replace('/', "\\"), portable, kind: Kind::Nsis, silent: true, pin: true, files: vec![record], ..App::default() }
         };
         let body = format!("@echo off\r\nif not exist \"%~dp0data\\more.txt\" exit 2\r\n{}exit 0", register("Zipped"));
         let zipped = zip("Zipped", false, &[("Zipped 1/setup.bat", body.as_bytes()), ("Zipped 1/data/more.txt", b"more")]);
@@ -947,20 +1006,48 @@ mod tests {
         assert!((3..=4).contains(&most), "{most} at once");
         assert_eq!(most_solo, 1, "installers that may use Windows Installer must run alone");
         assert!(run.log_elsewhere.is_none() && !folders.work.exists(), "copies are deleted");
-        assert!(run.no_card.is_none() && pretend_pc(&root, &key).used(), "the shop's card is left behind");
+        let steps: Vec<_> = run.steps.iter().map(|s| (s.which, s.how, s.said.as_str())).collect();
+        assert_eq!(steps, [(Which::Bookmarks, How::Skipped, "No Chrome, Brave or Firefox in this run"), (Which::Shop, How::Done, "Left on this PC"), (Which::Pins, How::Failed, "Zipped couldn't be pinned")]);
+        assert!(pretend_pc(&root, &key).used(), "the shop's card is left behind");
+        let taskbar = fs::read_to_string(root.join("this pc\\taskbar.txt")).unwrap();
+        assert!(taskbar.contains("Carried.lnk") && !taskbar.contains("MSEdge"), "{taskbar}");
         let record = fs::read_to_string(stats::file(&folders)).unwrap();
         println!("{record}");
         assert_eq!(stats::count(&folders), 18, "all but the one that never started");
         for part in ["Alpha One,NSIS,no,no,0.0,", ",yes,installed,0,,C:\\Apps\\Alpha One 2.1,", "Broken,Unknown type,", "failed,1603,The installer failed,", "Driven,NSIS,no,yes,", "Stuck,NSIS,", "Zipped,NSIS in a zip,no,no,", "Carried,Portable app,no,no,", "cancelled,,Cancelled,", "Bad,Command,,,,,3.0,"] {
             assert!(record.contains(part), "no {part}");
         }
+        drop(run);
         let log = fs::read_dir(folders.logs()).unwrap().next().unwrap().unwrap().path();
-        println!("{}", fs::read_to_string(log).unwrap());
+        let read = || fs::read_to_string(&log).unwrap();
+        println!("{}", read());
+        let count = crate::logs::count(&read());
+        assert_eq!((count.ok, count.failed, count.unsure), (9, 8, 1), "the steps don't count");
+
+        // Only that step runs again, and the installs stay as they were.
+        crate::win::shortcuts(Path::new("C:\\Apps\\Zipped\\zipped.exe"), ("", 0), &[root.join("this pc\\Start menu\\Zipped.lnk")]).unwrap();
+        // One that's done or can't end differently doesn't.
+        queue.again(0);
+        assert!(!queue.run.lock().unwrap().again);
+        queue.again(2);
+        let started = Instant::now();
+        while queue.run.lock().unwrap().again {
+            assert!(started.elapsed() < Duration::from_secs(20), "never finished");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let run = queue.run.lock().unwrap();
+        assert_eq!((run.steps[2].how, run.steps[2].said.as_str(), run.good(), run.over), (How::Done, "2 apps pinned", 9, true));
+        assert!(read().contains("Tried again at ") && read().ends_with("Taskbar pins: done. 2 apps pinned\r\n") && crate::logs::count(&read()) == count);
     }
 
     fn setup(folders: &Folders, places: Places) -> Setup {
-        let card = Card::new(&crate::shop::Shop { name: "A shop".into(), ..Default::default() }, folders);
-        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, card: Some(card), places }
+        let extras = Extras {
+            bookmarks: vec![crate::bookmarks::Bookmark { name: "A".into(), address: "https://a.example/".into(), folder: String::new() }],
+            card: Some(crate::shop::Card::new(&crate::shop::Shop { name: "A shop".into(), ..Default::default() }, folders)),
+            order: vec!["carried".into(), "zipped".into()],
+            ..Extras::default()
+        };
+        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, places, extras }
     }
 
     fn pretend_pc(root: &Path, key: &str) -> Places {
@@ -984,7 +1071,35 @@ mod tests {
         }
         let run = queue.run.lock().unwrap();
         assert!(run.items[0].state == State::Failed && matches!(run.items[1].state, State::Done { .. }));
-        assert!(run.no_card.is_none() && !pretend_pc(&root, &key).used());
+        assert!(run.steps.len() == 2 && run.steps.iter().all(|s| s.how == How::Skipped) && !pretend_pc(&root, &key).used());
+    }
+
+    #[test]
+    fn cancelling_everything_leaves_the_pc_alone() {
+        let key = format!("Software\\PM Installer Test cancelled-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("pm installer cancelled-{}", std::process::id()));
+        let _clean = Clean(root.clone(), key.clone());
+        let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
+        let text = "@echo off\r\nping -n 60 127.0.0.1 >nul";
+        fs::create_dir_all(folders.app("slow")).unwrap();
+        fs::write(folders.app("slow").join("setup.bat"), text).unwrap();
+        let record = files::Record { path: "setup.bat".into(), size: text.len() as u64, sha256: files::hash_text(text) };
+        let slow = App { id: "slow".into(), name: "Slow".into(), file: "setup.bat".into(), kind: Kind::Nsis, silent: true, pin: true, files: vec![record], ..App::default() };
+        let queue = Queue::start(vec![Job::App(slow)], folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
+        let started = Instant::now();
+        let mut cancelled = false;
+        while !queue.run.lock().unwrap().over {
+            if !cancelled && matches!(queue.run.lock().unwrap().items[0].state, State::Running(_)) {
+                cancelled = true;
+                queue.cancel_all();
+            }
+            assert!(started.elapsed() < Duration::from_secs(40), "never finished");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let run = queue.run.lock().unwrap();
+        assert_eq!(run.items[0].state, State::Failed);
+        assert!(run.steps.len() == 3 && run.steps.iter().all(|s| s.how == How::Skipped && s.said == "Cancelled before it started" && s.again));
+        assert!(!pretend_pc(&root, &key).used() && !root.join("this pc\\taskbar.txt").exists());
     }
 
     /// Leaves nothing behind, even when the test fails.

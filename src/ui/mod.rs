@@ -1,20 +1,26 @@
 //! App state, background work, and what each screen shows.
 
+mod bookmarks;
 pub mod kit;
 mod links;
 mod pages;
 #[cfg(feature = "dev")]
 pub mod shots;
+mod starters;
 
 use crate::{
     book::{self, Book, Folders},
+    bookmarks::Bookmark,
     eta, guard, icons, installer, logs,
     pc::Pc,
     queue::{Job, Queue, Setup, State},
     shop::{self, Card, Logo, Places, Shop},
     source::{self, Got, Offer, Step},
     specs::{self, Block},
+    starter::{self, Starter},
     stats,
+    steps::{Extras, How, Session},
+    taskbar,
     tasks::{self, Problem},
     trouble::Trouble,
     update, win, zips,
@@ -22,11 +28,12 @@ use crate::{
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
 use links::{Fetch, Updates};
+use starters::Shelf;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -39,6 +46,8 @@ pub enum View {
     Apps,
     Commands,
     Maintenance,
+    /// The ready-made apps, to add some of them.
+    Starters,
     EditApp,
     /// Which file in a zip to run.
     Inside,
@@ -48,6 +57,7 @@ pub enum View {
     Updates,
     EditCommand,
     EditShop,
+    Bookmarks,
     Specs,
     Logs,
     Log,
@@ -59,6 +69,7 @@ pub enum View {
 pub enum Ask {
     Installer,
     Logo,
+    Bookmarks,
     MainFolder,
 }
 
@@ -72,6 +83,8 @@ enum Msg {
     /// What a zip holds, for the page that has this zip open.
     Looked(PathBuf, Result<zips::Found, Trouble>),
     Programs(PathBuf, Vec<zips::Entry>),
+    /// The ready-made apps as they are on GitHub now.
+    Starters(Vec<Starter>),
     /// About an app's download. The first part tells which download it was.
     Fetch(Arc<AtomicBool>, String, Fetch),
     Storing(f32),
@@ -106,7 +119,6 @@ enum Update {
 enum Dialog {
     DeleteApp(String),
     DeleteCommand(String),
-    Exclude(Vec<Job>),
     CloseWhileBusy,
     Restart,
     CancelOne(usize),
@@ -174,6 +186,13 @@ struct EditShop {
     busy: bool,
 }
 
+struct EditBookmarks {
+    rows: Vec<Bookmark>,
+    on: bool,
+    /// The row that was just added, to put the cursor in it.
+    fresh: Option<usize>,
+}
+
 enum Check {
     Never,
     Running(usize),
@@ -199,8 +218,12 @@ pub struct App {
     icon_side: usize,
     edit_app: Option<EditApp>,
     updates: Option<Updates>,
+    /// The newest list of ready-made apps there is, and the page to pick from it.
+    starters: Vec<Starter>,
+    shelf: Option<Shelf>,
     edit_command: Option<EditCommand>,
     edit_shop: Option<EditShop>,
+    edit_bookmarks: Option<EditBookmarks>,
     queue: Option<Queue>,
     settled: bool,
     /// This run is a test of one app, most likely on the shop's own PC.
@@ -214,8 +237,14 @@ pub struct App {
     installed: Vec<String>,
     guard: Option<guard::Status>,
     guard_busy: bool,
-    asked_guard: bool,
+    /// A run waits for Windows Defender with these jobs.
     held: Option<Vec<Job>>,
+    /// What was tried for it already: to ask again, and to add the exclusion.
+    tried_guard: [bool; 2],
+    /// Why the installer folders are scanned after all.
+    no_guard: Option<Trouble>,
+    /// What was done on this PC since the app was opened.
+    session: Arc<Mutex<Session>>,
     check: Check,
     pc: Pc,
     /// What's in this PC, once someone has asked.
@@ -283,8 +312,11 @@ impl App {
             icon_side: 0,
             edit_app: None,
             updates: None,
+            starters: starter::own(),
+            shelf: None,
             edit_command: None,
             edit_shop: None,
+            edit_bookmarks: None,
             queue: None,
             settled: true,
             testing: false,
@@ -294,8 +326,10 @@ impl App {
             installed: Vec::new(),
             guard: None,
             guard_busy: false,
-            asked_guard: false,
             held: None,
+            tried_guard: [false; 2],
+            no_guard: None,
+            session: Arc::default(),
             check: Check::Never,
             pc: Pc::here(),
             specs: Vec::new(),
@@ -321,7 +355,7 @@ impl App {
         app
     }
 
-    /// Looks at this PC. Also removes an exclusion left behind by a run that was cut short.
+    /// Looks at this PC. Also removes what a run that was cut short left behind.
     pub fn look_around(&mut self) {
         if !self.book.settings.no_auto_update {
             self.look_for_update(false);
@@ -332,6 +366,7 @@ impl App {
             send(Msg::Records(stats::count(&folders)));
             send(Msg::Logs(logs::list(&folders, false)));
             source::tidy(&folders.work);
+            taskbar::clean_up(&folders.work);
             if guard::temporary(&folders) {
                 let _ = guard::clear(&folders);
             }
@@ -384,13 +419,18 @@ impl App {
     }
 
     fn icon_file(&self, app: &book::App) -> (String, PathBuf) {
+        // Zips can't give theirs, and a ready-made app brings the right one along.
+        let own = app.ico(&self.folders);
+        if own.exists() {
+            return (app.id.clone(), own);
+        }
         #[cfg(feature = "dev")]
         if crate::demo::on()
             && let Some(file) = crate::demo::icon_file(&app.id)
         {
             return (app.id.clone(), file);
         }
-        (app.id.clone(), if app.zipped() { app.ico(&self.folders) } else { self.folders.app(&app.id).join(&app.file) })
+        (app.id.clone(), if app.zipped() { own } else { self.folders.app(&app.id).join(&app.file) })
     }
 
     /// Reads all icons at the size this screen needs, at the start and when that size changes. A
@@ -400,6 +440,7 @@ impl App {
         if side != self.icon_side {
             self.icon_side = side;
             self.read_icons(self.book.apps.iter().map(|a| self.icon_file(a)).collect());
+            self.read_starter_icons();
         }
     }
 
@@ -475,7 +516,7 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.queue.as_ref().is_some_and(|q| !q.run.lock().unwrap().over)
+        self.queue.as_ref().map(|q| q.run.lock().unwrap()).is_some_and(|run| !run.over || run.again)
     }
 
     /// Something that closing would cut short.
@@ -568,8 +609,11 @@ impl App {
                     }
                 }
                 Msg::GuardChanged(result) => {
-                    if let Err(why) = result {
-                        self.complain(why);
+                    match result {
+                        // The run goes ahead, and says so itself.
+                        Err(why) if self.held.is_some() => self.no_guard = Some(why),
+                        Err(why) => self.complain(why),
+                        Ok(()) => {}
                     }
                     self.look_around_guard();
                 }
@@ -621,6 +665,7 @@ impl App {
                         edit.programs = list;
                     }
                 }
+                Msg::Starters(list) => self.restock(list),
                 Msg::Fetch(token, id, what) => self.fetched(token, id, what),
                 Msg::Storing(share) => {
                     if let Some(edit) = &mut self.edit_app {
@@ -742,7 +787,6 @@ impl App {
         let learned = run.learned.clone();
         let copy_speed = run.measured().then_some(run.copy_speed);
         self.unsaved += &run.unsaved;
-        let no_card = run.no_card.clone();
         let mut times = Vec::new();
         for item in &run.items {
             if let State::Done { took, sure, .. } = item.state {
@@ -754,10 +798,11 @@ impl App {
         }
         // The first thing that needs attention explains itself right away.
         let alone = run.items.len() == 1;
-        self.opened_row = self.opened_row.or(run.items.iter().position(|i| i.trouble.is_some() || (alone && !i.output.is_empty())));
+        let row = run.items.iter().position(|i| i.trouble.is_some() || (alone && !i.output.is_empty()));
+        let step = || run.steps.iter().position(|s| s.how == How::Failed).map(|i| run.items.len() + i);
+        self.opened_row = self.opened_row.or(row).or_else(step);
         drop(run);
         self.settled = true;
-        self.troubles.extend(no_card);
         self.busy_flag.store(false, Ordering::Relaxed);
         self.record();
         self.estimate = None;
@@ -800,32 +845,59 @@ impl App {
         self.save();
     }
 
-    /// Starts a run, first offering the exclusion when Windows Defender is on.
+    /// Whether a run with apps can start as far as Windows Defender goes. If not, it waits in
+    /// `held` for an answer, and then tries here again. Nothing stops it for good.
+    fn guarded(&mut self) -> bool {
+        if self.book.settings.scan {
+            return true;
+        }
+        match &self.guard {
+            None => false,
+            // It may have been asked while Windows was still starting.
+            Some(g) if g.trouble.is_some() && !self.tried_guard[0] => {
+                self.tried_guard[0] = true;
+                self.guard = None;
+                self.look_around_guard();
+                false
+            }
+            Some(g) if g.defender && !g.excluded && !self.tried_guard[1] => {
+                self.tried_guard[1] = true;
+                self.set_exclusion(true, false);
+                false
+            }
+            Some(g) => {
+                self.no_guard = self.no_guard.take().or(g.trouble.clone());
+                true
+            }
+        }
+    }
+
+    /// Starts a run, with the installer folders excluded from Windows Defender if they should be.
     fn install(&mut self, jobs: Vec<Job>) {
         if jobs.is_empty() || self.busy() {
             return;
         }
         let has_apps = jobs.iter().any(|j| matches!(j, Job::App(_)));
-        if has_apps && !self.asked_guard {
-            match &self.guard {
-                None => {
-                    self.held = Some(jobs);
-                    return;
-                }
-                Some(g) if g.defender && !g.excluded => {
-                    self.dialog = Some(Dialog::Exclude(jobs));
-                    return;
-                }
-                Some(_) => {}
-            }
+        if has_apps && !self.guarded() {
+            self.held = Some(jobs);
+            return;
         }
+        self.tried_guard = [false; 2];
         let ctx = self.ctx.clone();
         if self.view != View::Run {
             self.back_to = if self.view == View::EditApp { View::Apps } else { self.view };
         }
+        // A test of one app, most likely on the shop's own PC, is only about that app.
+        let whole = has_apps && !self.testing;
         let shop = &self.book.shop;
-        let card = (has_apps && !self.testing && !shop.paused && !shop.is_empty()).then(|| Card::new(shop, &self.folders));
-        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), card, places: Places::here() };
+        let extras = Extras {
+            bookmarks: if whole && !self.book.settings.no_bookmarks { self.book.bookmarks.clone() } else { Vec::new() },
+            card: (whole && !shop.paused && !shop.is_empty()).then(|| Card::new(shop, &self.folders)),
+            order: if whole { self.book.apps.iter().map(|a| a.id.clone()).collect() } else { Vec::new() },
+            no_guard: self.no_guard.take(),
+            session: self.session.clone(),
+        };
+        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), places: Places::here(), extras };
         self.queue = Some(Queue::start(jobs, self.folders.clone(), setup, move || ctx.request_repaint()));
         self.settled = false;
         self.busy_flag.store(true, Ordering::Relaxed);
@@ -931,6 +1003,7 @@ impl App {
                     })));
                 });
             }
+            Ask::Bookmarks => self.import_bookmarks(&path),
             Ask::MainFolder => {
                 let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Running(0)) else { return };
                 self.book.settings.main_folder = path.to_string_lossy().into_owned();
@@ -979,12 +1052,14 @@ impl App {
             View::Apps => self.apps_page(ui, area),
             View::Commands => self.commands_page(ui, area),
             View::Maintenance => self.maintenance_page(ui, area),
+            View::Starters => self.starters_page(ui, area),
             View::EditApp => self.edit_app_page(ui, area),
             View::Inside => self.inside_page(ui, area),
             View::Download => self.download_page(ui, area),
             View::Updates => self.updates_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
             View::EditShop => self.edit_shop_page(ui, area),
+            View::Bookmarks => self.bookmarks_page(ui, area),
             View::Specs => self.specs_page(ui, area),
             View::Logs => self.logs_page(ui, area),
             View::Log => self.log_page(ui, area),
@@ -1007,7 +1082,6 @@ impl App {
         let (title, body, other, yes, look) = match dialog {
             Dialog::DeleteApp(id) => (format!("Delete {}?", name(id)), "Its files are deleted from the drive too.".into(), "Cancel", "Delete", Look::Danger),
             Dialog::DeleteCommand(id) => (format!("Delete {}?", name(id)), String::new(), "Cancel", "Delete", Look::Danger),
-            Dialog::Exclude(_) => ("Exclude the installer folders from Windows Defender?".into(), "They aren't scanned until PM Installer closes.".into(), "Install without", "Exclude and install", Look::Primary),
             Dialog::CloseWhileBusy if !self.busy() => ("Close while it's still working?".into(), "What isn't finished is thrown away. Installers that were there before stay.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy => ("Close while it's still working?".into(), "Installs that have started carry on, but nothing checks whether they worked.".into(), "Keep going", "Close", Look::Danger),
             Dialog::Restart => ("Restart this PC now?".into(), String::new(), "Later", "Restart", Look::Primary),
@@ -1080,16 +1154,6 @@ impl App {
                 self.edit_command = None;
                 self.save();
                 self.go(View::Commands);
-            }
-            (Dialog::Exclude(jobs), yes) => {
-                self.asked_guard = true;
-                if yes {
-                    // Installs once the exclusion is in place and confirmed.
-                    self.held = Some(jobs);
-                    self.set_exclusion(true, false);
-                } else {
-                    self.install(jobs);
-                }
             }
             (Dialog::CloseWhileBusy, true) => self.leave(),
             (Dialog::CloseWhileBusy, false) => self.relaunch = false,

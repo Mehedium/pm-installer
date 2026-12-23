@@ -4,6 +4,7 @@ use crate::{
     book::{App, Book, Folders},
     files, installer,
     source::{self, Fetched, Have, Offer, Step},
+    starter::Starter,
     trouble::Trouble,
     zips,
 };
@@ -64,8 +65,9 @@ pub fn store(folders: &Folders, mut app: App, source: &Path, whole_folder: bool,
 }
 
 /// Puts another installer in place of the stored one, and leaves everything else in its folder
-/// alone. The old one goes once the new one is complete.
-fn replace(folders: &Folders, mut app: App, source: &Path, ico: Option<&[u8]>, step: &mut dyn FnMut(f32) -> bool) -> Result<App, Trouble> {
+/// alone. The old one goes once the new one is complete. `picture` is what becomes of the icon
+/// beside it.
+fn replace(folders: &Folders, mut app: App, source: &Path, picture: Picture, step: &mut dyn FnMut(f32) -> bool) -> Result<App, Trouble> {
     let name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let dir = folders.app(&app.id);
     let (old, target) = (dir.join(&app.file), dir.join(&name));
@@ -94,15 +96,21 @@ fn replace(folders: &Folders, mut app: App, source: &Path, ico: Option<&[u8]>, s
         return Err(failed(&e, &target));
     }
     let _ = fs::remove_file(&aside);
-    let picture = app.ico(folders);
-    let _ = match ico {
-        Some(ico) => fs::write(picture, ico),
-        None => fs::remove_file(picture),
+    let _ = match picture {
+        Picture::Stays => Ok(()),
+        Picture::New(ico) => fs::write(app.ico(folders), ico),
+        Picture::Goes => fs::remove_file(app.ico(folders)),
     };
     app.files.retain(|f| !f.path.eq_ignore_ascii_case(&app.file) && !f.path.eq_ignore_ascii_case(&name));
     app.files.insert(0, files::Record { path: name.clone(), size, sha256 });
     app.file = name;
     Ok(app)
+}
+
+enum Picture {
+    Stays,
+    New(Vec<u8>),
+    Goes,
 }
 
 pub enum Updated {
@@ -133,7 +141,8 @@ pub fn update(folders: &Folders, mut app: App, chosen: Option<Offer>, tell: &mut
         Fetched::New(got) => got,
     };
     let kind_of = |file: &Path| installer::detect(file).map_err(|e| Trouble::io("Couldn't read the download", &e).path("File", file));
-    let mut ico = None;
+    // One from inside a zip belongs to the file that was in there.
+    let mut picture = if app.zipped() { Picture::Goes } else { Picture::Stays };
     // How it's installed stays as it was set, unless it's another kind of installer now.
     if zips::is_zip(&got.file) {
         let list = zips::programs(&got.file)?;
@@ -143,7 +152,8 @@ pub fn update(folders: &Folders, mut app: App, chosen: Option<Offer>, tell: &mut
         if wanted.is_none() || found.kind != was {
             (app.kind, app.args, app.silent, app.portable) = (found.kind, found.args, found.silent, found.portable);
         }
-        (app.inside, app.from_drive, ico) = (found.inside, false, found.ico);
+        (app.inside, app.from_drive) = (found.inside, false);
+        picture = found.ico.map_or(Picture::Goes, Picture::New);
     } else {
         let (kind, args, silent) = kind_of(&got.file)?;
         if app.zipped() || kind != kind_of(&old).map_or(app.kind, |f| f.0) {
@@ -154,9 +164,40 @@ pub fn update(folders: &Folders, mut app: App, chosen: Option<Offer>, tell: &mut
     if !tell(Step::Storing(0.0)) {
         return Err(source::stopped());
     }
-    let mut app = replace(folders, app, &got.file, ico.as_deref(), &mut |share| tell(Step::Storing(share)))?;
+    let mut app = replace(folders, app, &got.file, picture, &mut |share| tell(Step::Storing(share)))?;
     (app.version, app.mark) = (got.version.clone(), got.mark.clone());
     Ok(Updated::New(app))
+}
+
+/// Downloads one of the ready-made apps and stores it under `id`, filled in and ready to install.
+pub fn add(folders: &Folders, starter: &Starter, id: String, tell: &mut dyn FnMut(Step) -> bool) -> Result<App, Trouble> {
+    let have = Have { file: starter.file.clone(), ..Have::default() };
+    let got = match source::fetch(&starter.link, None, &have, &folders.work, tell)? {
+        Fetched::New(got) => got,
+        Fetched::Several(all) => {
+            return Err(Trouble::new("Its file has another name now", "None of the files there is named like the one PM Installer knows, so it isn't clear which one to take.", "Add it by hand: paste this link, press Download and pick the file.")
+                .fact("Link", &starter.link)
+                .fact("Files there", all.iter().map(|o| o.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        Fetched::Same { .. } => return Err(source::stopped()),
+    };
+    let mut app = App { id, name: starter.name.clone(), link: starter.link.clone(), listed_as: starter.listed_as.clone(), version: got.version.clone(), mark: got.mark.clone(), ..App::default() };
+    // Not every installer carries the app's own icon, so it always gets the one that was on the list.
+    let mut ico = starter.icon();
+    if zips::is_zip(&got.file) {
+        let found = zips::look(&got.file, None, 32, &folders.work)?;
+        (app.inside, app.kind, app.args, app.silent, app.portable) = (found.inside, found.kind, found.args, found.silent, found.portable);
+        ico = ico.or(found.ico);
+    } else {
+        (app.kind, app.args, app.silent) = installer::detect(&got.file).map_err(|e| Trouble::io("Couldn't read the download", &e).path("File", &got.file))?;
+    }
+    if !starter.args.is_empty() && !app.portable {
+        (app.args, app.silent) = (starter.args.clone(), true);
+    }
+    if !tell(Step::Storing(0.0)) {
+        return Err(source::stopped());
+    }
+    store(folders, app, &got.file, false, ico.as_deref(), &mut |share| tell(Step::Storing(share)))
 }
 
 #[derive(Clone, Debug, PartialEq)]

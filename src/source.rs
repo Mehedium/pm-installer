@@ -1,9 +1,15 @@
-//! Where an app's installer can be downloaded: a project on GitHub, or a plain link to the file.
+//! Where an app's installer can be downloaded: a project on GitHub, a plain link to the file, or a
+//! web page that links to it.
 //!
 //! Nothing here touches the apps folder. A download lands on this PC and is checked. Only then does
 //! it take the place of the stored installer, in `tasks::update`.
 
-use crate::{files, net, trouble::Trouble, win};
+use crate::{
+    files,
+    net::{self, Answer},
+    trouble::Trouble,
+    win,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -218,6 +224,10 @@ impl Release {
 
     /// Everything in it that installs on these PCs, the likeliest first.
     fn offers(&self) -> Vec<Offer> {
+        self.fitting().into_iter().map(|a| self.offer(a)).collect()
+    }
+
+    fn fitting(&self) -> Vec<&Asset> {
         let other = |lower: &str| {
             ["linux", "darwin", "macos", "osx", "android", "freebsd", "symbols", "appimage"].iter().any(|part| lower.contains(part)) || words(lower).any(|w| ["mac", "source", "sources", "src", "pdb", "pdbs", "debug", "ios"].contains(&w))
         };
@@ -235,7 +245,7 @@ impl Release {
             let whole = ["standalone", "offline", "full"].iter().any(|part| lower.contains(part));
             (sort + if lower.contains("portable") { 3 } else { 0 }, arch(&lower), !whole, lower.len(), lower)
         });
-        all.into_iter().map(|a| self.offer(a)).collect()
+        all
     }
 
     /// The next version of `wanted`.
@@ -375,6 +385,117 @@ fn find(repo: &str, wanted: &str) -> Result<Found, Trouble> {
     })
 }
 
+// ───────────────────────────────────────────────────────────── web pages
+
+/// All of an answer, if it's a web page. A few servers call every file one, so what it starts with
+/// counts too.
+fn web_page(answer: &Answer) -> Result<Option<String>, Trouble> {
+    if !answer.header("Content-Type").contains("text/html") {
+        return Ok(None);
+    }
+    let (mut text, mut other) = (Vec::new(), false);
+    let result = answer.read(&mut |piece| {
+        text.extend_from_slice(piece);
+        other |= text.len() >= 16 && !is_page(&text[..text.len().min(64)]);
+        if other || text.len() > 8 << 20 { Err(stopped()) } else { Ok(()) }
+    });
+    if other { Ok(None) } else { result.map(|()| Some(String::from_utf8_lossy(&text).into_owned())) }
+}
+
+fn is_page(head: &[u8]) -> bool {
+    String::from_utf8_lossy(head).trim_start_matches(['\u{feff}', ' ', '\r', '\n', '\t']).starts_with('<')
+}
+
+/// Every address a page links to.
+fn links(html: &str, page: &str) -> Vec<String> {
+    // The same length as the original, so places in one are places in the other.
+    let lower = html.to_ascii_lowercase();
+    let mut all: Vec<String> = Vec::new();
+    for (at, _) in lower.match_indices("href=") {
+        let rest = &html[at + 5..];
+        let link = match rest.chars().next() {
+            Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next(),
+            _ => rest.split(|c: char| c.is_whitespace() || c == '>').next(),
+        };
+        if let Some(url) = link.and_then(|l| join(page, &l.trim().replace("&amp;", "&")))
+            && !all.contains(&url)
+        {
+            all.push(url);
+        }
+    }
+    all
+}
+
+/// The full address of a link on a page. Only encrypted ones count.
+fn join(page: &str, link: &str) -> Option<String> {
+    let link = link.split('#').next().filter(|l| !l.is_empty())?;
+    let (scheme, rest) = page.split_once("://")?;
+    let rest = rest.split(['?', '#']).next()?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let before_path = link.split(['/', '?']).next().unwrap_or_default();
+    let (host, path) = if let Some(rest) = link.strip_prefix("//") {
+        rest.split_at(rest.find('/')?)
+    } else if let Some((other, rest)) = link.split_once("://").filter(|_| before_path.ends_with(':')) {
+        if !other.eq_ignore_ascii_case("https") && !other.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        rest.split_at(rest.find('/')?)
+    } else if before_path.contains(':') {
+        return None;
+    } else if link.starts_with('/') {
+        (host, link)
+    } else {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let (link, query) = link.split_at(link.find('?').unwrap_or(link.len()));
+        let mut parts: Vec<&str> = folder.split('/').collect();
+        for part in link.split('/') {
+            match part {
+                "." => {}
+                ".." => _ = (parts.len() > 1).then(|| parts.pop()),
+                part => parts.push(part),
+            }
+        }
+        return Some(format!("{scheme}://{host}{}{}", encode(&parts.join("/")), encode(query)));
+    };
+    Some(format!("{scheme}://{host}{}", encode(path)))
+}
+
+/// The file at the end of an address.
+fn end_of(url: &str) -> String {
+    decode(url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().unwrap_or_default())
+}
+
+/// The installer behind a web page: the next version of `wanted`, or whatever there is. None if it
+/// links to no installer.
+fn find_on_page(html: &str, page: &str, wanted: &str) -> Result<Option<Found>, Trouble> {
+    let links = links(html, page);
+    let mut assets: Vec<Asset> = Vec::new();
+    for url in &links {
+        let name = end_of(url);
+        if runs(&name) && !assets.iter().any(|a| a.name == name) {
+            assets.push(Asset { name, browser_download_url: url.clone(), ..Asset::default() });
+        }
+    }
+    let release = Release { assets, ..Release::default() };
+    // The version is in the file's name, if anywhere.
+    let offer = |asset: &Asset| Offer { name: asset.name.clone(), url: asset.browser_download_url.clone(), version: version_in(&asset.name).unwrap_or_default().to_owned(), ..Offer::default() };
+    let fitting = release.fitting();
+    let next = alike(release.assets.iter().map(|a| a.name.as_str()), wanted).filter(|_| !wanted.is_empty()).and_then(|name| release.assets.iter().find(|a| a.name == name));
+    let one = next.or(fitting.first().copied().filter(|_| wanted.is_empty() && fitting.len() == 1));
+    let Some(one) = one else {
+        return Ok((!fitting.is_empty()).then(|| Found::Several(fitting.into_iter().map(offer).collect())));
+    };
+    let mut one = offer(one);
+    // Mirrors all over the world may serve the file itself, so its hash has to come from here.
+    if let Some(sum) = links.iter().find(|l| **l == format!("{}.sha256", one.url)) {
+        let answer = net::ask(sum, "")?;
+        if answer.code() == 200 {
+            one.sha256 = answer.text(1 << 16)?.get(..64).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default().to_lowercase();
+        }
+    }
+    Ok(Some(Found::One(one)))
+}
+
 // ───────────────────────────────────────────────────────────── downloading
 
 /// A folder for one download, gone once nobody needs it.
@@ -456,49 +577,73 @@ pub fn stopped() -> Trouble {
 /// someone picked out of several. `tell` returns false to stop.
 pub fn fetch(link: &str, chosen: Option<Offer>, have: &Have, work: &Path, tell: &mut dyn FnMut(Step) -> bool) -> Result<Fetched, Trouble> {
     tell(Step::Looking);
-    let (offer, title) = match (read(link)?, chosen) {
-        (Link::Project { repo, .. }, Some(offer)) => (Some(offer), repo.split('/').next_back().map(str::to_owned)),
+    let (mut offer, title, mut url) = match (read(link)?, chosen) {
+        (Link::Project { repo, .. }, Some(offer)) => (Some(offer), repo.split('/').next_back().map(str::to_owned), String::new()),
         (Link::Project { repo, file }, None) => {
             let offer = match find(&repo, if file.is_empty() { &have.file } else { &file })? {
                 Found::One(offer) => offer,
                 Found::Several(all) => return Ok(Fetched::Several(all)),
             };
-            (Some(offer), repo.split('/').next_back().map(str::to_owned))
+            (Some(offer), repo.split('/').next_back().map(str::to_owned), String::new())
         }
-        (Link::File(_), _) => (None, None),
+        (Link::File(url), chosen) => (chosen, None, url),
     };
     if !tell(Step::Looking) {
         return Err(stopped());
     }
-    // A project's file is known by its hash, or by its address, which has the version in it.
-    if let Some(offer) = &offer
-        && !have.sha256.is_empty()
-        && (offer.sha256 == have.sha256 || offer.sha256.is_empty() && offer.url == have.mark)
-    {
-        return Ok(Fetched::Same { version: offer.version.clone(), mark: offer.url.clone() });
+    let mut asked = None;
+    if offer.is_none() {
+        let question = match have.sha256.is_empty() {
+            false if have.mark.starts_with('"') || have.mark.starts_with("W/") => format!("If-None-Match: {}", have.mark),
+            // For a file found on a page, it's the file's address.
+            false if !have.mark.is_empty() && !have.mark.contains("://") => format!("If-Modified-Since: {}", have.mark),
+            _ => String::new(),
+        };
+        let answer = net::ask(&url, &question)?;
+        match answer.code() {
+            200 if !question.is_empty() && mark_of(&answer) == have.mark => return Ok(Fetched::Same { version: String::new(), mark: have.mark.clone() }),
+            200 => {}
+            304 if !question.is_empty() => return Ok(Fetched::Same { version: String::new(), mark: have.mark.clone() }),
+            _ => return Err(answer.refused()),
+        }
+        let kind = answer.header("Content-Type");
+        match web_page(&answer)? {
+            Some(html) => match find_on_page(&html, &answer.address(), &have.file)? {
+                Some(Found::One(found)) => offer = Some(found),
+                Some(Found::Several(all)) => return Ok(Fetched::Several(all)),
+                None => return Err(no_installer(b"<", &kind, &url)),
+            },
+            None if kind.contains("text/html") => asked = Some(net::ask(&url, "")?),
+            None => asked = Some(answer),
+        }
     }
-    let url = match (&offer, read(link)?) {
-        (Some(offer), _) => offer.url.clone(),
-        (None, Link::File(url)) => url,
-        (None, _) => unreachable!("a project always has an offer by now"),
+    // One of a project or a page is known by its hash, or by its address when the version is in it.
+    if let Some(offer) = &offer {
+        if !have.sha256.is_empty() && (offer.sha256 == have.sha256 || offer.sha256.is_empty() && !offer.version.is_empty() && offer.url == have.mark) {
+            return Ok(Fetched::Same { version: offer.version.clone(), mark: offer.url.clone() });
+        }
+        url = offer.url.clone();
+    }
+    let answer = match asked {
+        Some(answer) => answer,
+        None => {
+            let mut answer = net::ask(&url, "")?;
+            // Sites with many mirrors now and then pick one that isn't encrypted. Another try
+            // gets another mirror.
+            for _ in 0..3 {
+                if !(300..400).contains(&answer.code()) {
+                    break;
+                }
+                answer = net::ask(&url, "")?;
+            }
+            answer
+        }
     };
-    let ask = match offer.is_none() && !have.sha256.is_empty() {
-        true if have.mark.starts_with('"') || have.mark.starts_with("W/") => format!("If-None-Match: {}", have.mark),
-        true if !have.mark.is_empty() => format!("If-Modified-Since: {}", have.mark),
-        _ => String::new(),
-    };
-    let answer = net::ask(&url, &ask)?;
-    let mark = match &offer {
-        Some(offer) => offer.url.clone(),
-        None => Some(answer.header("ETag")).filter(|t| !t.is_empty()).unwrap_or_else(|| answer.header("Last-Modified")),
-    };
+    if answer.code() != 200 {
+        return Err(answer.refused());
+    }
+    let mark = offer.as_ref().map_or_else(|| mark_of(&answer), |o| o.url.clone());
     let address = answer.address();
-    match answer.code() {
-        200 if offer.is_none() && !ask.is_empty() && mark == have.mark => return Ok(Fetched::Same { version: String::new(), mark }),
-        200 => {}
-        304 if !ask.is_empty() => return Ok(Fetched::Same { version: String::new(), mark: have.mark.clone() }),
-        _ => return Err(answer.refused()),
-    }
 
     let hold = Scratch::new(work).map_err(|e| Trouble::io("Couldn't save the download", &e).path("Folder", work))?;
     let part = hold.0.join("download");
@@ -527,7 +672,7 @@ pub fn fetch(link: &str, chosen: Option<Offer>, have: &Have, work: &Path, tell: 
     }
     let sha256 = files::hex(&sha.finalize());
     if let Some(offer) = offer.as_ref().filter(|o| !o.sha256.is_empty() && o.sha256 != sha256) {
-        return Err(Trouble::new("The download is damaged", "It isn't the file that's on GitHub, so it was thrown away.", "Try again. If it keeps happening, something on this network changes downloads.")
+        return Err(Trouble::new("The download is damaged", "It isn't the file its maker published, so it was thrown away.", "Try again. If it keeps happening, something on this network changes downloads.")
             .fact("Address", &url)
             .fact("SHA-256", &sha256)
             .fact("Should be", &offer.sha256));
@@ -541,13 +686,18 @@ pub fn fetch(link: &str, chosen: Option<Offer>, have: &Have, work: &Path, tell: 
     let place = hold.0.join(&name);
     files::rename(&part, &place).map_err(|e| failed(&e))?;
     let version = match &offer {
-        Some(offer) => offer.version.clone(),
-        None => version_in(&name).map(str::to_owned).or_else(|| version_inside(&place)).or_else(|| version_in(address.split_once("://")?.1.split_once('/')?.1.split('?').next()?).map(str::to_owned)).unwrap_or_default(),
+        Some(offer) if !offer.version.is_empty() => offer.version.clone(),
+        _ => version_in(&name).map(str::to_owned).or_else(|| version_inside(&place)).or_else(|| version_in(address.split_once("://")?.1.split_once('/')?.1.split('?').next()?).map(str::to_owned)).unwrap_or_default(),
     };
     if sha256 == have.sha256 {
         return Ok(Fetched::Same { version, mark });
     }
     Ok(Fetched::New(Got { file: place, version, mark, link: link.trim().to_owned(), title, _hold: Arc::new(hold) }))
+}
+
+/// What the server calls this version of a file.
+fn mark_of(answer: &Answer) -> String {
+    Some(answer.header("ETag")).filter(|t| !t.is_empty()).unwrap_or_else(|| answer.header("Last-Modified"))
 }
 
 /// What a file that starts like this can be called.
@@ -561,9 +711,8 @@ fn endings(head: &[u8]) -> &'static [&'static str] {
 }
 
 fn no_installer(head: &[u8], kind: &str, url: &str) -> Trouble {
-    let page = kind.contains("text/html") || String::from_utf8_lossy(head).trim_start_matches(['\u{feff}', ' ', '\r', '\n', '\t']).starts_with('<');
-    let trouble = if page {
-        Trouble::new("That link opens a web page", "It leads to a page to read, not to the installer itself.", "On that page, right-click the download button, copy its link and use that. If the site only starts downloads in a browser, download it there and pick the file.")
+    let trouble = if kind.contains("text/html") || is_page(head) {
+        Trouble::new("That link opens a web page", "It leads to a page to read, and none of the links on it is an installer.", "On that page, right-click the download button, copy its link and use that. If the site only starts downloads in a browser, download it there and pick the file.")
     } else {
         Trouble::new("That link isn't an installer", "The file is neither an exe, an MSI, an MSIX nor a zip.", "Look for a Windows download on the app's site.")
     };
@@ -840,8 +989,77 @@ mod tests {
                 say(link, &Have { file: "a.exe".into(), sha256: "ours".into(), mark });
             }
         }
-        say("https://www.7-zip.org/download.html", &Have::default());
+        // Pages with a new link for every version.
+        for (link, file) in [("https://www.7-zip.org/download.html", "7z2408-x64.exe"), ("https://www.voidtools.com/downloads/", "Everything-1.4.1.1026.x64-Setup.exe"), ("https://www.sumatrapdfreader.org/download-free-pdf-viewer", "SumatraPDF-3.5.2-64-install.exe"), ("https://download.videolan.org/pub/videolan/vlc/last/win64/", "vlc-3.0.20-win64.exe")] {
+            if let Some(mark) = say(link, &old(file)) {
+                say(link, &Have { file: file.into(), sha256: "ours".into(), mark });
+            }
+        }
         say("https://no-such-site.example/setup.exe", &Have::default());
+    }
+
+    #[test]
+    fn joins_the_links_of_a_page() {
+        let page = "https://e.com/pub/last/?C=N";
+        for (link, url) in [
+            ("App-1.exe", "https://e.com/pub/last/App-1.exe"),
+            ("./My App.exe?a=1&b=/x", "https://e.com/pub/last/My%20App.exe?a=1&b=/x"),
+            ("../old/App-0.exe#top", "https://e.com/pub/old/App-0.exe"),
+            ("../../../App.exe", "https://e.com/App.exe"),
+            ("/dl/App.exe", "https://e.com/dl/App.exe"),
+            ("//get.e.com/App.exe", "https://get.e.com/App.exe"),
+            ("http://get.e.com/App.exe", "https://get.e.com/App.exe"),
+            ("HTTPS://get.e.com/App.exe?to=http://x", "https://get.e.com/App.exe?to=http://x"),
+        ] {
+            assert_eq!(join(page, link).as_deref(), Some(url), "{link}");
+        }
+        for link in ["", "#top", "mailto:a@e.com", "javascript:go('/a.exe')", "ftp://e.com/a.exe", "//e.com"] {
+            assert_eq!(join(page, link), None, "{link}");
+        }
+        assert_eq!(join("https://e.com", "a.exe").as_deref(), Some("https://e.com/a.exe"));
+        let html = "<a HREF='a.exe'>ছ</a><a href=b.exe>B</a><a href=\"a.exe\">again</a><a href=\"c.exe?x=1&amp;y=2\"";
+        assert_eq!(links(html, "https://e.com/"), ["https://e.com/a.exe", "https://e.com/b.exe", "https://e.com/c.exe?x=1&y=2"]);
+    }
+
+    #[test]
+    fn finds_the_newest_file_on_a_page() {
+        let work = scratch("page");
+        let page = |html: &str| web::put("/site/downloads/", Reply { headers: "Content-Type: text/html; charset=utf-8\r\n".into(), ..Reply::new(200, html.as_bytes()) });
+        let link = format!("{}/site/downloads/", web::base());
+        let body = b"MZ version two of the tool";
+        let sha = files::hex(&Sha256::digest(body));
+        web::put("/site/Tool-2.0.x64-Setup.exe", Reply::new(200, body));
+        web::put("/site/downloads/Tool-2.0.x86-Setup.exe", Reply::new(200, b"MZ version two for old PCs"));
+        web::put("/site/Tool-2.0.x64-Setup.exe.sha256", Reply::new(200, format!("{sha} *Tool-2.0.x64-Setup.exe").as_bytes()));
+        page("<!DOCTYPE html><a href=\"../Tool-2.0.x64-Setup.exe\">64</a><a href=\"/site/Tool-2.0.x64-Setup.exe.sha256\">hash</a><a href=\"Tool-2.0.x86-Setup.exe\">32</a><a href=\"Tool-2.1.0b.x64-Setup.exe\">beta</a><a href=\"/a.zip.html\">more</a><a href=\"Tool-2.0.arm64-Setup.exe\">");
+        let old = Have { file: "Tool-1.9.1.x64-Setup.exe".into(), sha256: "old".into(), mark: String::new() };
+        let got = new(go(&link, &old, &work));
+        assert_eq!((got.file.file_name().unwrap().to_str(), got.version.as_str(), got.title.as_deref()), (Some("Tool-2.0.x64-Setup.exe"), "2.0", None));
+        // The same file is known by its hash, or by its address with the version in it.
+        let same = |have: &Have| matches!(go(&link, have, &work), Ok(Fetched::Same { version, .. }) if version == "2.0");
+        let known = Have { mark: got.mark.clone(), ..old.clone() };
+        assert!(same(&Have { sha256: sha.clone(), ..old.clone() }) && !same(&known), "its hash says it's another one");
+        web::put("/site/Tool-2.0.x64-Setup.exe.sha256", Reply::new(404, b""));
+        assert!(same(&known));
+        web::put("/site/Tool-2.0.x64-Setup.exe.sha256", Reply::new(200, format!("{sha} *Tool-2.0.x64-Setup.exe").as_bytes()));
+        drop(got);
+
+        // A new app has to be told which one, and gets just that.
+        let Ok(Fetched::Several(all)) = go(&link, &Have::default(), &work) else { panic!("it should have asked") };
+        assert_eq!(all.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Tool-2.0.x64-Setup.exe", "Tool-2.1.0b.x64-Setup.exe", "Tool-2.0.x86-Setup.exe"]);
+        let Ok(Fetched::New(got)) = fetch(&link, Some(all[2].clone()), &Have::default(), &work, &mut |_| true) else { panic!() };
+        assert_eq!(fs::read(&got.file).unwrap(), b"MZ version two for old PCs");
+        drop(got);
+
+        // A mirror with something else in it, and a page with nothing.
+        web::put("/site/Tool-2.0.x64-Setup.exe", Reply::new(200, b"MZ not what it should be"));
+        assert_eq!(go(&link, &old, &work).err().map(|t| t.what), Some("The download is damaged".into()));
+        page("<html><a href=\"/about\">About</a>");
+        assert_eq!(go(&link, &old, &work).err().map(|t| t.what), Some("That link opens a web page".into()));
+        // An installer the server calls a web page is still one.
+        web::put("/site/odd", Reply { headers: "Content-Type: text/html\r\n".into(), ..Reply::new(200, b"MZ called a page by its server") });
+        assert_eq!(new(go(&format!("{}/site/odd", web::base()), &Have::default(), &work)).file.file_name().unwrap(), "odd.exe");
+        assert!(!work.exists());
     }
 
     #[test]

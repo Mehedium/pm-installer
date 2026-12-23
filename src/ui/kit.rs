@@ -473,7 +473,39 @@ pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
                 p.rect_stroke(Rect::from_center_size(centre + vec2(x, 5.8), vec2(6.0, 4.6)), 1.0, pen, StrokeKind::Middle);
             }
         }
+        Glyph::Shield => path(&[(0.0, -8.5), (7.0, -6.0), (7.0, 0.5), (4.5, 5.0), (0.0, 8.5), (-4.5, 5.0), (-7.0, 0.5), (-7.0, -6.0), (0.0, -8.5)]),
+        Glyph::Bookmark => path(&[(-5.0, -8.0), (5.0, -8.0), (5.0, 8.0), (0.0, 3.5), (-5.0, 8.0), (-5.0, -8.0)]),
+        Glyph::Card => {
+            frame(19.0, 13.0, 0.0, 2.0);
+            p.circle_stroke(centre + vec2(-4.5, -1.5), 1.9, pen);
+            path(&[(-7.0, 3.5), (-2.0, 3.5)]);
+            path(&[(1.5, -2.0), (6.5, -2.0)]);
+            path(&[(1.5, 2.0), (6.5, 2.0)]);
+        }
+        Glyph::Pin => {
+            path(&[(-4.0, -8.0), (4.0, -8.0)]);
+            path(&[(-2.5, -8.0), (-3.0, -1.5), (-6.0, 2.0), (6.0, 2.0), (3.0, -1.5), (2.5, -8.0)]);
+            path(&[(0.0, 2.0), (0.0, 8.5)]);
+        }
     }
+}
+
+/// Where a newer version of an app comes from: a globe for one with a download link, a drive for one
+/// that was only added here. Returns where the text after it starts.
+pub fn origin(ui: &Ui, left: Pos2, linked: bool, colour: Color32) -> f32 {
+    let p = ui.painter();
+    let pen = Stroke::new(1.2, colour);
+    let c = left + vec2(7.0, 0.0);
+    if linked {
+        p.circle_stroke(c, 6.0, pen);
+        p.add(egui::epaint::EllipseShape::stroke(c, vec2(2.7, 6.0), pen));
+        p.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], pen);
+    } else {
+        p.rect_stroke(Rect::from_center_size(c, vec2(13.0, 9.0)), 2.0, pen, StrokeKind::Middle);
+        p.line_segment([c + vec2(-6.0, 1.0), c + vec2(6.0, 1.0)], pen);
+        p.circle_filled(c + vec2(3.8, 2.8), 0.9, colour);
+    }
+    left.x + 20.0
 }
 
 /// The surface behind one item of a list or one part of a page.

@@ -405,6 +405,7 @@ $timer.Start()
     #[test]
     #[ignore = "opens a window"]
     fn notices_a_console() {
+        win::TERMINAL_COUNTS.store(true, Ordering::Relaxed);
         for (cmd, script) in [(true, "ping -n 2 127.0.0.1 >nul\nstart /min cmd /c ping -n 3 127.0.0.1\nping -n 5 127.0.0.1 >nul"), (false, "Start-Sleep 1; cmd /c 'start /min /wait cmd /c ping -n 3 127.0.0.1'")] {
             let since = Instant::now();
             let out = command(script, cmd, None, &work(), &AtomicBool::new(false), &mut |_| {}).unwrap();

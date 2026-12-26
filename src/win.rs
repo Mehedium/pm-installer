@@ -59,6 +59,10 @@ pub struct Program {
 // The handles belong to this value alone and Windows lets any thread use them.
 unsafe impl Send for Program {}
 
+/// Only for the test that opens a console, which runs alone.
+#[cfg(test)]
+pub static TERMINAL_COUNTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Program {
     /// Starts `command` in `dir`. With `output`, it gets no window and writes there instead.
     pub fn start(command: &str, dir: &Path, output: Option<&Path>) -> io::Result<Program> {
@@ -172,7 +176,11 @@ impl Program {
             let mut name = [0u16; 64];
             let len = GetClassNameW(window as HWND, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
             // Windows Terminal shows the consoles of other programs, and doesn't say whose.
-            if String::from_utf16_lossy(&name[..len]) == "CASCADIA_HOSTING_WINDOW_CLASS" {
+            let terminal = String::from_utf16_lossy(&name[..len]) == "CASCADIA_HOSTING_WINDOW_CLASS";
+            // Tests that run side by side would see each other's.
+            #[cfg(test)]
+            let terminal = terminal && TERMINAL_COUNTS.load(std::sync::atomic::Ordering::Relaxed);
+            if terminal {
                 return true;
             }
             let mut pid = 0;

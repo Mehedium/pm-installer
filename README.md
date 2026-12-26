@@ -237,7 +237,7 @@ You need [Rust](https://rustup.rs) with the MSVC tools and a Windows SDK.
 
 `demo.ps1` opens it with dummy data: the installers, antivirus and restart are all pretend. `cargo test --features dev` runs the tests. The rules the app follows are in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
-To release, set the version in `Cargo.toml`, then push a tag such as `v0.7.0`. A workflow tests, builds and publishes it.
+To release, set the version in `Cargo.toml`, then push a tag such as `v0.8.0`. A workflow tests, builds and publishes it.
 
 ## Licence
 

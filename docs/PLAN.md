@@ -4,14 +4,14 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 
 | Phase | What | State |
 |---|---|---|
-| 1 | Quick fixes | Done on 26-12-2026, not released yet |
-| 2 | Sync between the main PC and the flash drive | Done on 26-12-2026, not released yet |
-| 3 | Shop and PC setup | Done on 26-12-2026, not released yet |
-| 4 | Commands and license copying | Done on 26-12-2026, not released yet |
-| 5 | PC specs and battery | Done on 26-12-2026, not released yet |
+| 1 | Quick fixes | Done on 26-12-2026, released in 0.8.0 |
+| 2 | Sync between the main PC and the flash drive | Done on 26-12-2026, released in 0.8.0 |
+| 3 | Shop and PC setup | Done on 26-12-2026, released in 0.8.0 |
+| 4 | Commands and license copying | Done on 26-12-2026, released in 0.8.0 |
+| 5 | PC specs and battery | Done on 26-12-2026, released in 0.8.0 |
 | 6 | Drivers | Done on 26-12-2026. Saving and putting back was taken out again in phase 8 |
-| 7 | Bloat remover and speed | Done on 26-12-2026, not released yet |
-| 8 | What the user changed after trying it, and Troubleshooting | Done on 26-12-2026, not released yet |
+| 7 | Bloat remover and speed | Done on 26-12-2026, released in 0.8.0 |
+| 8 | What the user changed after trying it, and Troubleshooting | Done on 26-12-2026, released in 0.8.0 |
 
 ## Rules for every chat
 

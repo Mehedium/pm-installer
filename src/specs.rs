@@ -1,14 +1,22 @@
 //! What's inside this PC, in words. Windows answers through one PowerShell script that only
 //! reads, and works without internet.
 
-use crate::{files::size_text, shell, trouble::Trouble, when, win};
-use std::{collections::HashMap, path::Path, time::Duration};
+use crate::{files::size_text, health, shell, trouble::Trouble, when, win};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Glyph {
     Processor,
     Memory,
     Storage,
+    /// A drive that's only plugged in for now, so it stands out from what belongs to the PC.
+    Stick,
     Graphics,
     Screen,
     Windows,
@@ -31,6 +39,14 @@ pub enum Glyph {
     Picture,
 }
 
+/// How good something still is.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub enum Zone {
+    Bad,
+    Caution,
+    Good,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
     /// Starts the next one of several, such as a second disk.
@@ -38,8 +54,19 @@ pub enum Row {
     Fact(&'static str, String),
     /// How much of something is used. `tight` when that's a problem.
     Bar { left: String, right: String, share: f32, tight: bool },
+    /// How worn it is. `at` goes from the bad end of its zone, 0, to the good end, 1.
+    Health { zone: Zone, at: f32, said: String },
+    /// Worth knowing without being wrong.
+    Note(&'static str),
     /// Something that's wrong.
     Warning(String),
+}
+
+impl Row {
+    /// Whether the simple view has it too.
+    pub fn matters(&self) -> bool {
+        matches!(self, Row::Health { .. } | Row::Note(_) | Row::Warning(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,14 +75,29 @@ pub struct Block {
     pub title: &'static str,
     /// The main thing about it.
     pub name: String,
+    /// The few facts that matter, for the simple view. `tight` when they're a problem.
+    pub brief: String,
+    pub tight: bool,
+    /// Everything, for the detailed one.
     pub rows: Vec<Row>,
 }
 
 pub fn read(work: &Path) -> Result<Vec<Block>, Trouble> {
+    // Each is asked on its own, so one that hangs costs neither the others nor much time.
+    let (tell, told) = mpsc::channel();
+    for n in 0..=16 {
+        let tell = tell.clone();
+        thread::spawn(move || tell.send(if n < 16 { health::disk(n) } else { health::batteries() }));
+    }
+    drop(tell);
     let out = shell::run_within(include_str!("specs.ps1"), work, Duration::from_secs(60)).map_err(|e| Trouble::io("PowerShell didn't start", &e))?;
     let (total, free) = win::memory();
     let native = format!("#ram\ntotal\t{total}\nfree\t{free}\n#tpm\nversion\t{}\n", win::tpm());
-    let blocks = blocks(&format!("{native}{}", out.text));
+    let (mut own, until) = (String::new(), Instant::now() + Duration::from_secs(5));
+    while let Ok(text) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        own += &text;
+    }
+    let blocks = blocks(&format!("{native}{own}{}", out.text));
     if blocks.iter().any(|b| b.glyph == Glyph::Windows) {
         return Ok(blocks);
     }
@@ -78,6 +120,8 @@ pub fn text(blocks: &[Block]) -> String {
                 Row::Name(name) => format!("  {name}\n"),
                 Row::Fact(what, value) => format!("{deep}{what}: {value}\n"),
                 Row::Bar { left, right, .. } => format!("{deep}{}: {right}\n", left.trim_end_matches(':')),
+                Row::Health { said, .. } => format!("{deep}Health: {said}\n"),
+                Row::Note(text) => format!("{deep}{text}\n"),
                 Row::Warning(text) => format!("{deep}{text}\n"),
             };
             if matches!(row, Row::Name(_)) {
@@ -164,6 +208,106 @@ fn processor(name: &str) -> String {
     short.strip_suffix(" CPU").unwrap_or(short).to_owned()
 }
 
+/// The number with what it counts, or nothing for 0.
+fn some(n: u64, unit: &str) -> String {
+    if n > 0 { format!("{n}{unit}") } else { String::new() }
+}
+
+/// `29140` milliwatt hours as `29.1 Wh`, and the same for watts and volts.
+fn thousandths(n: u64, unit: &str) -> String {
+    if n > 0 { format!("{} {unit}", (n as f64 / 100.0).round() / 10.0) } else { String::new() }
+}
+
+/// Which zone a percentage is in, and where in it.
+fn zoned(percent: f32, caution: f32, good: f32) -> (Zone, f32) {
+    let (zone, from, to) = if percent >= good {
+        (Zone::Good, good, 100.0)
+    } else if percent >= caution {
+        (Zone::Caution, caution, good)
+    } else {
+        (Zone::Bad, 0.0, caution)
+    };
+    (zone, ((percent - from) / (to - from)).clamp(0.0, 1.0))
+}
+
+fn health(zone: Zone, at: f32, why: &str) -> Row {
+    Row::Health { zone, at, said: list([format!("{zone:?}"), why.to_owned()]) }
+}
+
+/// How a disk is doing. An SSD counts its wear. A hard disk only counts sectors that went bad, are
+/// waiting to be replaced or can't be read. Windows' own warning counts for more than either.
+fn disk_health(disk: &Found, own: &Found) -> Vec<Row> {
+    let (hard, bus, wear) = (disk.number("media") == 3, disk.number("bus"), disk.number("wear"));
+    let left = if own.has("left") {
+        Some(own.number("left").min(100))
+    } else {
+        // Windows says 0 for many SSDs that don't tell it.
+        (!hard && disk.has("wear") && wear <= 100 && (wear > 0 || bus == 17)).then(|| 100 - wear)
+    };
+    let mut found = None;
+    let mut others: Vec<(&str, u64)> = Vec::new();
+    if let Some(left) = left {
+        let (zone, at) = zoned(left as f32, 10.0, 30.0);
+        found = Some((zone, at, format!("{left}%")));
+    } else if hard && SECTORS.iter().any(|s| own.has(s.0)) {
+        let (bad, stuck) = (own.number("bad"), own.number("waiting").max(own.number("unreadable")));
+        others = SECTORS.into_iter().map(|(name, _)| (name, own.number(name))).filter(|(_, n)| *n > 0).collect();
+        let worst = (bad as f32 / 100.0).max(stuck as f32 / 10.0);
+        let (zone, at) = if worst == 0.0 {
+            (Zone::Good, 1.0)
+        } else if worst < 1.0 {
+            (Zone::Caution, 1.0 - worst)
+        } else {
+            (Zone::Bad, 0.9 / worst)
+        };
+        // The first kind is said beside the bar, any others below it.
+        let why = if others.is_empty() { "no bad sectors".into() } else { let (name, n) = others.remove(0); format!("{n} {name} {}", sectors(n)) };
+        found = Some((zone, at, why));
+    }
+    let said = match disk.number("health") {
+        _ if own.number("failing") == 1 => Some(Zone::Bad),
+        1 => Some(Zone::Caution),
+        2 => Some(Zone::Bad),
+        _ => None,
+    };
+    if let Some(said) = said
+        && found.as_ref().is_none_or(|f| f.0 > said)
+    {
+        found = Some((said, 0.5, String::new()));
+    }
+    let Some((zone, at, why)) = found else { return vec![Row::Note("Doesn't report its health")] };
+    let mut rows = vec![health(zone, at, &why)];
+    if said == Some(Zone::Bad) || hard && zone == Zone::Bad {
+        rows.push(Row::Warning("This disk is failing. Copy its files now".into()));
+    } else if said.is_some() {
+        rows.push(Row::Warning("Windows warns that this disk may fail. Copy its files now".into()));
+    }
+    rows.extend(others.into_iter().filter_map(|(name, n)| Some(Row::Fact(SECTORS.into_iter().find(|s| s.0 == name)?.1, format!("{n} {}", sectors(n))))));
+    rows
+}
+
+/// What a hard disk counts, and what it's called in a list.
+const SECTORS: [(&str, &str); 3] = [("bad", "Bad"), ("waiting", "Waiting"), ("unreadable", "Unreadable")];
+
+fn sectors(n: u64) -> &'static str {
+    if n == 1 { "sector" } else { "sectors" }
+}
+
+/// What a battery is made of. Batteries shorten it in many ways.
+fn chemistry(code: &str) -> String {
+    let short: String = code.to_lowercase().chars().filter(char::is_ascii_alphabetic).collect();
+    match short.as_str() {
+        "lion" | "lii" | "liion" => "Lithium-ion",
+        "lip" | "lipo" | "lipoly" | "lp" => "Lithium polymer",
+        "nimh" => "Nickel metal hydride",
+        "nicd" => "Nickel cadmium",
+        "pbac" => "Lead acid",
+        _ => code,
+    }
+    .to_owned()
+}
+
+/// Always in this order, the same on every PC.
 fn blocks(raw: &str) -> Vec<Block> {
     let mut found: Vec<(&str, Found)> = Vec::new();
     for line in raw.lines() {
@@ -177,19 +321,20 @@ fn blocks(raw: &str) -> Vec<Block> {
     let nothing = Found(HashMap::new());
     let one = |section: &str| found.iter().find(|(s, _)| *s == section).map_or(&nothing, |(_, f)| f);
     let mut blocks = Vec::new();
-    let mut add = |glyph, title, name: String, rows: Vec<Row>| {
+    let mut add = |glyph, title, name: String, (brief, tight): (String, bool), rows: Vec<Row>| {
         // Facts Windows couldn't give are left out, and so is a block without any.
         let rows: Vec<Row> = rows.into_iter().filter(|r| !matches!(r, Row::Fact(_, v) if v.is_empty())).collect();
         if !name.is_empty() || !rows.is_empty() {
-            blocks.push(Block { glyph, title, name, rows });
+            blocks.push(Block { glyph, title, name, brief, tight, rows });
         }
     };
 
     for c in all("cpu") {
         let (cores, threads, mhz) = (c.number("cores"), c.number("threads"), c.number("mhz"));
-        add(Glyph::Processor, "Processor", processor(&c.text("name")), vec![
+        let speed = if mhz > 0 { format!("{:.1} GHz", mhz as f64 / 1000.0) } else { String::new() };
+        add(Glyph::Processor, "Processor", processor(&c.text("name")), (list([some(cores, if cores == 1 { " core" } else { " cores" }), speed.clone()]), false), vec![
             Row::Fact("Cores", if cores > 0 { format!("{cores}, {threads} threads") } else { String::new() }),
-            Row::Fact("Base speed", if mhz > 0 { format!("{:.1} GHz", mhz as f64 / 1000.0) } else { String::new() }),
+            Row::Fact("Base speed", speed),
             Row::Fact("Socket", c.text("socket")),
         ]);
     }
@@ -227,7 +372,9 @@ fn blocks(raw: &str) -> Vec<Block> {
         let used = total.saturating_sub(free);
         let share = used as f32 / total as f32;
         let mut rows = vec![Row::Bar { left: "In use".into(), right: format!("{} of {}", size_text(used), size_text(total)), share, tight: share > 0.9 }];
-        rows.push(Row::Fact("Slots", if slots > 0 && sticks.len() as u64 <= slots { format!("{} of {slots} filled", sticks.len()) } else { String::new() }));
+        let filled = if slots > 0 && sticks.len() as u64 <= slots { format!("{} of {slots}", sticks.len()) } else { String::new() };
+        let brief = if filled.is_empty() { sticks.first().map(|s| speed(s)).unwrap_or_default() } else { format!("{filled} slots filled") };
+        rows.push(Row::Fact("Slots", if filled.is_empty() { filled } else { filled + " filled" }));
         // Modules of the same kind share a line.
         let mut modules: Vec<(String, usize)> = Vec::new();
         for s in &sticks {
@@ -241,61 +388,60 @@ fn blocks(raw: &str) -> Vec<Block> {
             rows.push(if n > 1 { Row::Fact("Modules", format!("{n} × {text}")) } else { Row::Fact("Module", text) });
         }
         let name = format!("{} {}", whole_gb(if fitted >= total { fitted } else { total }), sticks.first().map_or("", |s| kind(s)));
-        add(Glyph::Memory, "Memory", name.trim().to_owned(), rows);
+        add(Glyph::Memory, "Memory", name.trim().to_owned(), (brief, false), rows);
     }
 
-    let (mut disks, drives) = (all("disk"), all("drive"));
-    disks.sort_by_key(|d| (d.number("bus") == 7, d.number("id")));
-    if !drives.is_empty() || !disks.is_empty() {
-        let bar = |d: &&&Found| {
-            let (size, free) = (d.number("bytes"), d.number("free"));
-            let share = 1.0 - free as f32 / size.max(1) as f32;
-            let full = share > 0.9 || (d.text("letter") == "C:" && free < 10 << 30);
-            Row::Bar { left: format!("{} {}", d.text("letter"), d.text("name")).trim().to_owned(), right: format!("{} free of {}", size_text(free), size_text(size)), share, tight: full }
+    let (mut disks, drives, smart) = (all("disk"), all("drive"), all("smart"));
+    let id = |d: &Found| d.0.get("id").copied().unwrap_or("?").to_owned();
+    let on = |disk: &Found| drives.iter().filter(|d| d.0.get("disk") == Some(&id(disk).as_str())).copied().collect::<Vec<_>>();
+    let room = |free: u64, size: u64| format!("{} free of {}", size_text(free), size_text(size));
+    let used = |d: &Found| 1.0 - d.number("free") as f32 / d.number("bytes").max(1) as f32;
+    let full = |d: &Found| used(d) > 0.9 || (d.text("letter") == "C:" && d.number("free") < 10 << 30);
+    let bar = |d: &Found| Row::Bar { left: format!("{} {}", d.text("letter"), d.text("name")).trim().to_owned(), right: room(d.number("free"), d.number("bytes")), share: used(d), tight: full(d) };
+    // The one with Windows, then other SSDs, then hard disks, then what's only plugged in.
+    disks.sort_by_key(|d| {
+        let rank = match (d.number("media"), d.number("bus")) {
+            _ if on(d).iter().any(|v| v.text("letter") == "C:") => 0,
+            (_, 7) => 3,
+            (4, _) | (_, 12 | 13 | 17) => 1,
+            _ => 2,
         };
-        let id = |d: &Found| d.0.get("id").copied().unwrap_or("?").to_owned();
-        let on = |disk: &Found| drives.iter().filter(|d| d.0.get("disk") == Some(&id(disk).as_str())).collect::<Vec<_>>();
-        // Flash drives, like the one this app is on, aren't part of the PC.
-        let built_in: Vec<&&Found> = disks.iter().filter(|d| d.number("bus") != 7).collect();
-        let kind = |disk: &Found| {
-            let media = match (disk.number("media"), disk.number("bus")) {
-                (_, 17) => "NVMe SSD",
-                (_, 7) => "USB drive",
-                (_, 12 | 13) => "eMMC",
-                (4, _) => "SSD",
-                (3, _) => "hard disk",
-                _ => "disk",
-            };
-            format!("{} {media}", label_size(disk.number("bytes")))
+        (rank, d.number("id"))
+    });
+    for disk in &disks {
+        let kind = match (disk.number("media"), disk.number("bus")) {
+            (_, 17) => "NVMe SSD",
+            (_, 7) => "USB drive",
+            (_, 12 | 13) => "eMMC",
+            (4, _) => "SSD",
+            (3, _) => "hard disk",
+            _ => "disk",
         };
-        let name = match &built_in[..] {
-            [] => String::new(),
-            [one] => kind(one),
-            several => {
-                let sum = |name: &str| several.iter().flat_map(|d| on(d)).map(|d| d.number(name)).sum::<u64>();
-                format!("{} free of {}", size_text(sum("free")), size_text(sum("bytes")))
+        let own = smart.iter().find(|s| id(s) == id(disk)).copied().unwrap_or(&nothing);
+        // What the disk says itself, or else what Windows knows.
+        let either = |name: &str| if own.has(name) { own.number(name) } else { disk.number(name) };
+        let mut rows = vec![Row::Fact("Model", disk.text("name"))];
+        rows.extend(disk_health(disk, own));
+        rows.push(Row::Fact("Hours of use", some(either("hours"), "")));
+        rows.push(Row::Fact("Written", if own.number("written") > 0 { label_size(own.number("written")) } else { String::new() }));
+        rows.push(Row::Fact("Temperature", some(either("celsius"), " °C")));
+        let volumes = on(disk);
+        rows.extend(volumes.iter().map(|d| bar(d)));
+        let tight = volumes.iter().find(|d| full(d));
+        let brief = match tight {
+            // The one that's nearly full matters more than the sum.
+            Some(d) if volumes.len() > 1 => format!("{} {}", d.text("letter"), room(d.number("free"), d.number("bytes"))),
+            _ if volumes.is_empty() => disk.text("name"),
+            _ => {
+                let sum = |name: &str| volumes.iter().map(|d| d.number(name)).sum::<u64>();
+                room(sum("free"), sum("bytes"))
             }
         };
-        let mut rows = Vec::new();
-        for disk in &disks {
-            // A single one gives the whole block its name.
-            if built_in.len() != 1 || disk.number("bus") == 7 {
-                rows.push(Row::Name(kind(disk)));
-            }
-            rows.push(Row::Fact("Model", disk.text("name")));
-            let (hours, wear) = (disk.number("hours"), disk.number("wear"));
-            let worn = if disk.has("wear") && disk.number("media") != 3 && wear <= 100 { format!("{wear}% worn") } else { String::new() };
-            match disk.number("health") {
-                0 if disk.has("health") => rows.push(Row::Fact("Health", list(["Good".into(), worn, if hours > 0 { format!("{hours} hours of use") } else { String::new() }]))),
-                1 => rows.push(Row::Warning("Windows warns that this disk may fail. Copy its files now".into())),
-                2 => rows.push(Row::Warning("This disk is failing. Copy its files now".into())),
-                _ => {}
-            }
-            rows.extend(on(disk).iter().map(bar));
-        }
-        // Drives whose disk isn't known, such as ones spread over several.
-        rows.extend(drives.iter().filter(|d| !disks.iter().any(|k| d.0.get("disk") == Some(&id(k).as_str()))).map(|d| bar(&d)));
-        add(Glyph::Storage, "Storage", name, rows);
+        add(if disk.number("bus") == 7 { Glyph::Stick } else { Glyph::Storage }, "Disk", format!("{} {kind}", label_size(disk.number("bytes"))), (brief, tight.is_some()), rows);
+    }
+    // Drives whose disk isn't known, such as ones spread over several.
+    for d in drives.iter().filter(|d| !disks.iter().any(|k| d.0.get("disk") == Some(&id(k).as_str()))) {
+        add(Glyph::Storage, "Drive", format!("{} {}", d.text("letter"), d.text("name")).trim().to_owned(), (room(d.number("free"), d.number("bytes")), full(d)), vec![Row::Bar { left: "Space".into(), right: room(d.number("free"), d.number("bytes")), share: used(d), tight: full(d) }]);
     }
 
     let cards = all("gpu");
@@ -309,13 +455,15 @@ fn blocks(raw: &str) -> Vec<Block> {
             28 => rows.push(Row::Warning("Its driver isn't installed".into())),
             code => rows.push(Row::Warning(format!("Not working, Device Manager code {code}"))),
         }
-        rows.push(Row::Fact("Memory", if bytes >= 1 << 28 { size_text(bytes).replace(".0 GB", " GB") } else { String::new() }));
+        let memory = if bytes >= 1 << 28 { size_text(bytes).replace(".0 GB", " GB") } else { String::new() };
+        rows.push(Row::Fact("Memory", memory.clone()));
         rows.push(Row::Fact("Driver", list([g.text("driver"), g.date("date")])));
-        add(Glyph::Graphics, "Graphics", plain(&g.text("name")), rows);
+        add(Glyph::Graphics, "Graphics", plain(&g.text("name")), (if memory.is_empty() { memory } else { memory + " of memory" }, false), rows);
     }
 
     let shown: Vec<String> = cards.iter().filter(|g| g.number("wide") > 0).map(|g| list([format!("{} × {}", g.number("wide"), g.number("tall")), if g.number("hz") > 1 { format!("{} Hz", g.number("hz")) } else { String::new() }])).collect();
     let screens = all("screen");
+    let brief = shown.first().cloned().unwrap_or_default();
     let mut rows: Vec<Row> = shown.into_iter().map(|s| Row::Fact("Showing", s)).collect();
     let name = |s: &Found| {
         let (w, h) = (s.number("wide") as f32, s.number("tall") as f32);
@@ -324,24 +472,25 @@ fn blocks(raw: &str) -> Vec<Block> {
         list([if model.is_empty() { "Built-in".into() } else { model }, if inches > 5.0 { format!("about {inches:.0} inch") } else { String::new() }])
     };
     rows.extend(screens.iter().skip(1).map(|s| Row::Fact("Also", name(s))));
-    add(Glyph::Screen, "Screen", screens.first().map(|s| name(s)).unwrap_or_default(), rows);
+    add(Glyph::Screen, "Screen", screens.first().map(|s| name(s)).unwrap_or_default(), (brief, false), rows);
 
     let (w, license, tpm) = (one("windows"), one("license"), one("tpm"));
     if w.has("name") {
         let on = |known: bool, on: bool| if known { if on { "On" } else { "Off" } } else { "" }.to_owned();
+        let active = license.number("status") == 1;
         let mut rows = Vec::new();
-        if license.has("status") && license.number("status") != 1 {
+        if license.has("status") && !active {
             rows.push(Row::Warning("Not activated".into()));
         }
         rows.extend([
             Row::Fact("Version", list([w.text("version"), format!("build {}", w.text("build")), w.text("bits")])),
-            Row::Fact("Activated", if license.number("status") == 1 { "Yes".into() } else { String::new() }),
+            Row::Fact("Activated", if active { "Yes".into() } else { String::new() }),
             Row::Fact("Set up on", w.date("installed")),
             Row::Fact("Started", w.date("started")),
             Row::Fact("Secure Boot", on(w.has("secure"), w.number("secure") == 1)),
             Row::Fact("TPM", if tpm.has("version") { tpm.0["version"].to_owned() } else { String::new() }),
         ]);
-        add(Glyph::Windows, "System", w.text("name").replace("Microsoft ", ""), rows);
+        add(Glyph::Windows, "System", w.text("name").replace("Microsoft ", ""), (list([w.text("version"), if active { "activated".into() } else { String::new() }]), false), rows);
     }
 
     let (pc, bios, board) = (one("pc"), one("bios"), one("board"));
@@ -352,53 +501,80 @@ fn blocks(raw: &str) -> Vec<Block> {
         // Many makers put their own name in the model as well.
         if model.to_lowercase().starts_with(&short.to_lowercase()) { model } else { format!("{short} {model}").trim().to_owned() }
     };
-    add(Glyph::Pc, "PC", maker(pc), vec![
+    let (serial, main) = (bios.text("serial"), maker(board));
+    add(Glyph::Pc, "PC", maker(pc), (if serial.is_empty() { main.clone() } else { format!("Serial number {serial}") }, false), vec![
         Row::Fact("Name", pc.0.get("name").copied().unwrap_or_default().to_owned()),
-        Row::Fact("Serial number", bios.text("serial")),
-        Row::Fact("Motherboard", maker(board)),
+        Row::Fact("Serial number", serial),
+        Row::Fact("Motherboard", main),
         Row::Fact("BIOS", list([bios.text("version"), bios.date("date")])),
     ]);
 
-    for b in all("battery") {
-        let (new, full, charge) = (b.number("new"), b.number("full"), b.number("charge").min(100));
-        let mut rows = vec![Row::Bar { left: "Charge".into(), right: format!("{charge}%"), share: charge as f32 / 100.0, tight: charge < 10 }];
-        let holds = if new > 0 && full > 0 { (full as f32 / new as f32 * 100.0).min(100.0) } else { 0.0 };
-        if holds > 0.0 && holds < 50.0 {
-            rows.push(Row::Warning(format!("Worn out. It holds {holds:.0}% of what it did when new")));
-        } else if holds > 0.0 {
-            rows.push(Row::Fact("Health", format!("Holds {holds:.0}% of what it did when new")));
+    let mut batteries = all("battery");
+    if batteries.is_empty() {
+        batteries = all("cell");
+    }
+    for b in batteries {
+        let (new, now) = (b.number("new"), b.number("full"));
+        let mut rows = Vec::new();
+        if new > 0 && now > 0 {
+            let holds = (now as f32 / new as f32 * 100.0).min(100.0).round();
+            let (zone, at) = zoned(holds, 50.0, 80.0);
+            rows.push(health(zone, at, &format!("{holds}%")));
+        } else {
+            rows.push(Row::Note("Doesn't report its health"));
         }
-        rows.push(Row::Fact("Charged", match b.number("cycles") {
-            0 => String::new(),
-            1 => "Once".into(),
-            n => format!("{n} times"),
-        }));
-        let plugged = if b.number("state") == 1 { "On battery" } else { "Plugged in" };
-        add(Glyph::Battery, "Battery", plugged.into(), rows);
+        // Some only count in shares of themselves.
+        let sized = b.number("relative") == 0;
+        rows.push(Row::Fact("Capacity", if sized && new > 0 && now > 0 { format!("{}, {} when new", thousandths(now, "Wh"), thousandths(new, "Wh")) } else { String::new() }));
+        rows.push(Row::Fact("Charge cycles", some(b.number("cycles"), "")));
+        let (plugged, rate) = (b.number("state") != 1, if sized { b.number("rate") } else { 0 });
+        let power = if plugged { "Plugged in" } else { "On battery" };
+        let flow = if b.number("charging") == 1 { "charging with" } else { "using" };
+        rows.push(Row::Fact("Power", list([power.to_owned(), if rate > 0 { format!("{flow} {}", thousandths(rate, "W")) } else { String::new() }])));
+        rows.push(Row::Fact("Voltage", thousandths(b.number("millivolts"), "V")));
+        let left = match b.number("minutes") {
+            1..=5999 if !plugged => match (b.number("minutes") / 60, b.number("minutes") % 60) {
+                (0, m) => format!("{m} min"),
+                (h, m) => format!("{h} h {m} min"),
+            },
+            _ => String::new(),
+        };
+        rows.push(Row::Fact("Time left", left.clone()));
+        rows.push(Row::Fact("Maker", b.text("maker")));
+        rows.push(Row::Fact("Type", chemistry(&b.text("chemistry"))));
+        rows.push(Row::Fact("Made on", b.date("made")));
+        let brief = if left.is_empty() { power.to_owned() } else { left + " left" };
+        add(Glyph::Battery, "Battery", format!("{}% charged", b.number("charge").min(100)), (brief, false), rows);
     }
 
     let mut adapters = all("network");
+    adapters.retain(|n| n.number("medium") != 10);
     adapters.sort_by_key(|n| std::cmp::Reverse((n.number("online"), n.number("connected"))));
-    let online = adapters.iter().any(|n| n.number("online") == 1);
+    let kind = |n: &Found| match n.number("medium") {
+        1 | 9 => "Wi-Fi",
+        14 => "Cable",
+        _ => "Connection",
+    };
     let mut rows = Vec::new();
-    for n in adapters.iter().filter(|n| n.number("medium") != 10) {
-        let kind = match n.number("medium") {
-            1 | 9 => "Wi-Fi",
-            14 => "Cable",
-            _ => "Connection",
-        };
+    for n in &adapters {
         rows.push(Row::Name(plain(&n.text("name"))));
-        rows.push(Row::Fact(kind, if n.number("connected") == 1 { list(["Connected".into(), link_speed(n.number("speed"))]) } else { "Not connected".into() }));
+        rows.push(Row::Fact(kind(n), if n.number("connected") == 1 { list(["Connected".into(), link_speed(n.number("speed"))]) } else { "Not connected".into() }));
         rows.push(Row::Fact("IP address", n.text("address")));
         let mac = n.text("mac");
         let mac = if mac.len() == 12 && mac.is_ascii() { (0..6).map(|i| &mac[i * 2..i * 2 + 2]).collect::<Vec<_>>().join("-") } else { mac };
         rows.push(Row::Fact("MAC address", mac));
     }
-    let name = if rows.is_empty() { String::new() } else if online { "Online".into() } else { "Not online".into() };
+    let brief = match adapters.first() {
+        Some(n) if n.number("connected") == 1 => list([kind(n).to_owned(), link_speed(n.number("speed"))]),
+        // What could be connected. One that's missing here has no driver.
+        _ => list(["Wi-Fi", "Cable"].into_iter().filter(|k| adapters.iter().any(|n| kind(n) == *k)).map(str::to_owned)),
+    };
+    let online = adapters.iter().any(|n| n.number("online") == 1);
+    let name = if rows.is_empty() { "" } else if online { "Online" } else { "Not online" };
     if rows.is_empty() {
         rows.push(Row::Warning("No network adapter found. Its driver may be missing".into()));
     }
-    add(Glyph::Network, "Network", name, rows);
+    add(Glyph::Network, "Network", name.into(), (brief, false), rows);
     blocks
 }
 
@@ -415,15 +591,19 @@ const SAMPLE: &str = "#ram\ntotal\t8421453824\nfree\t3521453824\n#tpm\nversion\t
 #gpu\nname\tIntel(R) UHD Graphics 620\nbytes\t1073741824\ndriver\t31.0.101.2111\ndate\t2022-07-18\nwide\t1920\ntall\t1080\nhz\t60\nerror\t0\n\
 #gpu\nname\tNVIDIA GeForce MX150\nbytes\t2147483648\nerror\t28\n\
 #screen\nwide\t34\ntall\t19\n\
-#disk\nid\t0\nname\tSAMSUNG MZVLW256HEHP\nbytes\t256060514304\nmedia\t4\nbus\t17\nhealth\t0\nwear\t11\nhours\t9312\n\
-#disk\nid\t1\nname\tST1000LM035-1RK172\nbytes\t1000204886016\nmedia\t3\nbus\t11\nhealth\t1\n\
-#drive\nletter\tC:\nname\tWindows\nbytes\t255401988096\nfree\t18776065024\ndisk\t0\n\
-#drive\nletter\tD:\nname\tData\nbytes\t1000202043392\nfree\t612406419456\ndisk\t1\n\
+#disk\nid\t0\nname\tST1000LM035-1RK172\nbytes\t1000204886016\nmedia\t3\nbus\t11\nhealth\t0\n\
+#disk\nid\t1\nname\tSAMSUNG MZVLW256HEHP\nbytes\t256060514304\nmedia\t4\nbus\t17\nhealth\t0\nwear\t11\nhours\t9312\ncelsius\t41\n\
+#disk\nid\t2\nname\tKingston DataTraveler 3.0\nbytes\t30953963520\nmedia\t0\nbus\t7\nhealth\t0\n\
+#smart\nid\t0\nbad\t24\nwaiting\t3\nunreadable\t0\nhours\t21844\ncelsius\t36\n\
+#smart\nid\t1\nleft\t89\nwritten\t14230000000000\n\
+#drive\nletter\tC:\nname\tWindows\nbytes\t255401988096\nfree\t18776065024\ndisk\t1\n\
+#drive\nletter\tD:\nname\tData\nbytes\t1000202043392\nfree\t612406419456\ndisk\t0\n\
+#drive\nletter\tE:\nname\tInstaller\nbytes\t30937186304\nfree\t20937186304\ndisk\t2\n\
 #windows\nname\tMicrosoft Windows 11 Home\nversion\t24H2\nbuild\t26100.2605\nbits\t64-bit\ninstalled\t2026-12-20\nstarted\t2026-12-22 21:23\nsecure\t1\n\
 #license\nstatus\t5\n\
 #pc\nmaker\tHP\nmodel\tHP Pavilion Laptop 15-cs0xxx\nname\tDESKTOP-EXAMPLE\n#bios\nserial\t5CD0000XYZ\nversion\tF.34\ndate\t2023-10-02\n\
 #board\nmaker\tHP\nmodel\t8485\n\
-#battery\ncharge\t84\nstate\t2\nnew\t41040\nfull\t29140\ncycles\t412\n\
+#battery\ncharge\t84\nstate\t2\nnew\t41040\nfull\t29140\ncycles\t412\nrate\t23400\ncharging\t1\nmillivolts\t12380\nmaker\tSMP\nchemistry\tLION\nmade\t2019-03-14\n\
 #network\nname\tRealtek PCIe GbE Family Controller\nmedium\t14\nconnected\t0\nmac\t000000000000\n\
 #network\nname\tIntel(R) Dual Band Wireless-AC 7265\nmedium\t9\nconnected\t1\nonline\t1\nspeed\t433000000\naddress\t192.168.0.12\nmac\t0A1B2C3D4E5F\n";
 
@@ -435,50 +615,128 @@ mod tests {
         blocks.iter().find(|b| b.title == title).unwrap_or_else(|| panic!("no {title} in {blocks:#?}"))
     }
 
+    fn fact(block: &Block, name: &str) -> Option<String> {
+        block.rows.iter().find_map(|r| if let Row::Fact(n, v) = r { (*n == name).then(|| v.clone()) } else { None })
+    }
+
+    fn worn(block: &Block) -> Option<(Zone, &str)> {
+        block.rows.iter().find_map(|r| if let Row::Health { zone, said, .. } = r { Some((*zone, said.as_str())) } else { None })
+    }
+
     #[test]
     fn puts_it_in_words() {
         let b = sample();
-        assert_eq!(find(&b, "Processor").name, "Intel Core i5-8250U");
-        assert_eq!(find(&b, "Memory").name, "8 GB DDR4");
-        assert!(find(&b, "Memory").rows.contains(&Row::Fact("Slots", "1 of 2 filled".into())));
-        let storage = &find(&b, "Storage").rows;
-        assert_eq!(find(&b, "Storage").name, "587.8 GB free of 1.1 TB");
-        assert_eq!(storage[..2], [Row::Name("256 GB NVMe SSD".into()), Row::Fact("Model", "SAMSUNG MZVLW256HEHP".into())]);
-        assert_eq!(storage[2], Row::Fact("Health", "Good, 11% worn, 9312 hours of use".into()));
-        assert!(matches!(&storage[3], Row::Bar { left, right, tight: true, .. } if left == "C: Windows" && right == "17.5 GB free of 237.9 GB"), "{storage:?}");
-        assert!(matches!(&storage[6], Row::Warning(_)) && matches!(&storage[7], Row::Bar { tight: false, .. }));
+        let titles: Vec<&str> = b.iter().map(|b| b.title).collect();
+        assert_eq!(titles, ["Processor", "Memory", "Disk", "Disk", "Disk", "Graphics", "Graphics", "Screen", "System", "PC", "Battery", "Network"]);
+        assert_eq!((find(&b, "Processor").name.as_str(), find(&b, "Processor").brief.as_str()), ("Intel Core i5-8250U", "4 cores, 1.8 GHz"));
+        assert_eq!((find(&b, "Memory").name.as_str(), find(&b, "Memory").brief.as_str()), ("8 GB DDR4", "1 of 2 slots filled"));
+        assert_eq!(fact(find(&b, "Memory"), "Slots").unwrap(), "1 of 2 filled");
+
+        // The one with Windows first, though it has the higher number, and the flash drive last.
+        let [ssd, hard, stick] = &b[2..5] else { panic!() };
+        assert_eq!([ssd, hard, stick].map(|d| (d.glyph, d.name.as_str(), d.brief.as_str(), d.tight)), [
+            (Glyph::Storage, "256 GB NVMe SSD", "17.5 GB free of 237.9 GB", true),
+            (Glyph::Storage, "1 TB hard disk", "570.3 GB free of 931.5 GB", false),
+            (Glyph::Stick, "31 GB USB drive", "19.5 GB free of 28.8 GB", false),
+        ]);
+        assert_eq!((worn(ssd), worn(hard), worn(stick)), (Some((Zone::Good, "Good, 89%")), Some((Zone::Caution, "Caution, 24 bad sectors")), None));
+        assert!(stick.rows.contains(&Row::Note("Doesn't report its health")));
+        assert_eq!((fact(ssd, "Written").unwrap(), fact(ssd, "Hours of use").unwrap(), fact(ssd, "Temperature").unwrap()), ("14.2 TB".into(), "9312".into(), "41 °C".into()));
+        assert_eq!((fact(hard, "Bad"), fact(hard, "Waiting"), fact(hard, "Unreadable")), (None, Some("3 sectors".into()), None), "what the bar says isn't said again");
+        assert!(matches!(ssd.rows.last(), Some(Row::Bar { left, right, tight: true, .. }) if left == "C: Windows" && right == "17.5 GB free of 237.9 GB"));
+
         assert_eq!(b.iter().filter(|b| b.title == "Graphics").nth(1).unwrap().rows[0], Row::Warning("Its driver isn't installed".into()));
-        assert_eq!(find(&b, "System").rows[0], Row::Warning("Not activated".into()));
-        assert_eq!(find(&b, "PC").name, "HP Pavilion Laptop 15-cs0xxx");
-        assert_eq!(find(&b, "Battery").rows[1], Row::Fact("Health", "Holds 71% of what it did when new".into()));
+        assert_eq!(find(&b, "Screen").brief, "1920 × 1080, 60 Hz");
+        assert_eq!((find(&b, "System").brief.as_str(), &find(&b, "System").rows[0]), ("24H2", &Row::Warning("Not activated".into())));
+        assert_eq!((find(&b, "PC").name.as_str(), find(&b, "PC").brief.as_str()), ("HP Pavilion Laptop 15-cs0xxx", "Serial number 5CD0000XYZ"));
+        let battery = find(&b, "Battery");
+        assert_eq!((battery.name.as_str(), battery.brief.as_str(), worn(battery)), ("84% charged", "Plugged in", Some((Zone::Caution, "Caution, 71%"))));
+        let facts: Vec<String> = battery.rows.iter().filter_map(|r| if let Row::Fact(n, v) = r { Some(format!("{n}: {v}")) } else { None }).collect();
+        assert_eq!(facts, ["Capacity: 29.1 Wh, 41 Wh when new", "Charge cycles: 412", "Power: Plugged in, charging with 23.4 W", "Voltage: 12.4 V", "Maker: SMP", "Type: Lithium-ion", "Made on: 14-03-2019"]);
         let network = find(&b, "Network");
-        assert_eq!((network.name.as_str(), &network.rows[0]), ("Online", &Row::Name("Intel Dual Band Wireless-AC 7265".into())));
+        assert_eq!((network.name.as_str(), network.brief.as_str(), &network.rows[0]), ("Online", "Wi-Fi, 433 Mbit/s", &Row::Name("Intel Dual Band Wireless-AC 7265".into())));
         assert!(network.rows.contains(&Row::Fact("MAC address", "0A-1B-2C-3D-4E-5F".into())));
         let text = text(&b);
-        assert!(text.starts_with("Processor: Intel Core i5-8250U\r\n  Cores: 4, 8 threads\r\n") && text.contains("\r\n  256 GB NVMe SSD\r\n    Model: SAMSUNG MZVLW256HEHP\r\n") && text.contains("    C: Windows: 17.5 GB free of 237.9 GB"));
+        assert!(text.starts_with("Processor: Intel Core i5-8250U\r\n  Cores: 4, 8 threads\r\n"), "{text}");
+        assert!(text.contains("\r\n\r\nDisk: 256 GB NVMe SSD\r\n  Model: SAMSUNG MZVLW256HEHP\r\n  Health: Good, 89%\r\n") && text.contains("\r\n  C: Windows: 17.5 GB free of 237.9 GB\r\n"), "{text}");
     }
 
     #[test]
     fn leaves_out_what_isnt_known() {
         let b = blocks("#pc\nmaker\tTo Be Filled By O.E.M.\nmodel\tSystem Product Name\n#bios\nserial\tDefault string\n#board\nmaker\tMicro-Star International Co., Ltd.\nmodel\tB450M\n#ram\ntotal\t17100000000\nfree\t9000000000\n#stick\nbytes\t8589934592\ntype\t26\nspeed\t1600\nmaker\tUnknown\n#stick\nbytes\t8589934592\ntype\t26\nspeed\t1600\npart\tABC\n");
-        assert_eq!((find(&b, "PC").name.as_str(), &find(&b, "PC").rows[..]), ("", &[Row::Fact("Motherboard", "Micro-Star B450M".into())][..]));
+        assert_eq!((find(&b, "PC").name.as_str(), find(&b, "PC").brief.as_str(), &find(&b, "PC").rows[..]), ("", "Micro-Star B450M", &[Row::Fact("Motherboard", "Micro-Star B450M".into())][..]));
         let memory = find(&b, "Memory");
-        assert_eq!(memory.name, "16 GB DDR4");
+        assert_eq!((memory.name.as_str(), memory.brief.as_str()), ("16 GB DDR4", "3200 MT/s"));
         assert_eq!(memory.rows[1..], [Row::Fact("Module", "8 GB, 3200 MT/s".into()), Row::Fact("Module", "8 GB, 3200 MT/s, ABC".into())]);
         assert_eq!(["AMD Ryzen 5 3600 6-Core Processor", "Intel(R) Core(TM) i7-4770 CPU @ 3.40GHz", "Intel(R) N100"].map(processor), ["AMD Ryzen 5 3600", "Intel Core i7-4770", "Intel N100"]);
         assert!(matches!(find(&b, "Network").rows[0], Row::Warning(_)));
-        assert!(b.iter().all(|b| !["Battery", "System", "Storage", "Processor", "Screen"].contains(&b.title)));
+        assert!(b.iter().all(|b| !["Battery", "System", "Disk", "Drive", "Processor", "Screen"].contains(&b.title)));
         assert_eq!((date("2024-08-19"), date("2026-12-22 21:23"), date("?")), ("19-08-2024".into(), "22-12-2026 9:23 PM".into(), "?".into()));
         assert_eq!([256_060_514_304, 1_000_204_886_016, 960_197_124_096, 2_500_000_000_000].map(label_size), ["256 GB", "1 TB", "960 GB", "2.5 TB"]);
         assert_eq!([100_000_000, 2_500_000_000, 1_000_000_000].map(link_speed), ["100 Mbit/s", "2.5 Gbit/s", "1 Gbit/s"]);
     }
 
     #[test]
-    fn names_a_single_disk() {
-        let b = blocks("#disk\nid\t1\nname\tKingston DataTraveler\nbytes\t31000000000\nbus\t7\nhealth\t0\n#disk\nid\t0\nname\tCT240\nbytes\t240057409536\nmedia\t4\nbus\t11\nhealth\t0\n#drive\nletter\tE:\nname\tInstaller\nbytes\t30900000000\nfree\t20900000000\ndisk\t1\n#drive\nletter\tC:\nbytes\t239000000000\nfree\t120000000000\ndisk\t0\n");
-        let storage = find(&b, "Storage");
-        assert_eq!((storage.name.as_str(), &storage.rows[0], &storage.rows[3]), ("240 GB SSD", &Row::Fact("Model", "CT240".into()), &Row::Name("31 GB USB drive".into())));
-        assert_eq!(storage.rows.iter().filter(|r| matches!(r, Row::Bar { .. })).count(), 2);
+    fn the_health_of_a_disk_has_three_zones() {
+        /// What the bar says and whether there's a warning, for a disk Windows and the disk itself say this about.
+        fn of(windows: &str, own: &str) -> (Option<(Zone, String)>, bool) {
+            let b = blocks(&format!("#disk\nid\t0\nname\tX\nbytes\t1000204886016\n{windows}#smart\nid\t0\n{own}"));
+            let disk = find(&b, "Disk");
+            (worn(disk).map(|(z, s)| (z, s.to_owned())), disk.rows.iter().any(|r| matches!(r, Row::Warning(_))))
+        }
+        let said = |zone, text: &str, warned| (Some((zone, text.to_owned())), warned);
+        let (hard, ssd) = ("media\t3\nbus\t11\nhealth\t0\n", "media\t4\nbus\t11\nhealth\t0\n");
+        assert_eq!(of(hard, "bad\t0\nwaiting\t0\nunreadable\t0\n"), said(Zone::Good, "Good, no bad sectors", false));
+        assert_eq!(of(hard, "bad\t1\n"), said(Zone::Caution, "Caution, 1 bad sector", false));
+        assert_eq!(of(hard, "bad\t0\nwaiting\t9\n"), said(Zone::Caution, "Caution, 9 waiting sectors", false));
+        assert_eq!(of(hard, "bad\t99\n"), said(Zone::Caution, "Caution, 99 bad sectors", false));
+        assert_eq!(of(hard, "bad\t100\n"), said(Zone::Bad, "Bad, 100 bad sectors", true));
+        assert_eq!(of(hard, "bad\t0\nunreadable\t10\n"), said(Zone::Bad, "Bad, 10 unreadable sectors", true));
+        assert_eq!(of(hard, ""), (None, false), "that Windows sees nothing wrong isn't health");
+        assert_eq!([30, 29, 10, 9].map(|n| of(ssd, &format!("left\t{n}\n"))), [said(Zone::Good, "Good, 30%", false), said(Zone::Caution, "Caution, 29%", false), said(Zone::Caution, "Caution, 10%", false), said(Zone::Bad, "Bad, 9%", false)]);
+
+        // Without its own answer Windows' count is used, but not a 0 that only means it doesn't know.
+        assert_eq!(of("media\t4\nbus\t11\nhealth\t0\nwear\t25\n", ""), said(Zone::Good, "Good, 75%", false));
+        assert_eq!(of("media\t4\nbus\t11\nhealth\t0\nwear\t0\n", ""), (None, false));
+        assert_eq!(of("media\t4\nbus\t17\nhealth\t0\nwear\t0\n", ""), said(Zone::Good, "Good, 100%", false));
+
+        // A warning counts for more than good numbers, but never makes bad ones better.
+        assert_eq!(of("media\t4\nbus\t17\nhealth\t1\n", "left\t95\n"), said(Zone::Caution, "Caution", true));
+        assert_eq!(of("media\t4\nbus\t17\nhealth\t0\n", "left\t95\nfailing\t1\n"), said(Zone::Bad, "Bad", true));
+        assert_eq!(of("media\t3\nbus\t11\nhealth\t1\n", "bad\t400\n"), said(Zone::Bad, "Bad, 400 bad sectors", true));
+        assert_eq!(of("media\t3\nbus\t11\nhealth\t2\n", ""), said(Zone::Bad, "Bad", true));
+    }
+
+    #[test]
+    fn the_marker_stays_in_its_zone() {
+        assert_eq!([100.0, 80.0, 79.0, 50.0, 49.0, 0.0].map(|p| zoned(p, 50.0, 80.0).0), [Zone::Good, Zone::Good, Zone::Caution, Zone::Caution, Zone::Bad, Zone::Bad]);
+        let at = [100.0, 90.0, 80.0, 65.0, 50.0, 25.0, 0.0].map(|p| zoned(p, 50.0, 80.0).1);
+        assert_eq!(at, [1.0, 0.5, 0.0, 0.5, 0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn a_battery_says_what_it_knows() {
+        let one = |raw: &str| find(&blocks(raw), "Battery").clone();
+        let away = one("#battery\ncharge\t50\nstate\t1\nnew\t50000\nfull\t24000\nrate\t8200\nminutes\t107\nchemistry\tLiP\n#cell\ncharge\t51\nstate\t1\n");
+        assert_eq!((away.name.as_str(), away.brief.as_str(), worn(&away)), ("50% charged", "1 h 47 min left", Some((Zone::Bad, "Bad, 48%"))));
+        assert_eq!((fact(&away, "Power").unwrap(), fact(&away, "Time left").unwrap(), fact(&away, "Type").unwrap()), ("On battery, using 8.2 W".into(), "1 h 47 min".into(), "Lithium polymer".into()));
+        // One that only counts in shares of itself, and one Windows knows little about.
+        let shares = one("#battery\ncharge\t40\nstate\t2\ncharging\t1\nrelative\t1\nnew\t100\nfull\t90\nrate\t12\n");
+        assert_eq!((worn(&shares), fact(&shares, "Capacity"), fact(&shares, "Power").unwrap()), (Some((Zone::Good, "Good, 90%")), None, "Plugged in".into()));
+        let plain = one("#cell\ncharge\t51\nstate\t1\nminutes\t71582788\n");
+        assert_eq!((plain.brief.as_str(), &plain.rows[..]), ("On battery", &[Row::Note("Doesn't report its health"), Row::Fact("Power", "On battery".into())][..]));
+        assert_eq!(["LION", "Li-I", "LiP", "NiMH", "Zn"].map(chemistry), ["Lithium-ion", "Lithium-ion", "Lithium polymer", "Nickel metal hydride", "Zn"]);
+    }
+
+    #[test]
+    fn disks_have_a_card_each() {
+        let b = blocks("#disk\nid\t1\nname\tKingston DataTraveler\nbytes\t31000000000\nbus\t7\nhealth\t0\n#disk\nid\t0\nname\tBig\nbytes\t2000398934016\nmedia\t3\nbus\t11\nhealth\t0\n#disk\nid\t3\nname\tFast\nbytes\t500107862016\nmedia\t4\nbus\t17\nhealth\t0\n#disk\nid\t2\nname\tCT240\nbytes\t240057409536\nmedia\t4\nbus\t11\nhealth\t0\n#drive\nletter\tC:\nbytes\t99000000000\nfree\t20000000000\ndisk\t2\n#drive\nletter\tD:\nbytes\t139000000000\nfree\t1000000000\ndisk\t2\n#drive\nletter\tX:\nname\tPool\nbytes\t100000000000\nfree\t50000000000\n");
+        let names: Vec<(&str, &str)> = b.iter().filter(|b| [Glyph::Storage, Glyph::Stick].contains(&b.glyph)).map(|b| (b.title, b.name.as_str())).collect();
+        assert_eq!(names, [("Disk", "240 GB SSD"), ("Disk", "500 GB NVMe SSD"), ("Disk", "2 TB hard disk"), ("Disk", "31 GB USB drive"), ("Drive", "X: Pool")]);
+        let first = find(&b, "Disk");
+        assert_eq!((first.brief.as_str(), first.tight), ("D: 954 MB free of 129.5 GB", true), "the full one matters more than the sum");
+        assert_eq!(first.rows.iter().filter(|r| matches!(r, Row::Bar { .. })).count(), 2);
+        assert_eq!(b.iter().find(|b| b.name.starts_with("31")).unwrap().brief, "Kingston DataTraveler", "without a volume there's nothing to say about space");
     }
 
     #[test]
@@ -495,10 +753,8 @@ mod tests {
     fn reads_this_pc() {
         let blocks = read(&std::env::temp_dir().join("pm installer specs-test")).unwrap();
         println!("{}", text(&blocks));
-        for title in ["Processor", "Memory", "Storage", "System"] {
-            let block = find(&blocks, title);
-            // Disks of a virtual PC can be nameless.
-            assert!(!block.name.is_empty() || title == "Storage" && !block.rows.is_empty(), "{title}");
+        for title in ["Processor", "Memory", "Disk", "System"] {
+            assert!(!find(&blocks, title).name.is_empty(), "{title}");
         }
     }
 }

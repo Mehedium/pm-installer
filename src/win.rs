@@ -10,6 +10,7 @@ use std::{
     sync::OnceLock,
 };
 use windows_sys::Win32::{
+    Devices::DeviceAndDriverInstallation::{CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW},
     Foundation::*,
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     Security::{EqualSid, GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser},
@@ -21,10 +22,13 @@ use windows_sys::Win32::{
             ToolHelp::*,
         },
         IO::DeviceIoControl,
-        Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty},
+        Ioctl::{
+            DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_PREDICT_FAILURE, IOCTL_STORAGE_QUERY_PROPERTY, NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PREDICT_FAILURE, STORAGE_PROPERTY_ID,
+            STORAGE_PROPERTY_QUERY, STORAGE_PROTOCOL_SPECIFIC_DATA, StorageDeviceProperty, StorageDeviceProtocolSpecificProperty, StorageDeviceSeekPenaltyProperty,
+        },
         JobObjects::*,
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
+        Power::*,
         RemoteDesktop::ProcessIdToSessionId,
         SystemInformation::{GetLocalTime, GetSystemTimePreciseAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX, SetSystemTime},
         Threading::*,
@@ -360,6 +364,135 @@ unsafe fn ask_disk<T>(disk: HANDLE, question: STORAGE_PROPERTY_ID) -> Option<T> 
         let mut len = 0;
         let ok = DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, (&raw const ask).cast(), size_of_val(&ask) as u32, (&raw mut answer).cast(), size_of::<T>() as u32, &mut len, ptr::null_mut());
         (ok != 0).then_some(answer)
+    }
+}
+
+/// Sends a device one question. `Q` and `A` have to be the plain data it's asked and answers with.
+/// Returns the answer and how many bytes of it are filled in.
+unsafe fn ask_device<Q, A>(device: HANDLE, code: u32, question: &Q) -> Option<(A, usize)> {
+    unsafe {
+        let mut answer: A = mem::zeroed();
+        let mut len = 0;
+        let ok = DeviceIoControl(device, code, (&raw const *question).cast(), size_of::<Q>() as u32, (&raw mut answer).cast(), size_of::<A>() as u32, &mut len, ptr::null_mut());
+        (ok != 0).then_some((answer, len as usize))
+    }
+}
+
+/// What a disk keeps about its own health.
+pub enum Smart {
+    Nvme([u8; 512]),
+    /// `spins` is unknown for some. `failing` when the disk itself expects to.
+    Ata { model: String, spins: Option<bool>, failing: bool, table: [u8; 512] },
+}
+
+/// The health record of the disk with this number, if it's built in and has one.
+pub fn smart(number: u32) -> Option<Smart> {
+    #[repr(C)]
+    struct Ask {
+        property: STORAGE_PROPERTY_ID,
+        kind: i32,
+        log: STORAGE_PROTOCOL_SPECIFIC_DATA,
+    }
+    #[repr(C)]
+    struct Log {
+        head: [u32; 2],
+        about: STORAGE_PROTOCOL_SPECIFIC_DATA,
+        data: [u8; 512],
+    }
+    /// Longer than what Windows describes a disk with, which is followed by its names.
+    #[repr(C, align(8))]
+    struct About([u8; 1024]);
+    unsafe {
+        let disk = open_disk(&format!("PhysicalDrive{number}"))?;
+        let answer = (|| {
+            let About(names) = ask_disk(disk, StorageDeviceProperty)?;
+            let about: STORAGE_DEVICE_DESCRIPTOR = ptr::read_unaligned(names.as_ptr().cast());
+            // Behind some controllers an NVMe disk only shows as part of an array.
+            if [BusTypeNvme, BusTypeRAID].contains(&about.BusType) {
+                const HEALTH: u32 = 2;
+                let log = STORAGE_PROTOCOL_SPECIFIC_DATA {
+                    ProtocolType: ProtocolTypeNvme,
+                    DataType: NVMeDataTypeLogPage as u32,
+                    ProtocolDataRequestValue: HEALTH,
+                    ProtocolDataOffset: size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32,
+                    ProtocolDataLength: 512,
+                    ..mem::zeroed()
+                };
+                let ask = Ask { property: StorageDeviceProtocolSpecificProperty, kind: PropertyStandardQuery, log };
+                if let Some((log, size)) = ask_device::<_, Log>(disk, IOCTL_STORAGE_QUERY_PROPERTY, &ask)
+                    && size == size_of::<Log>()
+                {
+                    return Some(Smart::Nvme(log.data));
+                }
+            }
+            if ![BusTypeSata, BusTypeAta, BusTypeRAID].contains(&about.BusType) {
+                return None;
+            }
+            let (found, _) = ask_device::<_, STORAGE_PREDICT_FAILURE>(disk, IOCTL_STORAGE_PREDICT_FAILURE, &())?;
+            let model = names.get(about.ProductIdOffset as usize..).filter(|_| about.ProductIdOffset > 0).and_then(|n| CStr::from_bytes_until_nul(n).ok());
+            let seeks: Option<DEVICE_SEEK_PENALTY_DESCRIPTOR> = ask_disk(disk, StorageDeviceSeekPenaltyProperty);
+            Some(Smart::Ata { model: model.map(|m| m.to_string_lossy().trim().to_owned()).unwrap_or_default(), spins: seeks.map(|s| s.IncursSeekPenalty), failing: found.PredictFailure != 0, table: found.VendorSpecific })
+        })();
+        CloseHandle(disk);
+        answer
+    }
+}
+
+/// A battery as it describes itself. What it doesn't know has all bits set, or is empty.
+pub struct Cell {
+    pub about: BATTERY_INFORMATION,
+    pub now: BATTERY_STATUS,
+    /// How long it still lasts.
+    pub seconds: u32,
+    pub maker: String,
+    pub made: Option<BATTERY_MANUFACTURE_DATE>,
+}
+
+/// The batteries this PC runs on. One that only bridges a power cut isn't among them.
+pub fn batteries() -> Vec<Cell> {
+    let mut list = Vec::new();
+    unsafe {
+        let mut len = 0;
+        if CM_Get_Device_Interface_List_SizeW(&mut len, &GUID_DEVICE_BATTERY, ptr::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 || len == 0 {
+            return list;
+        }
+        let mut names = vec![0u16; len as usize];
+        if CM_Get_Device_Interface_ListW(&GUID_DEVICE_BATTERY, ptr::null(), names.as_mut_ptr(), len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 {
+            return list;
+        }
+        for name in names.split(|c| *c == 0).filter(|n| !n.is_empty()) {
+            let name: Vec<u16> = name.iter().copied().chain([0]).collect();
+            let device = CreateFileW(name.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut());
+            if device != INVALID_HANDLE_VALUE {
+                list.extend(cell(device));
+                CloseHandle(device);
+            }
+        }
+    }
+    list
+}
+
+unsafe fn cell(device: HANDLE) -> Option<Cell> {
+    unsafe {
+        // A place for a battery without one in it has no tag.
+        let (tag, _) = ask_device::<u32, u32>(device, IOCTL_BATTERY_QUERY_TAG, &0)?;
+        if tag == BATTERY_TAG_INVALID {
+            return None;
+        }
+        let ask = |level| BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: level, AtRate: 0 };
+        let (about, _) = ask_device::<_, BATTERY_INFORMATION>(device, IOCTL_BATTERY_QUERY_INFORMATION, &ask(BatteryInformation))?;
+        if about.Capabilities & BATTERY_SYSTEM_BATTERY == 0 || about.Capabilities & BATTERY_IS_SHORT_TERM != 0 {
+            return None;
+        }
+        let (now, _) = ask_device::<_, BATTERY_STATUS>(device, IOCTL_BATTERY_QUERY_STATUS, &BATTERY_WAIT_STATUS { BatteryTag: tag, ..Default::default() })?;
+        let maker = ask_device::<_, [u16; MAX_BATTERY_STRING_SIZE as usize]>(device, IOCTL_BATTERY_QUERY_INFORMATION, &ask(BatteryManufactureName));
+        Some(Cell {
+            about,
+            now,
+            seconds: ask_device::<_, u32>(device, IOCTL_BATTERY_QUERY_INFORMATION, &ask(BatteryEstimatedTime)).map_or(BATTERY_UNKNOWN_TIME, |a| a.0),
+            maker: maker.map(|(text, size)| String::from_utf16_lossy(text[..(size / 2).min(text.len())].split(|c| *c == 0).next().unwrap_or_default())).unwrap_or_default(),
+            made: ask_device::<_, BATTERY_MANUFACTURE_DATE>(device, IOCTL_BATTERY_QUERY_INFORMATION, &ask(BatteryManufactureDate)).map(|a| a.0),
+        })
     }
 }
 

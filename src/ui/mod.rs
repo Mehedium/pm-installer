@@ -347,6 +347,8 @@ pub struct App {
     /// What's in this PC, once someone has asked.
     specs: Vec<Block>,
     reading_specs: bool,
+    /// The detailed view of them. It starts with the simple one.
+    all_specs: bool,
     records: usize,
     logs: Vec<logs::Entry>,
     /// The one that's open, and its text once that's read.
@@ -454,6 +456,7 @@ impl App {
             pc: Pc::here(),
             specs: Vec::new(),
             reading_specs: false,
+            all_specs: false,
             records: 0,
             logs: Vec::new(),
             log: None,

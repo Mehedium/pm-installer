@@ -33,6 +33,7 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate-flate
 [dependencies.windows-sys]
 version = "0.61.2"
 features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",

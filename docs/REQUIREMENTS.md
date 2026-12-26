@@ -155,9 +155,22 @@ One folder, copied anywhere, on any drive letter.
 ## PC specs
 
 1. The first entry on the Commands page shows what's in the PC: processor, memory, disks, graphics, screen, Windows, make and serial number, battery and network.
-2. It only reads, works without internet, and answers in a few seconds.
-3. What Windows doesn't know is left out. What's wrong is in red: a disk that's nearly full or failing, a missing driver, Windows not activated, a worn battery.
-4. All of it can be copied as text.
+   - They're always in this order, from left to right, and what a PC doesn't have leaves no gap. Each disk, graphics card and battery has a card of its own.
+   - Disks: the one with Windows first, then other SSDs, hard disks, and USB drives last. A USB drive is only there for now, so its card is lighter and its icon is blue.
+2. It only reads, works without internet, and answers in a few seconds. A disk that doesn't answer doesn't hold up the rest.
+3. What Windows doesn't know is left out. What's wrong is in red: a disk that's nearly full or failing, a missing driver, Windows not activated.
+4. A switch changes between two views. Simple is the first one each time the app opens: the name, the few facts that matter, the health and what's wrong. Detailed has everything.
+5. Disks and batteries have a health bar with three zones and a marker for where this one is. One that doesn't report its health has no bar and says so.
+
+   | | Good | Caution | Bad |
+   |---|---|---|---|
+   | SSD, life left | 30% or more | 10 to 29% | under 10% |
+   | Battery, compared with new | 80% or more | 50 to 79% | under 50% |
+   | Hard disk | no bad sectors | any | 100 bad, or 10 waiting or unreadable |
+
+   - A warning from Windows or from the disk itself counts for more than good numbers.
+   - What an SSD has left is only taken from where its maker is known to put it, never guessed.
+6. Copy takes all details as text, in the same order, whichever view is open.
 
 ## Install data
 

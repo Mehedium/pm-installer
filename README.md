@@ -34,7 +34,8 @@ Windows asks for administrator rights each time, because installers need them. T
 - **Proof that it worked.** An app counts as installed when Windows lists it, not only when its installer says so.
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
 - **Commands** for PowerShell or cmd can be saved and run after the apps. 27 ready-made ones repair Windows, check the PC and more. What they print is shown while they run.
-- **PC specs** on one page: processor, memory, each disk with its health and free space, graphics, Windows, serial number, battery wear and network. Problems such as a missing driver or a failing disk stand out. Copy puts it all on the clipboard as text.
+- **PC specs** on one page, in the same order on every PC: processor, memory, disks, graphics, screen, Windows, serial number, battery and network. Simple shows what matters, Detailed shows everything. Problems such as a missing driver stand out. Copy puts all the details on the clipboard as text.
+- **Disk and battery health** as a bar with three zones: bad, caution and good. It comes from the wear of an SSD, the bad sectors of a hard disk, and what a battery still holds.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run. To change one yourself, press Open folder on the app's edit page, then Save.
 - **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back.
 - **Logs** of every run can be read under Maintenance. Ones older than the number of days you type can be deleted there.

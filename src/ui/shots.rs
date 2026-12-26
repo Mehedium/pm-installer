@@ -553,7 +553,15 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.specs = crate::specs::sample();
         a.view = View::Specs;
     };
+    let all_specs = |a: &mut App| {
+        specs(a);
+        a.all_specs = true;
+    };
     shoot(dir, "44-specs", normal, 1.0, None, f, specs);
+    shoot(dir, "44b-specs-detailed", normal, 1.0, None, f, all_specs);
+    shoot(dir, "44c-tall-specs-detailed", (1000, 1500), 1.0, None, f, all_specs);
+    shoot(dir, "44d-smallest-specs-detailed", (760, 560), 1.0, None, f, all_specs);
+    shoot(dir, "44e-wide-specs-detailed", (1920, 1040), 1.0, None, f, all_specs);
     shoot(dir, "45-wide-specs", (1920, 1040), 1.0, None, f, specs);
     shoot(dir, "46-smallest-specs", (760, 560), 1.0, None, f, specs);
     shoot(dir, "47-specs-reading", normal, 1.0, None, f, |a| {
@@ -1384,6 +1392,14 @@ mod tests {
         hand.click(&mut app, first.0, first.1);
         assert!(app.view == View::Specs && !app.reading_specs, "what was read before is shown at once");
         assert!(app.ticked.is_empty(), "it isn't something to install");
+        assert!(!app.all_specs, "the simple view comes first");
+        let (simple, detailed) = ((835.0, 50.0), (925.0, 50.0));
+        hand.click(&mut app, detailed.0, detailed.1);
+        assert!(app.all_specs);
+        hand.click(&mut app, detailed.0, detailed.1);
+        assert!(app.all_specs, "it's picked already");
+        hand.click(&mut app, simple.0, simple.1);
+        assert!(!app.all_specs);
         hand.click(&mut app, 892.0, FOOT);
         assert!(app.toasts.shows("Copied"));
         hand.click(&mut app, BACK.0, BACK.1);

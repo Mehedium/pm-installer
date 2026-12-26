@@ -787,27 +787,31 @@ impl App {
         if !known {
             kit::wave(ui, area.full.center() - vec2(99.0, 0.0), 198.0, 0);
         }
+        let simple = !self.all_specs;
+        if known {
+            let rect = Rect::from_min_size(pos2(area.right - 184.0, HEAD - 18.0), vec2(184.0, 36.0));
+            if kit::choice(ui, rect, "specs view", &["Simple", "Detailed"], self.all_specs as usize).is_some() {
+                self.all_specs ^= true;
+            }
+        }
         let opened = self.opened;
-        scroll(ui, area, "specs", TOP, area.foot - 12.0, |ui| {
+        scroll(ui, area, if simple { "specs" } else { "all specs" }, TOP, area.foot - 12.0, |ui| {
             let whole = area.right - area.left;
-            let columns = (((whole + GAP) / (340.0 + GAP)) as usize).clamp(1, 4);
+            let least = if simple { 300.0 } else { 340.0 };
+            let columns = (((whole + GAP) / (least + GAP)) as usize).max(1);
             let wide = (whole - GAP * (columns as f32 - 1.0)) / columns as f32;
-            // Each one goes to the shortest column, so they all end at about the same height.
-            let mut ends = vec![0f32; columns];
-            let places: Vec<(usize, f32, f32)> = self.specs.iter().map(|b| {
-                let column = (0..columns).fold(0, |best, i| if ends[i] < ends[best] - 1.0 { i } else { best });
-                let (top, tall) = (ends[column], spec_tile(ui, Rect::from_min_size(Pos2::ZERO, vec2(wide, 0.0)), b, false));
-                ends[column] += tall + GAP;
-                (column, top, tall)
-            }).collect();
-            let space = row(ui, area, ends.into_iter().fold(0.0, f32::max));
-            for (i, (block, (column, top, tall))) in self.specs.iter().zip(places).enumerate() {
-                let rect = Rect::from_min_size(space.min + vec2((wide + GAP) * column as f32, top), vec2(wide, tall));
-                if ui.is_rect_visible(rect) {
-                    ui.scope(|ui| {
-                        let drop = kit::arrive(ui, opened, i);
-                        spec_tile(ui, rect.translate(vec2(0.0, drop)), block, true);
-                    });
+            // Read from left to right, in the same order on every PC. Those side by side are equally tall.
+            for (line, blocks) in self.specs.chunks(columns).enumerate() {
+                let tall = blocks.iter().map(|b| spec_tile(ui, Rect::from_min_size(Pos2::ZERO, vec2(wide, 0.0)), b, simple, false)).fold(0.0, f32::max);
+                let space = row(ui, area, tall + GAP);
+                for (i, block) in blocks.iter().enumerate() {
+                    let rect = Rect::from_min_size(space.min + vec2((wide + GAP) * i as f32, 0.0), vec2(wide, tall));
+                    if ui.is_rect_visible(rect) {
+                        ui.scope(|ui| {
+                            let drop = kit::arrive(ui, opened, line * 2 + i);
+                            spec_tile(ui, rect.translate(vec2(0.0, drop)), block, simple, true);
+                        });
+                    }
                 }
             }
         });
@@ -1300,24 +1304,27 @@ enum Set {
 }
 
 /// One part of the PC. Returns how tall it is, and only draws it when `draw` is set.
-fn spec_tile(ui: &Ui, rect: Rect, block: &Block, draw: bool) -> f32 {
+fn spec_tile(ui: &Ui, rect: Rect, block: &Block, simple: bool, draw: bool) -> f32 {
     /// Where the values start, so they line up.
     const VALUES: f32 = 104.0;
     let (l, r) = (rect.left() + PAD, rect.right() - PAD);
     if draw {
-        kit::tile(ui, rect, 0.0);
+        kit::tile(ui, rect, if block.glyph == Glyph::Stick { 1.0 } else { 0.0 });
         let mid = rect.top() + 32.0;
         kit::part_icon(ui, pos2(l + 16.0, mid), block.glyph);
         let (x, wide) = (l + 46.0, r - l - 46.0);
-        if block.name.is_empty() {
-            line(ui, pos2(x, mid), Align2::LEFT_CENTER, block.title, body(15.0), TEXT, wide);
+        let name = if block.name.is_empty() { block.title } else { &block.name };
+        let under = if simple { &block.brief } else if block.name.is_empty() { "" } else { block.title };
+        if under.is_empty() {
+            line(ui, pos2(x, mid), Align2::LEFT_CENTER, name, body(15.0), TEXT, wide);
         } else {
-            line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, &block.name, body(15.0), TEXT, wide);
-            line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, block.title, body(13.0), DIM, wide);
+            line(ui, pos2(x, mid - 10.0), Align2::LEFT_CENTER, name, body(15.0), TEXT, wide);
+            line(ui, pos2(x, mid + 11.0), Align2::LEFT_CENTER, under, body(13.0), if simple && block.tight { DANGER } else { DIM }, wide);
         }
     }
+    let rows: Vec<&Row> = block.rows.iter().filter(|r| !simple || r.matters()).collect();
     let mut y = rect.top() + 64.0;
-    for (i, row) in block.rows.iter().enumerate() {
+    for (i, row) in rows.iter().enumerate() {
         y += match row {
             Row::Name(name) => {
                 let gap = if i > 0 { 12.0 } else { 0.0 };
@@ -1342,6 +1349,21 @@ fn spec_tile(ui: &Ui, rect: Rect, block: &Block, draw: bool) -> f32 {
                 }
                 42.0
             }
+            Row::Health { zone, at, said } => {
+                if draw {
+                    let zone = *zone as usize;
+                    let said = line(ui, pos2(r, y + 2.0), Align2::RIGHT_TOP, said, body(13.0), if zone == 2 { DIM } else { kit::ZONES[zone] }, (r - l) * 0.75);
+                    line(ui, pos2(l, y + 2.0), Align2::LEFT_TOP, "Health", body(13.0), TEXT, said.left() - l - 12.0);
+                    kit::zones(ui, pos2(l - 1.0, y + 30.0), r - l + 2.0, zone, *at);
+                }
+                46.0
+            }
+            Row::Note(text) => {
+                if draw {
+                    line(ui, pos2(l, y), Align2::LEFT_TOP, text, body(13.0), DIM, r - l);
+                }
+                23.0
+            }
             Row::Warning(text) => {
                 let tall = kit::height(ui, text, body(13.0), r - l);
                 if draw {
@@ -1351,7 +1373,7 @@ fn spec_tile(ui: &Ui, rect: Rect, block: &Block, draw: bool) -> f32 {
             }
         };
     }
-    y - rect.top() + if block.rows.is_empty() { 0.0 } else { PAD - 7.0 }
+    y - rect.top() + if rows.is_empty() { 0.0 } else { PAD - 7.0 }
 }
 
 /// One tile of the maintenance page: a title, how it's going, and buttons on the right.

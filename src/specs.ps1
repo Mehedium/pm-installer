@@ -73,11 +73,12 @@ foreach ($c in Ask 'SELECT Manufacturer, Model, Name, PCSystemType FROM Win32_Co
 foreach ($b in Ask 'SELECT * FROM Win32_BIOS') { Say 'bios' ([ordered]@{ serial = $b.SerialNumber; version = $b.SMBIOSBIOSVersion; date = Day $b.ReleaseDate }) }
 foreach ($b in Ask 'SELECT * FROM Win32_BaseBoard') { Say 'board' ([ordered]@{ maker = $b.Manufacturer; model = $b.Product }) }
 
+# Only used when the battery itself doesn't answer.
 foreach ($b in Ask 'SELECT * FROM Win32_Battery') {
     $new = (Ask 'SELECT * FROM BatteryStaticData' 'root\wmi' | Select-Object -First 1).DesignedCapacity
     $full = (Ask 'SELECT * FROM BatteryFullChargedCapacity' 'root\wmi' | Select-Object -First 1).FullChargedCapacity
     $cycles = (Ask 'SELECT * FROM BatteryCycleCount' 'root\wmi' | Select-Object -First 1).CycleCount
-    Say 'battery' ([ordered]@{ charge = $b.EstimatedChargeRemaining; state = $b.BatteryStatus; new = $new; full = $full; cycles = $cycles })
+    Say 'cell' ([ordered]@{ charge = $b.EstimatedChargeRemaining; state = $b.BatteryStatus; minutes = $b.EstimatedRunTime; new = $new; full = $full; cycles = $cycles })
 }
 
 $net = 'root\StandardCimv2'

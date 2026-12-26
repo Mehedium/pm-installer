@@ -8,7 +8,7 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 | 2 | Sync between the main PC and the flash drive | Done on 26-12-2026, not released yet |
 | 3 | Shop and PC setup | Done on 26-12-2026, not released yet |
 | 4 | Commands and license copying | Done on 26-12-2026, not released yet |
-| 5 | PC specs and battery | Not started |
+| 5 | PC specs and battery | Done on 26-12-2026, not released yet |
 | 6 | Drivers | Not started |
 | 7 | Bloat remover and speed | Not started |
 
@@ -149,6 +149,18 @@ Start with a mock-up for the user, then build.
 5. **Battery:** health bar, capacity when new and now, charge cycles, watts in or out, voltage, time left, maker, type, and its date where it gives one. What a battery doesn't tell is left out.
 6. Copy gives the same order and all details.
 
+Decided by the user: built like the mock-up. A USB flash drive is highlighted, since it's only plugged in for now and mostly there to install software from.
+
+What later phases need to know:
+
+- `src/health.rs` turns the counters of disks and batteries into sections like those of `src/specs.ps1`; `win::smart` and `win::batteries` ask for them. Neither needs administrator rights or changes anything. `blocks` in `src/specs.rs` puts everything in words, order and zones.
+- Each disk is asked in its own thread, and one that hangs is left out 5 seconds after the script is done.
+- A new kind of card is another `add` in `blocks`, in the place where it belongs. `brief` is its line in the simple view, and `Row::matters` says which rows are there too.
+- `kit::zones` draws the health bar and `kit::CAUTION` is the yellow. Phase 6 and 7 can use both.
+- For phase 6: a graphics card without a driver is already found through its Device Manager code (28 for none), and network adapters without one are simply missing. For phase 7: what's needed to say that an SSD or more memory would help is in `disk` and `ram`.
+- On the dev PC the real numbers of two NVMe SSDs and two hard disks were read. It has no battery and no SATA SSD.
+- Only a shop PC can show: everything about a real battery, on the charger and off it; the life of SATA SSDs by maker (Samsung, Crucial and Kingston are the common ones), compared with a tool such as CrystalDiskInfo; a hard disk that really has bad sectors; and laptops whose disk is behind Intel's RAID controller.
+
 ## Phase 6: Drivers
 
 1. **A drivers page** lists devices without a working driver, by name.
@@ -179,3 +191,10 @@ Phase 4:
 - Add command with nothing deleted: write one for cmd.
 - Apps, AnyDesk, Edit: "Copy in blocks" beside the license number.
 - Install AnyDesk and press Copy next on its row. The window turns into the bar: copy the next block, click one that was copied, drag the bar elsewhere, then Full window.
+
+Phase 5:
+
+- Commands, PC specs: this PC's own disks with their health bars, in the simple view.
+- Switch to Detailed and back. The order stays the same.
+- Plug in a flash drive and press Read again: its card is last among the disks, lighter and with a blue icon.
+- Press Copy in the simple view and paste it somewhere: all details are there.

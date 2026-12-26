@@ -13,6 +13,7 @@ mod eta;
 mod files;
 mod folder;
 mod guard;
+mod health;
 mod icons;
 mod installer;
 mod logs;

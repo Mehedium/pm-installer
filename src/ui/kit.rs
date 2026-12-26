@@ -19,6 +19,8 @@ pub const FAINT: Color32 = Color32::from_rgb(104, 122, 136);
 pub const ACCENT: Color32 = Color32::from_rgb(71, 198, 255);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(8, 9, 12);
 pub const DANGER: Color32 = Color32::from_rgb(255, 134, 124);
+/// Between good and bad.
+pub const CAUTION: Color32 = Color32::from_rgb(255, 203, 112);
 /// Dialogs and toasts, the only things that float above the page.
 const SURFACE: Color32 = Color32::from_rgb(22, 27, 38);
 /// What tiles and fields are made of, see-through.
@@ -444,8 +446,9 @@ pub fn icon(ui: &Ui, centre: Pos2, picture: Option<&Option<TextureHandle>>, name
 /// What a part of the PC looks like, drawn in lines, the size of an app icon.
 pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
     let p = ui.painter();
-    p.rect_filled(Rect::from_center_size(centre, Vec2::splat(ICON)), 8.0, glass(0.10));
-    let pen = Stroke::new(1.5, mix(DIM, TEXT, 0.45));
+    let guest = part == Glyph::Stick;
+    p.rect_filled(Rect::from_center_size(centre, Vec2::splat(ICON)), 8.0, if guest { ACCENT } else { glass(0.10) });
+    let pen = Stroke::new(1.5, if guest { ON_ACCENT } else { mix(DIM, TEXT, 0.45) });
     let frame = |w: f32, h: f32, dy: f32, r: f32| _ = p.rect_stroke(Rect::from_center_size(centre + vec2(0.0, dy), vec2(w, h)), r, pen, StrokeKind::Middle);
     let path = |points: &[(f32, f32)]| _ = p.add(Shape::line(points.iter().map(|(x, y)| centre + vec2(*x, *y)).collect(), pen));
     let dot = |x: f32, y: f32| _ = p.circle_filled(centre + vec2(x, y), 1.3, pen.color);
@@ -472,6 +475,12 @@ pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
             frame(18.0, 14.0, 0.0, 2.5);
             path(&[(-9.0, 2.0), (9.0, 2.0)]);
             dot(5.0, 4.6);
+        }
+        Glyph::Stick => {
+            frame(11.0, 11.0, 3.5, 2.5);
+            path(&[(-3.5, -2.0), (-3.5, -9.0), (3.5, -9.0), (3.5, -2.0)]);
+            dot(-1.4, -5.8);
+            dot(1.4, -5.8);
         }
         Glyph::Graphics => {
             frame(17.0, 10.0, -1.0, 1.5);
@@ -728,6 +737,30 @@ pub fn dots_in(ui: &Ui, left: Pos2, width: f32, share: f32, full: Color32) {
         ui.painter().circle_filled(left + vec2(4.0 + k as f32 * step, 0.0), 1.2 + 1.9 * q, colour);
     }
 }
+
+/// How good something still is: a zone each for bad, caution and good, and a marker in the one
+/// it's in. `at` goes from the bad end of that zone, 0, to the good end, 1.
+pub fn zones(ui: &Ui, left: Pos2, width: f32, zone: usize, at: f32) {
+    const BETWEEN: f32 = 12.0;
+    let each = (width - 2.0 * BETWEEN) / 3.0;
+    for (i, colour) in ZONES.into_iter().enumerate() {
+        let from = left.x + (each + BETWEEN) * i as f32;
+        let n = (each / 9.0) as usize;
+        for k in 0..n {
+            let x = from + 4.0 + k as f32 * (each - 8.0) / n.saturating_sub(1).max(1) as f32;
+            let (r, colour) = if i == zone { (3.1, colour) } else { (1.9, colour.gamma_multiply(0.42)) };
+            ui.painter().circle_filled(pos2(x, left.y), r, colour);
+        }
+        if i == zone {
+            let mark = Rect::from_center_size(pos2(from + 4.0 + (each - 8.0) * at, left.y), vec2(4.0, 16.0));
+            ui.painter().rect_filled(mark.expand(2.5), 4.5, Color32::from_rgb(20, 25, 33));
+            ui.painter().rect_filled(mark, 2.0, TEXT);
+        }
+    }
+}
+
+/// Bad, caution and good.
+pub const ZONES: [Color32; 3] = [DANGER, CAUTION, ACCENT];
 
 pub fn floating(p: &Painter, rect: Rect, radius: u8) {
     let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(130) };

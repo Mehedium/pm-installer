@@ -23,7 +23,7 @@ Windows asks for administrator rights each time, because installers need them. T
 
 - **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details, the time zone, desktop icons, a wallpaper and taskbar pins. It only asks first if the PC runs on a battery that's nearly empty.
 - **Ready-made apps.** Tick them in a list and they're downloaded with the link and the silent switches filled in.
-- **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
+- **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window, and so do older InstallShield setups without a recorded `setup.iss`.
 - **License numbers.** An app can have one. It's on its row during an install, with a button that copies it, whole or block by block.
 - **Zips.** An app can also be a zip, with an installer or a portable app inside. It's unpacked while it's copied.
 - **Download links.** An app can have a link to its GitHub project or its installer. Update then puts the newest installer on the drive, without installing anything.
@@ -93,13 +93,13 @@ The main folder for copying files back, and how fast the drive is, stay differen
 
 A silent install asks nothing and takes the installer's own default choices. To make a different choice every time, add it to the silent switches, such as `/COMPONENTS=` for Inno Setup or a property for an MSI. Its maker's site lists what it accepts.
 
-To choose on the spot, set the app to install "In its own window". Its normal window opens and waits for the answer. These apps come after all the silent ones, one at a time, so nothing else is held up by a question. Commands, bookmarks and pins follow once the last window is done.
+To choose on the spot, set the app to install "In its own window". Its normal window opens and waits for the answer. The silent switches aren't used then. These apps come after all the silent ones, one at a time, so nothing else is held up by a question. Commands, bookmarks and pins follow once the last window is done.
 
 ### License numbers
 
 A silent install can't ask for a license number. Depending on its maker, the app installs without it and asks when it's first opened, or the install fails. So set such an app to install "In its own window", switch on License number and type it in. Copy license on the app's row then copies it, to paste into the installer or the app.
 
-If the installer has a separate box for each part of the number, turn on Copy in blocks. `1234-5678-9012` becomes three blocks, and each copy takes the next one. PM Installer shrinks to a small bar that stays on top of the installer meanwhile. Click a block to copy it again, and Full window to go back.
+If the installer has a separate box for each part of the number, turn on Copy in blocks. `1234-5678-9012` becomes three blocks, and each copy takes the next one. PM Installer shrinks to a small bar at the top of the screen meanwhile, which stays above the installer. Click a block to copy it again, and Full window to go back.
 
 Some installers take the number as a silent switch instead. Its maker's site says so.
 

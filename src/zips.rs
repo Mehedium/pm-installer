@@ -186,6 +186,12 @@ pub fn programs(zip: &Path) -> Result<Vec<Entry>, Trouble> {
     Ok(contents(&zip)?.into_iter().filter(|(_, e, dir)| !dir && runs(&e.path)).map(|(_, e, _)| e).collect())
 }
 
+/// The names of the files in the same folder of the zip.
+fn beside(zip: &Path, which: &Entry) -> Vec<String> {
+    let all = files::lock(zip).ok().and_then(|f| ZipArchive::new(io::BufReader::new(f)).ok()).and_then(|z| contents(&z).ok());
+    all.unwrap_or_default().into_iter().filter(|(_, e, dir)| !dir && e.parts().0 == which.parts().0).map(|(_, e, _)| e.parts().1.to_owned()).collect()
+}
+
 /// The one to run, most likely: near the top, and called something like setup or like the zip.
 fn guess<'a>(list: &'a [Entry], zip: &Path) -> Option<&'a Entry> {
     let own: String = zip.file_stem()?.to_string_lossy().to_lowercase().chars().take_while(|c| c.is_alphanumeric()).collect();
@@ -229,7 +235,7 @@ pub fn look(zip: &Path, wanted: Option<&str>, side: usize, work: &Path) -> Resul
     let dir = work.join(format!("look-{}-{}", std::process::id(), files::hash_text(&format!("{}|{inside}", zip.display())).get(..12).unwrap_or("x")));
     let file = dir.join(run.parts().1);
     let result = take_one(zip, run, &file).and_then(|()| {
-        let (kind, args, silent) = installer::detect(&file).map_err(|e| Trouble::io("Couldn't read the file in the zip", &e).fact("File", &inside))?;
+        let (kind, args, silent) = installer::detect_among(&file, || beside(zip, run)).map_err(|e| Trouble::io("Couldn't read the file in the zip", &e).fact("File", &inside))?;
         let named = run.parts().1.to_lowercase();
         let portable = kind == Kind::Unknown && named.ends_with(".exe") && args.is_empty() && !named.contains("setup") && !named.contains("install");
         // Only dummy installers carry this app's own name.
@@ -435,6 +441,10 @@ pub mod tests {
         let found = look(&zip, None, 32, &dir).unwrap();
         assert!(!found.portable && found.kind == Kind::Nsis && found.args == "/S" && found.silent);
         assert_eq!(look(&zip, Some("other.bat"), 32, &dir).unwrap().kind, Kind::Script);
+        // An older InstallShield setup is told by the files beside it, not by those elsewhere.
+        make(&zip, &[("Old/setup.exe", b"MZ InstallShield"), ("Old/data1.hdr", b"x"), ("setup.iss", b"x")]);
+        let found = look(&zip, None, 32, &dir).unwrap();
+        assert!(found.kind == Kind::InstallShield && !found.silent && found.args == "/s /SMS");
         let explorer = fs::read("C:\\Windows\\explorer.exe").unwrap();
         make(&zip, &[("viewer.exe", &explorer)]);
         let found = look(&zip, None, 40, &dir).unwrap();

@@ -28,9 +28,26 @@ pub fn fit(work: [i32; 4], frame: [i32; 2], want: [i32; 2], at: Option<[i32; 2]>
     (size, place)
 }
 
+/// The same for the small bar with a license number: always in the middle of the top edge, `gap`
+/// away from it.
+pub fn top(work: [i32; 4], gap: i32, want: [i32; 2]) -> ([i32; 2], [i32; 2]) {
+    let within = [work[0] + gap, work[1] + gap, work[2] - gap, work[3] - gap];
+    let (size, place) = fit(within, [0, 0], want, None);
+    (size, [place[0], within[1]])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_is_in_the_middle_of_the_top_edge() {
+        assert_eq!(top([0, 0, 1920, 1040], 12, [560, 56]), ([560, 56], [680, 12]));
+        // Below a taskbar at the top, on a second screen to the left.
+        assert_eq!(top([-1280, 40, 0, 1024], 12, [560, 56]), ([560, 56], [-920, 52]));
+        // One that's wider than the screen fills it.
+        assert_eq!(top([0, 0, 640, 440], 12, [900, 90]), ([616, 90], [12, 12]));
+    }
 
     #[test]
     fn fits_every_screen_at_every_scaling() {

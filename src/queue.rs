@@ -741,7 +741,8 @@ impl Shared {
             };
         }
         let log = self.folders.work.join(format!("{}.log", ready.app.id));
-        let line = installer::command_line(kind, &ready.file, &ready.app.args) + &installer::log_switch(kind, &ready.app.args, &log);
+        let args = installer::switches(kind, &ready.file, ready.app.silent, &ready.app.args);
+        let line = installer::command_line(kind, &ready.file, args) + &installer::log_switch(kind, args, &log);
         let about = |t: Trouble| about(t).fact("Command", &line);
         let stopped = || stop.load(Ordering::Relaxed);
         loop {
@@ -994,6 +995,9 @@ pub mod tests {
             App { id, name: name.into(), file: "app.zip".into(), inside: all[0].0.replace('/', "\\"), portable, kind: Kind::Nsis, silent: true, pin: true, files: vec![record], ..App::default() }
         };
         let body = format!("@echo off\r\nif not exist \"%~dp0data\\more.txt\" exit 2\r\n{}exit 0", register("Zipped"));
+        // Switched to its own window, with the silent switches still on record.
+        let mut windowed = app("Windowed", Kind::Unknown, format!("if not \"%~1\"==\"\" exit 1\r\n{}exit 0", register("Windowed")), "Windowed");
+        (windowed.silent, windowed.args) = (false, "/s".into());
         let zipped = zip("Zipped", false, &[("Zipped 1/setup.bat", body.as_bytes()), ("Zipped 1/data/more.txt", b"more")]);
         let program = fs::read("C:\\Windows\\System32\\whoami.exe").unwrap();
         let carried = zip("Carried", true, &[("Carried 1/app.exe", &program), ("Carried 1/data/more.txt", b"more")]);
@@ -1019,6 +1023,7 @@ pub mod tests {
             Job::App(zipped),
             Job::App(carried),
             Job::App(swapped),
+            Job::App(windowed),
             Job::Command(command("Good", "Write-Output 'all fine'")),
             Job::Command(command("Bad", "cmd /c exit 5")),
             Job::Command(changed),
@@ -1037,7 +1042,7 @@ pub mod tests {
                 drop(run);
                 queue.cancel(9);
                 // One that hasn't started yet just leaves the queue.
-                queue.cancel(18);
+                queue.cancel(19);
                 continue;
             }
             if run.over {
@@ -1071,13 +1076,14 @@ pub mod tests {
             "Zipped: ok",
             "Carried: ok",
             "Swapped: app.zip has changed since it was added",
+            "Windowed: ok",
             "Good: ok",
             "Bad: The command failed",
             "Changed: It has changed since it was saved",
             "Never: Skipped",
         ];
         assert_eq!(results, expect);
-        assert_eq!(run.items[15].output, "all fine");
+        assert_eq!(run.items[16].output, "all fine");
         let places = pretend_pc(&root, &key);
         assert!(places.programs.join("Carried\\app.exe").exists() && places.programs.join("Carried\\data\\more.txt").exists() && places.links("Carried").iter().all(|l| l.exists()));
         assert_eq!(fs::read_dir(&places.programs).unwrap().count(), 1, "nothing of the one that was swapped");
@@ -1087,7 +1093,7 @@ pub mod tests {
         }
         assert!(run.items[2].trouble.as_ref().unwrap().detail.contains("Exit code: 1603"));
         assert!(run.copy_speed > 0.0 && run.took > Duration::from_secs(4) && crate::eta::left(&run, 4, 1.0) == 0.0);
-        assert!(run.restart && run.drive_free && run.good() == 9);
+        assert!(run.restart && run.drive_free && run.good() == 10);
         assert!((3..=4).contains(&most), "{most} at once");
         assert_eq!(most_solo, 1, "installers that may use Windows Installer must run alone");
         assert!(run.log_elsewhere.is_none() && !folders.work.exists(), "copies are deleted");
@@ -1098,7 +1104,7 @@ pub mod tests {
         assert!(taskbar.contains("Carried.lnk") && !taskbar.contains("MSEdge"), "{taskbar}");
         let record = fs::read_to_string(stats::file(&folders)).unwrap();
         println!("{record}");
-        assert_eq!(stats::count(&folders), 18, "all but the one that never started");
+        assert_eq!(stats::count(&folders), 19, "all but the one that never started");
         for part in ["Alpha One,NSIS,no,no,0.0,", ",yes,installed,0,,C:\\Apps\\Alpha One 2.1,", "Broken,Unknown type,", "failed,1603,The installer failed,", "Driven,NSIS,no,yes,", "Stuck,NSIS,", "Zipped,NSIS in a zip,no,no,", "Carried,Portable app,no,no,", "cancelled,,Cancelled,", "Bad,Command,,,,,3.0,"] {
             assert!(record.contains(part), "no {part}");
         }
@@ -1107,7 +1113,7 @@ pub mod tests {
         let read = || fs::read_to_string(&log).unwrap();
         println!("{}", read());
         let count = crate::logs::count(&read());
-        assert_eq!((count.ok, count.failed, count.unsure), (9, 8, 1), "the steps don't count");
+        assert_eq!((count.ok, count.failed, count.unsure), (10, 8, 1), "the steps don't count");
         assert!(read().contains("\r\nStart menu: No program found for: Alpha One, Beta, ") && !read().contains("found for: Carried"));
 
         // Only that step runs again, and the installs stay as they were.
@@ -1122,7 +1128,7 @@ pub mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         let run = queue.run.lock().unwrap();
-        assert_eq!((run.steps[2].how, run.steps[2].said.as_str(), run.good(), run.over), (How::Done, "2 apps pinned", 9, true));
+        assert_eq!((run.steps[2].how, run.steps[2].said.as_str(), run.good(), run.over), (How::Done, "2 apps pinned", 10, true));
         assert!(read().contains("Tried again at ") && read().ends_with("Taskbar pins: done. 2 apps pinned\r\n") && crate::logs::count(&read()) == count);
     }
 

@@ -59,6 +59,11 @@ impl Kind {
 /// Reads the start of the file for the marks each installer maker leaves, and returns its kind,
 /// its silent switches, and whether it can install without a window.
 pub fn detect(path: &Path) -> std::io::Result<(Kind, String, bool)> {
+    detect_among(path, || beside(path))
+}
+
+/// The same for a file that isn't in its own folder now. `beside` names the files that belong there.
+pub fn detect_among(path: &Path, beside: impl FnOnce() -> Vec<String>) -> std::io::Result<(Kind, String, bool)> {
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let kind = match ext.as_str() {
@@ -71,6 +76,11 @@ pub fn detect(path: &Path) -> std::io::Result<(Kind, String, bool)> {
             sniff(&head)
         }
     };
+    if kind == Kind::InstallShield
+        && let Some(answered) = scripted(&beside())
+    {
+        return Ok((kind, format!("/s {WAIT}"), answered));
+    }
     // Well-known installers whose type alone doesn't give away their switches.
     let known = match () {
         _ if name.starts_with("firefox") => Some("/S"),
@@ -81,6 +91,34 @@ pub fn detect(path: &Path) -> std::io::Result<(Kind, String, bool)> {
     let args = known.unwrap_or(kind.silent_args()).to_owned();
     let silent = !args.is_empty() || matches!(kind, Kind::Msix | Kind::Script);
     Ok((kind, args, silent))
+}
+
+/// Keeps the first program of an older InstallShield setup open until the setup is over. Newer ones
+/// do that anyway. It only counts in capitals.
+const WAIT: &str = "/SMS";
+
+/// The names of the files in the same folder.
+fn beside(path: &Path) -> Vec<String> {
+    fs::read_dir(path.parent().unwrap_or(path)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// Whether these files belong to an InstallShield setup that runs its own script, without an MSI
+/// inside, and then whether the answers it needs to be silent are there. Without them it installs
+/// nothing and still says that it worked.
+fn scripted(files: &[String]) -> Option<bool> {
+    let has = |name: &str| files.iter().any(|f| f.eq_ignore_ascii_case(name));
+    let msi = files.iter().any(|f| f.to_lowercase().ends_with(".msi"));
+    (!msi && ["setup.inx", "setup.ins", "data1.hdr"].into_iter().any(has)).then(|| has("setup.iss"))
+}
+
+/// The switches an app is started with. One that opens its own window gets none of the silent ones,
+/// which stay on record in case it's set back.
+pub fn switches<'a>(kind: Kind, file: &Path, silent: bool, args: &'a str) -> &'a str {
+    match kind {
+        _ if silent => args,
+        Kind::InstallShield if scripted(&beside(file)).is_some() => WAIT,
+        _ => "",
+    }
 }
 
 fn sniff(head: &[u8]) -> Kind {
@@ -373,6 +411,32 @@ mod tests {
         assert_eq!(sniff(b"MZ .wixburn InstallShield"), Kind::Burn);
         assert_eq!(sniff(b"MZ nothing here"), Kind::Unknown);
         assert!(find(b"aab", b"ab") && !find(b"aa", b"ab"));
+    }
+
+    #[test]
+    fn older_installshield_setups_need_answers_to_be_silent() {
+        let dir = std::env::temp_dir().join(format!("pm installer shield-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("SETUP.EXE");
+        let put = |name: &str| fs::write(dir.join(name), "x").unwrap();
+        fs::write(&file, b"MZ InstallShield").unwrap();
+        let msi = "/s /v\"/qn /norestart\"";
+        assert_eq!(detect(&file).unwrap(), (Kind::InstallShield, msi.into(), true));
+        assert_eq!(switches(Kind::InstallShield, &file, false, msi), "", "a window needs no switches");
+        // The files beside Photoshop CS and Illustrator 10.
+        for name in ["DATA1.CAB", "DATA1.HDR", "LAYOUT.BIN", "SETUP.INX", "setup.log"] {
+            put(name);
+        }
+        assert_eq!(detect(&file).unwrap(), (Kind::InstallShield, "/s /SMS".into(), false));
+        assert_eq!(switches(Kind::InstallShield, &file, false, msi), "/SMS");
+        assert_eq!(switches(Kind::InstallShield, &file, true, msi), msi, "what someone typed stays");
+        put("Setup.iss");
+        assert_eq!(detect(&file).unwrap(), (Kind::InstallShield, "/s /SMS".into(), true));
+        // One with a script and an MSI takes the MSI's switches.
+        put("App.msi");
+        assert_eq!(detect(&file).unwrap(), (Kind::InstallShield, msi.into(), true));
+        assert_eq!(switches(Kind::Nsis, &file, false, "/S"), "");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

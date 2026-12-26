@@ -31,13 +31,15 @@ One folder, copied anywhere, on any drive letter.
 2. Add, edit and delete apps inside the app. An app comes from the ready-made list, from a link or from a file the user picks.
 3. Presets such as Home and Office tick a set of apps. One button above the list ticks or unticks all of it.
 4. Silent switches are filled in for installer types the app recognises. Anything else opens its own window.
+   - An older InstallShield setup, which runs its own script and has no MSI, can only be silent with its answers in a `setup.iss` beside it. Without one it opens its own window.
+   - An app that's set to open its own window never gets the silent switches. They stay on record in case it's set back.
 5. By default an app is copied to the PC first, then installed. Any app can be set to install straight from the drive. The app also does that by itself when disk space is low.
 6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed. Those show their size like the others.
 
 7. A small globe marks an app with a download link, a small drive one that was only added from a file.
 8. An app can have a license number, behind a switch. It can be copied from the edit page and from the app's row in a run, also after the install. The app itself never writes it to a log.
    - A second switch copies it in blocks, split at the hyphens. Each copy takes the next block, and after the last it starts over. Copied blocks have another colour and the next one is marked. A click on a block copies that one.
-   - Copying a block turns the window into a small bar that stays on top, with the blocks and a button back to the full window. A click on it doesn't take the focus from the installer. It can be dragged, and opens again where it was left.
+   - Copying a block turns the window into a small bar that stays on top, with the blocks and a button back to the full window. A click on it doesn't take the focus from the installer. It always opens in the middle of the top edge of the screen, and can be dragged out of the way until it closes.
 
 ## Ready-made apps
 

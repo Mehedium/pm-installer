@@ -217,7 +217,7 @@ What to know:
 
 ## To talk about with the user after the last phase
 
-- **Old InstallShield installers that pretend to work.** On a shop PC with 0.7.0, Photoshop CS and Illustrator 10 were set to install silently, ended after 1.6 seconds with a success code and installed nothing. The run said "Not confirmed". Such setups probably need a recorded answer file (`setup.iss`) to be silent, which still has to be checked. The likely fix is to recognise them when they're added and set them to install in their own window. The user wants to discuss it first.
+- **Old InstallShield installers that pretend to work.** On a shop PC with 0.7.0, Photoshop CS and Illustrator 10 were set to install silently, ended after 1.6 seconds with a success code and installed nothing. The run said "Not confirmed". Discussed and built on 2026-12-26: both are older InstallShield setups without an MSI, which need a recorded `setup.iss` to be silent. "In its own window" failed too, because the app still passed the silent switches. Now it never does, and such setups are recognised when they're added and open their own window. Still to be proven with both on a shop PC.
 
 ## To try in the demo after the last phase
 
@@ -227,7 +227,7 @@ Phase 4:
 - Delete What fills the disk, then press Add command: it's offered again.
 - Add command with nothing deleted: write one for cmd.
 - Apps, AnyDesk, Edit: "Copy in blocks" beside the license number.
-- Install AnyDesk and press Copy next on its row. The window turns into the bar: copy the next block, click one that was copied, drag the bar elsewhere, then Full window.
+- Install AnyDesk and press Copy next on its row. The window turns into the bar: copy the next block, click one that was copied, drag the bar elsewhere, then Full window. It always opens at the top of the screen, in the middle.
 
 Phase 5:
 

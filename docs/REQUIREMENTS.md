@@ -19,6 +19,7 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
     logs\          one file per run, plus a backup of apps.toml
     shop\          the shop's logo
     stats\         installs.csv, one line per install
+    sync.toml      how both sides were at the last sync
 
 One folder, copied anywhere, on any drive letter.
 
@@ -39,7 +40,7 @@ One folder, copied anywhere, on any drive letter.
 1. Add app opens a list with icons. Ticked apps are downloaded to the drive one after another, with name, link, silent switches and icon filled in. Adding by hand is one button away.
 2. The list is `starter/apps.toml` in the GitHub project. The exe has a copy that's shown at once and used when there's no internet.
 3. One that fails stays ticked and says why. The others are added all the same.
-4. An app that's on the user's list already can't be added twice. Several apps for the same job are fine, and nothing is said about it.
+4. An app that's on the user's list already isn't shown. If none is left it says so, and one can still be added by hand. Several apps for the same job are fine, and nothing is said about it.
 5. AnyDesk is installed with a shortcut on the desktop and in the Start menu, and doesn't start with Windows.
 
 ## Zips
@@ -70,6 +71,8 @@ One folder, copied anywhere, on any drive letter.
 3. One thing at a time. Whatever would start another one, or delete an app, says what to wait for instead. Only an install can start during a file check, because the check only reads.
 4. When it ends, someone on another page stays there. A result that needs a look stays in that line until it's opened.
 5. A page that was left with something unsaved on it stays in that line too, and keeps what was typed. A new app that was downloaded but not saved yet outlasts a run.
+6. Save stays grey until there's something to save.
+7. Closing the window during a run asks first. Then it cancels what isn't finished, does what Cancel all does, and closes by itself. Closing it once more doesn't wait for that.
 
 ## Long lists
 
@@ -81,19 +84,19 @@ One folder, copied anywhere, on any drive letter.
 ## One click
 
 1. Install does everything without a question: apps, commands, bookmarks, shop details, then taskbar pins.
-2. Bookmarks, shop details and pins each have a row that ends as done, skipped or failed, with the reason and what to do. One that could end differently can be tried again alone.
+2. Pins have a row that ends as done, skipped or failed, with the reason and what to do. Bookmarks and shop details only get a row if they fail. While they're at work, the run says it's almost done. One that could end differently can be tried again alone.
 3. All of it is in the log. None of it changes how an install is counted.
 4. A run with only commands and a test install do none of it.
-5. Cancel all skips the steps that haven't started.
+5. Cancel all stops the installs, then still does the bookmarks and the shop details, even if no app was installed yet. Pins are skipped. Without a cancel, a run in which every install failed leaves neither.
 6. An installed app without a shortcut in the Start menu gets one before the pins, also in a test install: the one from the desktop, or one to its program if it's clear which that is. The log says which got one and which didn't.
 
 ## Bookmarks
 
 1. One list of names, addresses and folders for every customer, kept on the drive. It can be typed or imported from a file that a browser exported. One switch turns it off.
 2. After a run that installed something, every browser on the PC gets it, with the bookmark bar on: Edge, Chrome, Brave, Opera, Opera GX, Vivaldi and Firefox, whether it was there before or came with the run. They're normal bookmarks.
-3. A profile in which someone saved a bookmark is left alone, and the row says so and how to import the list by hand. Bookmarks that a browser came with don't count. If a profile can't be read, nothing in it is changed.
+3. A profile in which someone saved a bookmark is left alone, and the log says so and how to import the list by hand. Bookmarks that a browser came with don't count. If a profile can't be read, nothing in it is changed.
    - A browser that was opened but has no bookmarks still gets them. What Firefox's own installer and updater leave behind doesn't count as opened.
-   - An open window is never closed. The row asks to close it and try again. A browser that only runs in the background is ended.
+   - An open window is never closed. Its row asks to close it and try again. A browser that only runs in the background is ended.
    - Any other browser that came with the run is named, with how to do it by hand.
    - Newer browsers keep a second, encrypted copy. If there's more in it than in the plain one, the profile counts as one that can't be read. Otherwise it's kept under the name of the browser's spare copy, never deleted.
 4. Settings that a browser came with stay. If they can't be read, nothing is written.
@@ -130,6 +133,7 @@ One folder, copied anywhere, on any drive letter.
 1. Maintenance opens a list of all runs, newest first, with the PC, the time and how it went. Each log can be read and copied.
 2. Logs older than a number of days the user types can be deleted. It never happens by itself, and it asks first, with the number of logs.
 3. Runs whose drive was gone at the end leave their log on the PC. Those are in the list too.
+4. Dates are shown as DD-MM-YYYY and times with AM and PM, here and everywhere else someone reads them, also inside a log. The names of log files and `stats\installs.csv` have the year first, so they sort.
 
 ## Commands
 
@@ -147,13 +151,26 @@ One folder, copied anywhere, on any drive letter.
 ## Install data
 
 1. Every install and command adds one line to `stats\installs.csv`: what kind of PC, where the app went, how long it took against the estimate, and how it ended.
-2. It never leaves the drive, and holds no names of people or PCs, no serial numbers and no addresses.
+2. It's only ever copied between the main PC and the flash drive, by a sync, and holds no names of people or PCs, no serial numbers and no addresses.
 3. If the drive is gone when a run ends, the lines are written once it's back, as long as the app is still open.
+
+## Sync
+
+1. Maintenance on the main PC has a Sync card while a flash drive with PM Installer is plugged in. The drive is found by itself, whatever its letter. A copy that runs from a flash drive has no such card.
+2. Both sides keep `sync.toml`, which says how things were at the last sync. Each side is compared with that and never by date or clock.
+3. A change on one side goes to the other, and so does something that was deleted. If the same item changed on both, nothing starts until the user has picked one. The same change on both is none.
+4. Both sides get all logs and all lines of install data. A log that was deleted on one side is deleted on the other. Lines of install data are never deleted by a sync.
+5. What a run learns by itself (usual times, names in Windows' list of apps) goes along and never counts as a change. The main PC's folder and the speed of the drive belong to the side they're on and stay there.
+6. At the first sync the main PC's version counts. What's only on the drive is listed to keep or delete, and is kept unless the user says otherwise. A side whose list or logs are lost altogether is treated the same way, so an empty side never empties the other.
+7. The page shows what goes where, what will be deleted and how large it is, before anything happens.
+8. Files are copied beside the old ones, checked by SHA-256, and swapped together with the list. What was cut short is put right at the next start or the next sync. A file that doesn't match its stored hash is left out, with the reason.
+9. A newer PM Installer goes to the flash drive. If the drive has the newer one, the main PC takes that before anything is compared.
+10. It only syncs when nothing else is going on and no edit page has changes that aren't saved.
 
 ## Shop details
 
 1. The shop's name, phone, website, email, address, hours and logo are filled in once and kept on the drive.
-2. After a run that installed an app, the PC gets a contact card that works offline, with a shortcut on the desktop and in the Start menu, and the support lines under Settings, System, About. One switch turns this off.
+2. After a run that installed an app, or that was cancelled, the PC gets a contact card that works offline, with a shortcut on the desktop and in the Start menu, and the support lines under Settings, System, About. One switch turns this off.
 3. Support lines filled in by the PC's maker are never replaced.
 4. Nothing runs in the background, and all of it can be removed from the same page. A test install leaves nothing.
 
@@ -162,6 +179,8 @@ One folder, copied anywhere, on any drive letter.
 1. Every file's SHA-256 is stored when it is added, and checked right before that file runs. A mismatch blocks the install.
 2. The file check compares every app file and saved command with its stored hash. It only runs when clicked.
 3. Missing or changed files can be copied back from the main PC's folder.
+   - Open folder on an app's edit page opens its folder, to change files by hand. The page names what was added, changed or deleted there, and only Save takes it in. Until then those files count as changed.
+   - Another installer in the place of the old one is recognised as with an update. If none is left, or it isn't clear which one it is, the page says so and nothing can be saved.
 4. An install excludes the apps folder and the copy folder from Windows Defender by itself. A setting on the drive turns that off. The exclusion is removed when the app closes, or at the next start if it was cut short. On the main shop PC it can be kept. If Windows refuses it, the install goes on and has a row that says so.
 5. Other antivirus programs have to be set by hand. The app names the one that is active and shows the folder to add.
 
@@ -188,7 +207,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 
 One dark theme on every screen, built on the Rust APP Playbook.
 
-- Content uses the whole width of the window. Wider windows get more columns.
+- Content uses the whole width of the window. Lists have three columns at the usual size, two in a small window, and more in a wide one.
 - The still halftone artwork lies behind it, the same on the left and right, and dim in the middle.
 - Buttons are translucent glass. In a row they're all the same width, and the one that goes ahead is always on the right. Cancel is directly left of it, and Delete is at the far left.
 - Every page behind the three main ones has a round arrow at the top left that goes back. Escape does the same.

@@ -1,0 +1,134 @@
+# Plan after 0.7.0
+
+Agreed with the user on 26-12-2026. One phase per chat, in this order, because most phases change the same files.
+
+| Phase | What | State |
+|---|---|---|
+| 1 | Quick fixes | Done on 26-12-2026, not released yet |
+| 2 | Sync between the main PC and the flash drive | Done on 26-12-2026, not released yet |
+| 3 | Shop and PC setup | Not started |
+| 4 | Commands and license copying | Not started |
+| 5 | PC specs and battery | Not started |
+| 6 | Drivers | Not started |
+| 7 | Bloat remover and speed | Not started |
+
+## Rules for every chat
+
+- Read this file, `docs/REQUIREMENTS.md` and the memory first. Do only your own phase.
+- Where a phase changes a rule in `docs/REQUIREMENTS.md` or something the README says, change that text too.
+- Make all edits first, then one build. Run `cargo test --features dev`.
+- Look at a screenshot of every changed screen, at the usual window size and a small one, and take out anything said twice.
+- Finish by running `demo.ps1`, so the user can try it with dummy data. Say what to try.
+- Tests and demos never change this PC's own desktop, wallpaper, time zone, taskbar, browsers, drivers or apps. What can only be proven on a shop PC is listed at the end of the chat.
+- Commit, push and release only when the user says so. The GitHub project is public: no passwords, local paths or email addresses in it.
+- At the end, set the state in the table above and write down what later phases need to know.
+
+## Phase 1: Quick fixes
+
+1. **Three apps side by side** at the usual window size (1000 wide), in every list that uses `grid` in `src/ui/pages.rs`. Its least tile width is 320 and has to be about 300. Smaller windows keep two. Long names must still be readable beside Edit and the checkbox.
+2. **Add app hides what's already on the list** (`starters_page` in `src/ui/starters.rs`). If nothing is left to pick, say so and leave Add by hand.
+3. **Save stays grey until something changed**, on all four edit pages: app, command, shop details, bookmarks. `src/ui/work.rs` already knows what's unsaved.
+4. **Open Folder** beside Replace on the edit page of an app. It opens the app's own folder in `apps` in Explorer. Files changed there no longer match their stored SHA-256 and would be refused at install, so the page notices added, changed and deleted files when the user comes back, names them, and Save takes them in. Nothing is taken in without Save.
+5. **Dates as DD-MM-YYYY and times in 12-hour form** everywhere a person reads them: logs, PC specs, dialogs, the text inside new logs. Names of log files and `stats\installs.csv` stay year first, so they sort and old ones still open. `logs::list` sorts by the text of `when`, so that needs its own sortable value. Durations such as 1:24 stay.
+6. **Maintenance cards with a switch** look unbalanced: antivirus, shop details and PM Installer's own version (`antivirus_part`, `shop_part`, `update_part` and `Part` in `src/ui/pages.rs`). The switch hangs in the corner under a much wider button, and the space above and below the row differs. Give all cards one layout with even spacing and one axis for button and switch. Show the user a before and after.
+7. **Bookmarks and shop details have no row in a run** unless they fail. Then the row is there with its reason and Try again. While they work, the run says it's almost done. The log still has both. Taskbar pins and Windows Defender keep their rows.
+8. **Cancelling still applies bookmarks and shop details.** Cancel all stops the installs, then applies both, then ends. The same when the window is closed during a run. It also happens if no app was installed yet. Pins stay skipped after a cancel. A run with only commands and a test install still do none of it.
+
+What later phases need to know:
+
+- `src/when.rs` turns dates and times into what people read. Anything new that shows one uses it. What has to sort stays year first; a log has `stamp` for that and `when` to show.
+- `src/folder.rs` compares an app's folder with its saved files. It touches nothing itself. Phase 2 can use it to see what was changed by hand on one side.
+- An app's files only change through Save, an update or the file check's Copy back. Sync has to put the files and their SHA-256 in `apps.toml` in place together, and it has to wait while an edit page has changes that aren't saved (`App::unsaved`).
+- What comes after the installs is a `Step` in `src/steps.rs`. `Step::shown` says whether it has a row, and `Extras::go` is told whether the run was cut short. The desktop websites and Windows setup of phase 3 need both decided: probably no row unless they fail, and done after a cancel like the shop details.
+- Every card in Maintenance with a switch uses `Part::room` and `Part::switch` in `src/ui/pages.rs`. A new card or switch gets the right layout from those.
+- Lists have three columns at the usual size, so a tile is 308 wide. `named` in `src/ui/links.rs` puts a long name on two lines.
+- `Dialog::CloseWhileBusy` ends a run through `App::end`. Anything new that goes on after a run has to be over before `Run::over` is set, or closing won't wait for it.
+- Only a shop PC can show whether the bookmarks and the contact card really arrive after a cancel and after closing the window, on a fresh Windows.
+
+## Phase 2: Sync
+
+How it's used: the user edits apps almost only on the main PC, and there's one flash drive. Logs, install data and learned times come from the flash drive.
+
+1. A **Sync** button in Maintenance on the main PC, when a flash drive with PM Installer on it is plugged in. The app finds the drive by itself, whatever its letter.
+2. Both copies keep a record of how things were at the last sync. Each side is compared with that, never by clock, because the clocks of customer PCs are often wrong.
+3. **Logs and install data:** both sides end up with all of them. A log that was deleted on one side since the last sync goes on the other too.
+4. **Apps with their files, commands, bookmarks, shop details and settings:** a change on one side goes to the other. If the same item changed on both, the user picks one.
+5. What a run learns by itself (usual times, names in Windows' app list, drive speed) is merged quietly and never counts as an edit.
+6. The first sync has nothing to compare with. The main PC's version counts, and anything that's only on the drive is listed to keep or drop.
+7. Before it starts, it shows what will be copied and deleted, and how large it is. Files are copied beside the old ones, checked by SHA-256, then swapped. A drive pulled out halfway leaves both sides usable.
+8. A newer version of the program goes to the other side as well.
+9. It's built so that data added in later phases is carried along without extra work.
+
+Until this is on both sides, in a release: edit apps only on the main PC, and don't delete logs on either side.
+
+What later phases need to know:
+
+- `src/sync.rs` compares and copies, `src/ui/sync.rs` is the card and the page. It reads `apps.toml` as plain TOML, so most new data needs nothing from it:
+  - **A list whose entries have an `id`** (`[[driver]]`) is compared entry by entry. If an entry has `files` with `path`, `size` and `sha256`, those lie in a folder named after the list with an s, then the id: `drivers\<id>`. This suits the drivers of phase 6: the hashes are stored, so a large library isn't read again to compare it.
+  - **Any other table or list** (`[wallpaper]`) is compared as one thing, together with all files in the folder of the same name. This suits the desktop websites and wallpapers of phase 3. Their files are read each time, so keep it small.
+  - **A setting** in `[settings]` counts by itself.
+  - Anything outside of that, such as another file beside `apps.toml`, isn't synced.
+- What a run learns by itself has to be named in `LEARNED` in `src/sync.rs`, and a setting that belongs to one side only in `OWN`. Otherwise it counts as a change.
+- New fields show as plain words in the page through `called` in `src/sync.rs`, and new kinds of items get their picture in `picture` in `src/ui/sync.rs`.
+- The password of phase 3 lies in `apps.toml`, so it goes along by itself.
+- `sync::mend_all` runs when the app opens and puts right what a pulled out drive left halfway: folders ending in `.new` or `.old`. Don't use those endings for anything else.
+- `App::syncing` is true while it copies. Everything that asks `App::wait` waits for it.
+- Tests and demos never look for real drives. They get a pretend one from `PM_INSTALLER_FLASH`, or set `App::sync.found`.
+- Only the real flash drive can show: that it's found and noticed when it's plugged in or pulled out, how long the first sync takes, what happens when it's pulled out halfway, and that the program on it is replaced.
+
+## Phase 3: Shop and PC setup
+
+1. **Lock.** Shop details, the desktop websites and the wallpapers are behind a password. It's kept in `apps.toml` on the user's drive, not in the program, since others use the program too. Empty means no lock. The user types it in once. Entering it unlocks until the app closes. It's a light lock on purpose: plain text is fine.
+2. **Desktop websites.** A list on the shop details page, each with a name and address. Every PC gets an icon on the desktop that opens the site in the default browser. The site's own icon is fetched when it's added and kept on the drive, so it works offline later. Without one it gets a plain icon.
+3. **Windows setup during a run**, each with a switch:
+   - the time zone is set to Dhaka (`Bangladesh Standard Time`), and the clock is synced if the PC is online. One shop PC was exactly 14 hours behind, which fits Windows' US Pacific zone. A wrong BIOS clock can only be put right online, so the log says what the clock shows.
+   - This PC and Recycle Bin are shown on the desktop. If the PC belongs to another account than the administrator's, this is left alone, as with pins.
+4. **Wallpapers.** A set of pairs, each with one picture for the desktop and one for the lock screen. Every PC gets one pair, picked at random. One pair is enough. The switch starts off. The pictures come from the user.
+   - The desktop also works on Windows that isn't activated.
+   - The lock screen is uncertain on Home, Pro and PCs that aren't activated, and the usual way may stop the customer from changing it. Test it on a shop PC first. If it can't be done without locking the setting, tell the user before building it in.
+5. All of it can be removed again with Remove from this PC, like the shop details today.
+
+## Phase 4: Commands and license copying
+
+1. **From click to the command's own window faster.** That's the delay the user means: press Run, then wait until the cmd window appears. Measure first, on the user's slow command, how much is PowerShell starting and how much is the command itself.
+   - The app does almost nothing before PowerShell starts. On the dev PC, PowerShell takes about 0.22 s and cmd about 0.02 s. Weak PCs need much longer.
+   - Keep one PowerShell ready in the background from the moment the Commands page opens, and end it when it isn't needed. It must use no processor time while it waits.
+   - A command can be of type cmd, which skips PowerShell.
+   - What a command downloads before it opens its window can't be made faster by this. Say so if that's most of it.
+2. **Show output while a command runs**, not only at the end (`run_command` in `src/queue.rs`).
+3. **Ready-made commands** to pick from, like the ready-made apps:
+   - Repair: Windows files, disk check, Windows Update reset, network reset, stuck printer queue
+   - Check: BitLocker status, the Windows key stored in the BIOS, recent blue screens, startup apps
+   - Do: restart into BIOS, memory test at the next start, free up space, sync the clock
+4. **License number in blocks.** A switch beside the license number of an app: copy in blocks. `3627-73387-38383` becomes three blocks.
+   - Copy takes the next block each time. Blocks that were copied have another colour, and the next one is marked. After the last it starts over.
+   - A click on a block copies that one.
+   - Copying shrinks the app to a small bar that stays on top, with the blocks and a button back to the full window. The user agreed to this instead of minimizing.
+   - Without the switch the whole number is copied, as now.
+
+## Phase 5: PC specs and battery
+
+Start with a mock-up for the user, then build.
+
+1. **Fixed order**, the same on every PC: processor, memory, disks, graphics, screen, Windows, PC, battery, network. What's missing leaves no gap. Today each tile goes to the shortest column (`specs_page` in `src/ui/pages.rs`), which is why they move around.
+2. **One card per disk**, all with the same layout: name and kind, model, health, space. The disk with Windows first, then other SSDs, hard disks, USB drives.
+3. **Simple view and detailed view**, with a switch. Simple is the default: the name, the few facts that matter and what's wrong. Keep the themed look.
+4. **Health bar** with three zones, Bad, Caution and Good, and a marker for where this one is. SSDs from their wear. Hard disks report no percentage, so theirs comes from bad, waiting and unreadable sectors. A disk that doesn't report gets no bar and says so.
+5. **Battery:** health bar, capacity when new and now, charge cycles, watts in or out, voltage, time left, maker, type, and its date where it gives one. What a battery doesn't tell is left out.
+6. Copy gives the same order and all details.
+
+## Phase 6: Drivers
+
+1. **A drivers page** lists devices without a working driver, by name.
+2. **Save drivers** from the old Windows before a wipe, to a folder for that laptop's model on the drive, and **put them back** after (`pnputil /export-driver` and `/add-driver`). Works offline. Over time this becomes a library by model.
+3. **Get the rest online** through Windows Update.
+4. When neither Wi-Fi nor Ethernet works, the page says how to get online by USB from an Android phone.
+5. **A small pack with only network drivers** as a backup. Its size and licence have to be checked before anything is built.
+6. Say plainly when a device has no driver to find or may be broken.
+
+## Phase 7: Bloat remover and speed
+
+1. **A page to tick what to remove.** Nothing goes by itself or during a run. Preinstalled apps go for this user and for new ones. Trial antivirus goes through its own uninstaller. Store, Defender, drivers and what Windows needs are never on the list.
+2. **Speed:** startup apps, visual effects and disk space, each with a switch and a way back.
+3. No registry cleaning, and Windows Update, Defender and services stay on.
+4. If the PC has a hard disk or 4 GB of memory, the page says that an SSD or more memory would help most.

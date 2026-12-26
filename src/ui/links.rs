@@ -15,7 +15,7 @@ use crate::{
     trouble::Trouble,
     zips,
 };
-use egui::{Align2, Id, Key, Rect, Ui, pos2};
+use egui::{Align2, Id, Key, Pos2, Rect, Ui, pos2};
 use std::{
     sync::{
         Arc,
@@ -205,6 +205,7 @@ impl App {
             (edit.app.args, edit.app.silent, edit.app.portable, edit.app.from_drive) = (new.args.clone(), new.silent, new.portable, new.from_drive);
         }
         (edit.source, edit.got, edit.ico, edit.programs) = (None, None, None, Vec::new());
+        edit.folder.taken_in();
         self.list_programs();
     }
 
@@ -238,6 +239,10 @@ impl App {
                 Fetch::Added(_) => {}
                 Fetch::Failed(_) if stopped => edit.stop = Arc::default(),
                 Fetch::Failed(why) => self.complain(why),
+            }
+            // Files that were changed by hand are still there.
+            if self.edit_app.as_ref().is_some_and(|e| e.step.is_none() && e.source.is_none()) {
+                self.look_at_folder();
             }
             return;
         }
@@ -295,9 +300,9 @@ impl App {
         }
     }
 
-    /// Something is being downloaded or put on the drive.
+    /// Something is being downloaded or put on a drive.
     pub(super) fn fetching(&self) -> bool {
-        self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy) || self.shelf.as_ref().is_some_and(Shelf::busy)
+        self.syncing() || self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy) || self.shelf.as_ref().is_some_and(Shelf::busy)
     }
 
     /// Before the app closes: an installer that's being swapped in right now has to end up in the
@@ -305,6 +310,7 @@ impl App {
     pub(super) fn wind_down(&mut self) {
         let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop), self.shelf.as_ref().map(|s| &s.stop)];
         stops.into_iter().flatten().for_each(|stop| stop.store(true, Ordering::Relaxed));
+        self.stop_sync();
         let begun = Instant::now();
         while self.fetching() && begun.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(10));
@@ -474,7 +480,21 @@ impl App {
 
 /// A tile's name, and what there is to say about it.
 pub(super) fn two_lines(ui: &Ui, tile: Rect, left: f32, right: f32, name: &str, about: &str, ink: egui::Color32) {
-    let (mid, wide) = (tile.center().y, right - left);
-    line(ui, pos2(left, if about.is_empty() { mid } else { mid - 10.0 }), Align2::LEFT_CENTER, name, body(15.0), TEXT, wide);
-    line(ui, pos2(left, mid + 11.0), Align2::LEFT_CENTER, about, body(13.0), ink, wide);
+    let y = named(ui, pos2(left, tile.center().y), right - left, name, !about.is_empty());
+    line(ui, pos2(left, y), Align2::LEFT_CENTER, about, body(13.0), ink, right - left);
+}
+
+/// A tile's name in the space it has, over two lines if it's long. Returns the middle of the line
+/// under it, if there's `more` to say.
+pub(super) fn named(ui: &Ui, left: Pos2, wide: f32, name: &str, more: bool) -> f32 {
+    let mid = left.y;
+    let one = |size: f32| kit::galley(ui.painter(), name, body(size), TEXT).size();
+    if let Some(size) = [15.0, 14.0].into_iter().find(|s| one(*s).x <= wide) {
+        line(ui, pos2(left.x, if more { mid - 10.0 } else { mid }), Align2::LEFT_CENTER, name, body(size), TEXT, wide);
+        return mid + 11.0;
+    }
+    // The end of a name can matter as much as its start, such as x64 or x86.
+    let size = if kit::height(ui, name, body(14.0), wide) < 2.5 * one(14.0).y { 14.0 } else { 13.0 };
+    kit::lines(ui, pos2(left.x, if more { mid - 9.0 } else { mid }), Align2::LEFT_CENTER, name, body(size), TEXT, wide, 2);
+    mid + 16.0
 }

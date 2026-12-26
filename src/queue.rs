@@ -13,7 +13,7 @@ use crate::{
     steps::{Extras, How, Step, Which},
     tasks,
     trouble::{Trouble, this_pc},
-    win, zips,
+    when, win, zips,
 };
 use std::{
     collections::VecDeque,
@@ -154,7 +154,7 @@ impl Run {
 pub struct Queue {
     pub run: Arc<Mutex<Run>>,
     skip: Arc<AtomicBool>,
-    /// Everything was cancelled, the steps too.
+    /// Everything was cancelled. The PC still gets its bookmarks and the shop's details.
     stop: Arc<AtomicBool>,
     /// None for a pretend one, where nothing can be tried again.
     shared: Option<Shared>,
@@ -317,7 +317,7 @@ impl Shared {
         win::stay_awake(true);
         let (date, time) = win::now();
         let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
-        let mut log = Log(vec![format!("{pc}, {date} {}", time.replace('-', ":")), String::new()]);
+        let mut log = Log(vec![format!("{pc}, {}", when::both(&date, &time)), String::new()]);
 
         let jobs: Vec<(usize, Job)> = self.run.lock().unwrap().items.iter().map(|i| i.job.clone()).enumerate().collect();
         let (mut apps, mut commands) = (Vec::new(), Vec::new());
@@ -370,21 +370,30 @@ impl Shared {
         done.map(|app| App { listed_as: run.learned.iter().find(|(id, _)| *id == app.id).map_or(app.listed_as.clone(), |(_, name)| name.clone()), ..app }).collect()
     }
 
+    /// Someone stopped at least one of the apps before it was through.
+    fn cut_short(&self) -> bool {
+        self.skipping() || self.run.lock().unwrap().items.iter().any(|i| matches!(i.job, Job::App(_)) && i.cancelling())
+    }
+
     fn step(&self, index: usize) {
         let old = self.run.lock().unwrap().steps[index].clone();
         if old.which == Which::Defender {
             return;
         }
-        let ended = if old.how == How::Waiting && self.stop.load(Ordering::Relaxed) {
+        let retried = old.retried || old.how == How::Failed;
+        let ended = if old.which == Which::Pins && old.how == How::Waiting && self.stop.load(Ordering::Relaxed) {
             old.cancelled()
         } else {
-            self.run.lock().unwrap().steps[index].how = How::Working;
+            {
+                let step = &mut self.run.lock().unwrap().steps[index];
+                (step.how, step.retried) = (How::Working, retried);
+            }
             (self.wake)();
             // One that breaks down still has to end its row.
-            let work = std::panic::AssertUnwindSafe(|| self.setup.extras.go(Step::new(old.which), &self.installed(), &self.folders, &self.setup.places));
+            let work = std::panic::AssertUnwindSafe(|| self.setup.extras.go(Step::new(old.which), &self.installed(), self.cut_short(), &self.folders, &self.setup.places));
             std::panic::catch_unwind(work).unwrap_or_else(|_| Step::new(old.which).failed(Trouble::new("PM Installer lost track of it", "An error inside PM Installer ended it halfway.", "Try again. If it keeps happening, look at the crash log in the logs folder.")))
         };
-        self.run.lock().unwrap().steps[index] = ended;
+        self.run.lock().unwrap().steps[index] = Step { retried, ..ended };
         (self.wake)();
     }
 
@@ -393,7 +402,7 @@ impl Shared {
         use std::io::Write;
         let run = self.run.lock().unwrap();
         let Some(file) = &run.log else { return };
-        let lines = [vec![String::new(), format!("Tried again at {}", win::now().1.replace('-', ":"))], run.steps[index].log()].concat();
+        let lines = [vec![String::new(), format!("Tried again at {}", when::twelve(&win::now().1))], run.steps[index].log()].concat();
         // With the drive already pulled out it stays on the screen only.
         let _ = fs::OpenOptions::new().append(true).open(file).and_then(|mut f| f.write_all((lines.join("\r\n") + "\r\n").as_bytes()));
     }
@@ -805,7 +814,7 @@ impl Shared {
 }
 
 fn altered(from: &Path, record: &files::Record, hash: &str, size: u64) -> Trouble {
-    Trouble { what: format!("{} has changed since it was added", record.path), ..tasks::changed(from, record, hash, size) }
+    Trouble { what: format!("{} {}", record.path, tasks::ALTERED), ..tasks::changed(from, record, hash, size) }
 }
 
 fn stopped_halfway() -> Trouble {
@@ -885,7 +894,7 @@ pub fn clock(t: Duration) -> String {
 }
 
 #[cfg(all(test, feature = "dev"))]
-mod tests {
+pub mod tests {
     use super::*;
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
@@ -1057,7 +1066,7 @@ mod tests {
         assert!(read().contains("Tried again at ") && read().ends_with("Taskbar pins: done. 2 apps pinned\r\n") && crate::logs::count(&read()) == count);
     }
 
-    fn setup(folders: &Folders, places: Places) -> Setup {
+    pub fn setup(folders: &Folders, places: Places) -> Setup {
         let extras = Extras {
             bookmarks: vec![crate::bookmarks::Bookmark { name: "A".into(), address: "https://a.example/".into(), folder: String::new() }],
             card: Some(crate::shop::Card::new(&crate::shop::Shop { name: "A shop".into(), ..Default::default() }, folders)),
@@ -1067,7 +1076,7 @@ mod tests {
         Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, places, extras }
     }
 
-    fn pretend_pc(root: &Path, key: &str) -> Places {
+    pub fn pretend_pc(root: &Path, key: &str) -> Places {
         Places::pretend(&root.join("this pc"), &format!("{key} shop"))
     }
 
@@ -1098,10 +1107,23 @@ mod tests {
         let run = queue.run.lock().unwrap();
         assert!(run.items[0].state == State::Failed && matches!(run.items[1].state, State::Done { .. }));
         assert!(run.steps.len() == 2 && run.steps.iter().all(|s| s.how == How::Skipped) && !pretend_pc(&root, &key).used());
+        drop(run);
+
+        // Commands alone never leave anything, cancelled or not.
+        let script = "Start-Sleep 60".to_owned();
+        let slow = Command { id: "slow".into(), name: "Slow".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 };
+        let queue = Queue::start(vec![Job::Command(slow)], folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
+        queue.cancel_all();
+        while !queue.run.lock().unwrap().over {
+            assert!(started.elapsed() < Duration::from_secs(60), "never finished");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(queue.run.lock().unwrap().steps.is_empty() && !pretend_pc(&root, &key).used());
     }
 
+    /// However it's cancelled, the PC gets the bookmarks and the shop's details, but no pins.
     #[test]
-    fn cancelling_everything_leaves_the_pc_alone() {
+    fn a_cancelled_run_still_leaves_the_shops_details() {
         let key = format!("Software\\PM Installer Test cancelled-{}", std::process::id());
         let root = std::env::temp_dir().join(format!("pm installer cancelled-{}", std::process::id()));
         let _clean = Clean(root.clone(), key.clone());
@@ -1111,25 +1133,39 @@ mod tests {
         fs::write(folders.app("slow").join("setup.bat"), text).unwrap();
         let record = files::Record { path: "setup.bat".into(), size: text.len() as u64, sha256: files::hash_text(text) };
         let slow = App { id: "slow".into(), name: "Slow".into(), file: "setup.bat".into(), kind: Kind::Nsis, silent: true, pin: true, files: vec![record], ..App::default() };
-        let queue = Queue::start(vec![Job::App(slow)], folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
-        let started = Instant::now();
-        let mut cancelled = false;
-        while !queue.run.lock().unwrap().over {
-            if !cancelled && matches!(queue.run.lock().unwrap().items[0].state, State::Running(_)) {
-                cancelled = true;
-                queue.cancel_all();
+        let places = pretend_pc(&root, &key);
+        fs::create_dir_all(root.join("this pc\\Program Files\\Brave")).unwrap();
+        // Everything while it installs, everything before that, and the app alone.
+        for how in 0..3 {
+            let queue = Queue::start(vec![Job::App(slow.clone())], folders.clone(), setup(&folders, places.clone()), || {});
+            let started = Instant::now();
+            let mut cancelled = false;
+            while !queue.run.lock().unwrap().over {
+                let running = matches!(queue.run.lock().unwrap().items[0].state, State::Running(_));
+                if !cancelled && (running || how == 1) {
+                    cancelled = true;
+                    if how == 2 { queue.cancel(0) } else { queue.cancel_all() }
+                }
+                assert!(started.elapsed() < Duration::from_secs(40), "never finished");
+                thread::sleep(Duration::from_millis(50));
             }
-            assert!(started.elapsed() < Duration::from_secs(40), "never finished");
-            thread::sleep(Duration::from_millis(50));
+            let run = queue.run.lock().unwrap();
+            assert!(run.good() == 0 && matches!(run.items[0].state, State::Failed | State::Skipped), "{how}");
+            let steps: Vec<_> = run.steps.iter().map(|s| (s.which, s.how, s.said.as_str(), s.shown())).collect();
+            let pins = if how == 2 { "No app to pin was installed" } else { "Cancelled before it started" };
+            assert_eq!(steps, [(Which::Bookmarks, How::Done, "1 added to Brave", false), (Which::Shop, How::Done, "Left on this PC", false), (Which::Pins, How::Skipped, pins, true)], "{how}");
+            assert!(places.used() && !root.join("this pc\\taskbar.txt").exists());
+            let log = fs::read_to_string(run.log.as_ref().unwrap()).unwrap();
+            assert!(log.contains("\r\nBookmarks: done. 1 added to Brave\r\nShop details: done. Left on this PC\r\n"), "{log}");
+            let head = log.lines().next().unwrap();
+            assert!(head.ends_with(" AM") || head.ends_with(" PM"), "{head}");
+            drop(run);
+            places.clear().unwrap();
         }
-        let run = queue.run.lock().unwrap();
-        assert_eq!(run.items[0].state, State::Failed);
-        assert!(run.steps.len() == 3 && run.steps.iter().all(|s| s.how == How::Skipped && s.said == "Cancelled before it started" && s.again));
-        assert!(!pretend_pc(&root, &key).used() && !root.join("this pc\\taskbar.txt").exists());
     }
 
     /// Leaves nothing behind, even when the test fails.
-    struct Clean(PathBuf, String);
+    pub struct Clean(pub PathBuf, pub String);
 
     impl Drop for Clean {
         fn drop(&mut self) {

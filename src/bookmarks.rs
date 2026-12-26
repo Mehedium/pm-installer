@@ -6,7 +6,13 @@
 //! the profile (`profiles`). Either way they're ordinary bookmarks, and a browser in which someone
 //! saved their own is left alone.
 
-use crate::{book::App, profiles, shop::Places, trouble::Trouble, win};
+use crate::{
+    book::{App, Folders},
+    profiles,
+    shop::Places,
+    trouble::Trouble,
+    win,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -90,6 +96,15 @@ pub fn tree(list: &[Bookmark]) -> Vec<Entry<'_>> {
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Writes that file beside `apps.toml`. Without bookmarks there's none.
+pub fn save_file(folders: &Folders, list: &[Bookmark]) -> io::Result<()> {
+    let file = folders.root.join(FILE);
+    if !list.is_empty() {
+        return fs::write(&file, html(list));
+    }
+    fs::remove_file(&file).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 /// The file every browser can import and export, with everything on the bookmarks bar. Chrome reads

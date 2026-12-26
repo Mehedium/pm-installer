@@ -10,7 +10,7 @@ use crate::{
     installer::Kind,
     logs, profiles,
     shop::Shop,
-    win,
+    stats, sync, when, win,
 };
 use std::{
     env, fs, io,
@@ -344,9 +344,62 @@ fn old_logs(folders: &Folders) -> io::Result<()> {
     fs::create_dir_all(folders.logs())?;
     for (i, (ago, pc, text)) in runs.into_iter().enumerate() {
         let date = logs::date(today - ago);
-        fs::write(folders.logs().join(format!("{pc} {date} 1{i}-24-0{i}.txt")), format!("{pc}, {date} 1{i}:24:0{i}\r\n\r\n{text}"))?;
+        fs::write(folders.logs().join(format!("{pc} {date} 1{i}-24-0{i}.txt")), format!("{pc}, {}\r\n\r\n{text}", when::both(&date, &format!("1{i}-24"))))?;
     }
     Ok(())
+}
+
+/// A flash drive that was synced with the pretend PC, and has been to some customers since.
+fn flash_drive(ours: &Folders) -> io::Result<()> {
+    let theirs = Folders { root: place().join("flash drive\\PM Installer"), work: ours.work.clone() };
+    // Skype was on both. Nobody needs it any more.
+    let skype = App { id: "skype".into(), name: "Skype".into(), kind: Kind::Inno, args: "ok 3 Skype".into(), silent: true, files: vec![installer(&ours.app("skype").join("Skype setup.exe"), 21)?], file: "Skype setup.exe".into(), ..App::default() };
+    let mut book = Book::load(ours).0;
+    book.apps.push(skype);
+    book.save(ours)?;
+    for path in files::list(&ours.root)? {
+        let (from, to) = (ours.root.join(&path), theirs.root.join(&path));
+        fs::create_dir_all(to.parent().unwrap())?;
+        // Quicker than a copy, and nothing ever writes into these files.
+        if path.extension().is_none_or(|e| e == "toml" || e == "txt") || fs::hard_link(&from, &to).is_err() {
+            fs::copy(from, to)?;
+        }
+    }
+    installer(&theirs.root.join("PMInstaller.exe"), 0)?;
+    // Everything is the same, and this writes it down.
+    let _ = sync::look(ours, &book, &theirs.root, None);
+
+    let mut there = book.clone();
+    let edit = |book: &mut Book, id: &str, change: &dyn Fn(&mut App)| book.apps.iter_mut().filter(|a| a.id == id).for_each(change);
+    book.apps.retain(|a| a.id != "skype");
+    fs::remove_dir_all(ours.app("skype"))?;
+    book.apps.push(App { id: "greenshot".into(), name: "Greenshot".into(), kind: Kind::Inno, args: "ok 3 Greenshot".into(), silent: true, presets: vec!["Office".into()], files: vec![installer(&ours.app("greenshot").join("Greenshot setup.exe"), 26)?], file: "Greenshot setup.exe".into(), ..App::default() });
+    edit(&mut book, "notepad", &|a| a.presets.push("Office".into()));
+    edit(&mut book, "vlc-media-player", &|a| a.presets.push("Office".into()));
+    edit(&mut there, "vlc-media-player", &|a| a.pin = false);
+    let script = |book: &mut Book, script: &str| (book.commands[1].script, book.commands[1].sha256) = (script.into(), files::hash_text(script));
+    script(&mut book, "Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free");
+    script(&mut there, "Get-Volume | Format-Table DriveLetter, SizeRemaining, Size");
+    there.shop.phone = "01800-000000".into();
+    for (id, usual) in [("google-chrome", 38), ("7-zip", 5), ("notepad", 8)] {
+        edit(&mut there, id, &|a| a.usual = usual);
+    }
+    book.save(ours)?;
+    there.save(&theirs)?;
+
+    let today = logs::day(&win::now().0).unwrap_or_default();
+    let mut rows = String::new();
+    for (ago, pc, model, took) in [(4, "SALMA-PC", "HP 250 G8", 44), (3, "DESKTOP-K2PL9", "Lenovo IdeaPad 3", 52), (1, "FRONT-DESK", "Acer Aspire 5", 37)] {
+        let date = logs::date(today - ago);
+        fs::write(theirs.logs().join(format!("{pc} {date} 16-10-00.txt")), format!("{pc}, {}\r\n\r\nGoogle Chrome: ok, 0:{took}\r\n7-Zip: ok, 0:06\r\n", when::both(&date, "16-10")))?;
+        for (name, kind, megabytes, took) in [("Google Chrome", "Installer", 40, took), ("7-Zip", "NSIS", 9, 6)] {
+            rows += &format!("{date} 16:10,0.7.0,{model},Intel Core i3,4,8,SSD,Windows 11 build 26100,1.40,{name},{kind},no,no,{megabytes}.0,3.1,30.0,{took}.0,yes,installed,0,,,,60.0,{took}.0\r\n");
+        }
+    }
+    stats::add(&theirs, &rows)?;
+    // The oldest log was deleted here.
+    let oldest = logs::list(ours, false).pop();
+    oldest.map_or(Ok(()), |log| fs::remove_file(log.file))
 }
 
 /// Builds the pretend drive and points the app at it.
@@ -442,10 +495,12 @@ pub fn set_up() -> io::Result<()> {
     installer(&downloads().join("Paint Tool setup.exe"), 12)?;
     zipped(&downloads().join("Sketch pad.zip"), &["Sketch pad/Sketch pad portable.exe", "Sketch pad/tools/Converter portable.exe"])?;
     old_logs(&folders)?;
+    flash_drive(&folders)?;
     register("VLC media player");
     unsafe {
         env::set_var("PM_INSTALLER_ROOT", &folders.root);
         env::set_var("PM_INSTALLER_WORK", &folders.work);
+        env::set_var("PM_INSTALLER_FLASH", place().join("flash drive"));
         env::set_var("PM_INSTALLER_UNINSTALL_KEY", KEY);
         env::set_var("PM_INSTALLER_PC", place().join("this PC"));
     }
@@ -454,7 +509,7 @@ pub fn set_up() -> io::Result<()> {
 
 /// Deletes everything the demo made.
 pub fn clear() {
-    for dir in ["drive", "main PC", "downloads", "downloads newer", "this PC"] {
+    for dir in ["drive", "flash drive", "main PC", "downloads", "downloads newer", "this PC"] {
         let _ = fs::remove_dir_all(place().join(dir));
     }
     let _ = fs::remove_file(place().join("excluded"));

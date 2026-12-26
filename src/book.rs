@@ -210,7 +210,8 @@ pub fn new_id<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -> S
 }
 
 impl Book {
-    fn parse(text: &str) -> Result<Book, String> {
+    /// Reads the text of `apps.toml`. Anything in it that points outside its folder is refused.
+    pub fn parse(text: &str) -> Result<Book, String> {
         let book: Book = toml::from_str(text).map_err(|e| e.message().to_owned())?;
         for app in &book.apps {
             let inside = files::stays_inside(&app.id) && files::stays_inside(&app.file) && (!app.zipped() || files::stays_inside(&app.inside)) && app.files.iter().all(|f| files::stays_inside(&f.path));
@@ -255,9 +256,12 @@ impl Book {
         }
     }
 
-    /// Writes a new file and swaps it in, so a drive pulled mid-save can't lose the list.
     pub fn save(&self, folders: &Folders) -> io::Result<()> {
-        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        Book::write(&toml::to_string_pretty(self).map_err(io::Error::other)?, folders)
+    }
+
+    /// Writes a new file and swaps it in, so a drive pulled mid-save can't lose the list.
+    pub fn write(text: &str, folders: &Folders) -> io::Result<()> {
         fs::create_dir_all(folders.logs())?;
         let path = folders.root.join("apps.toml");
         for target in [path, folders.logs().join("apps.toml.bak")] {

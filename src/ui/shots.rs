@@ -13,7 +13,9 @@ use crate::{
     queue::{Item, Job, Queue, Run, State},
     shop::{Card, Logo, Shop},
     source::{Offer, Step},
+    stats,
     steps::{self, How, Which},
+    sync,
     tasks::{self, Problem},
     trouble::{Trouble, exit_code},
     zips,
@@ -34,7 +36,7 @@ fn sample(root: &book::Folders) -> book::Book {
         silent: !args.is_empty(),
         presets: presets.iter().map(|p| p.to_string()).collect(),
         listed_as: listed.into(),
-        files: vec![Record { path: "setup.exe".into(), size: mb << 20, sha256: String::new() }],
+        files: vec![Record { path: format!("{}-setup.exe", name.split(' ').next().unwrap()), size: mb << 20, sha256: String::new() }],
         ..book::App::default()
     };
     let command = |name: &str, script: &str| book::Command { id: book::new_id(name, [].into_iter()), name: name.into(), script: script.into(), presets: vec![], sha256: hash_text(script), usual: 0 };
@@ -101,6 +103,46 @@ fn shop() -> Shop {
     }
 }
 
+/// Puts files as large as an app's in its folder, and nothing else. They're empty inside.
+fn stock(folders: &book::Folders, app: &book::App) {
+    let dir = folders.app(&app.id);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for record in &app.files {
+        std::fs::File::create(dir.join(&record.path)).and_then(|f| f.set_len(record.size)).unwrap();
+    }
+}
+
+/// Compares the sample list with that of a flash drive. They were the same once, unless it's the
+/// `first` time, and `change` is what happened to both since.
+fn compared(app: &mut App, first: bool, change: impl FnOnce(&mut book::Book, &mut book::Book)) -> sync::Look {
+    let ours = app.folders.clone();
+    let theirs = book::Folders { root: ours.root.join("flash"), ..ours.clone() };
+    let _ = std::fs::remove_dir_all(&ours.root);
+    for folders in [&ours, &theirs] {
+        app.book.save(folders).unwrap();
+    }
+    for ago in [30, 60, 90] {
+        std::fs::write(ours.logs().join(format!("DESKTOP-{ago} 2026-08-{} 10-00-00.txt", ago / 5)), "text").unwrap();
+        std::fs::write(theirs.logs().join(format!("DESKTOP-{ago} 2026-08-{} 10-00-00.txt", ago / 5)), "text").unwrap();
+    }
+    let look = |book: &book::Book, exe| sync::look(&ours, book, &theirs.root, exe).unwrap();
+    if !first {
+        look(&app.book, None);
+    }
+    let mut there = app.book.clone();
+    change(&mut app.book, &mut there);
+    there.save(&theirs).unwrap();
+    app.book.apps.iter().for_each(|a| stock(&ours, a));
+    there.apps.iter().for_each(|a| stock(&theirs, a));
+    std::fs::remove_file(ours.logs().join("DESKTOP-90 2026-08-18 10-00-00.txt")).unwrap();
+    for n in 1..=4 {
+        std::fs::write(theirs.logs().join(format!("LAPTOP-{n} 2026-12-0{n} 10-00-00.txt")), "text").unwrap();
+    }
+    stats::add(&theirs, &"a line\r\n".repeat(17)).unwrap();
+    look(&app.book, std::env::current_exe().ok().filter(|_| first).as_deref())
+}
+
 /// Runs the app for a while of pretend time, then saves what it shows.
 fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option<Pos2>, folders: &book::Folders, set: impl FnOnce(&mut App)) {
     // Only the pictures whose number is asked for, such as PM_INSTALLER_ONLY=01,12.
@@ -135,7 +177,14 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
     for id in ["google-chrome", "firefox", "zoom", "notepad"] {
         app.book.apps.iter_mut().filter(|a| a.id == id).for_each(|a| a.link = format!("https://example.com/{id}.exe"));
     }
+    // The edit page looks into the folder of its app.
+    let root = std::mem::replace(&mut app.folders.root, app.folders.work.join("drive"));
     set(&mut app);
+    if app.edit_app.is_none() {
+        app.folders.root = root;
+    } else if let Some(saved) = app.edit_app.as_ref().filter(|e| !e.new && !e.folder.differs()).and_then(|e| app.book.apps.iter().find(|a| a.id == e.app.id)) {
+        stock(&app.folders, saved);
+    }
     let begun = Instant::now();
     while app.shelf.as_ref().is_some_and(|s| !s.apps.iter().all(|(app_, _)| app.icons.contains_key(&format!("?starter {}", app_.id())))) && begun.elapsed().as_secs() < 5 {
         std::thread::sleep(Duration::from_millis(10));
@@ -163,6 +212,7 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
     png.set_color(png::ColorType::Rgb);
     png.set_depth(png::BitDepth::Eight);
     png.write_header().unwrap().write_image_data(&rgb).unwrap();
+    let _ = std::fs::remove_dir_all(app.folders.work.join("drive"));
 }
 
 pub fn save_all(dir: &Path, folders: book::Folders) {
@@ -256,7 +306,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
             let step = steps::Step::new(which);
             let (said, trouble) = match (which, how) {
                 (_, How::Waiting | How::Working) => return steps::Step { how, ..step },
-                (Which::Bookmarks, How::Skipped) => ("Chrome already has bookmarks", Some(Trouble::new("", "", crate::bookmarks::Browser::Chrome.by_hand()).path("Bookmarks", Path::new("E:\\bookmarks.html")))),
+                (Which::Bookmarks, How::Failed) => ("Couldn't write Chrome's bookmarks", Some(Trouble::io("", &std::io::Error::from_raw_os_error(112)).path("Bookmarks", Path::new("E:\\bookmarks.html")).fact("Added to", "Edge and Firefox"))),
                 (Which::Bookmarks, _) => ("6 added to Edge, Chrome and Firefox", None),
                 (Which::Pins, How::Failed) => ("Google Chrome and VLC media player couldn't be pinned", Some(Trouble::new("", "This version of Windows didn't take the change from another program.", "Right-click the app in the Start menu and choose Pin to taskbar.").fact("Windows build", 26200).fact("Tried with", "a layout file").fact("Pinned before", "Microsoft Edge, File Explorer, Microsoft Store").fact("Pinned now", "File Explorer"))),
                 (Which::Pins, _) => ("2 apps pinned", None),
@@ -406,7 +456,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.book.shop = shop();
         a.records = 214;
         a.book.bookmarks = marks();
-        let one = |day: i64| logs::Entry { file: PathBuf::new(), pc: "PC".into(), when: format!("{} 14:05", logs::date(day)), day, count: None };
+        let one = |day: i64| logs::Entry::new(PathBuf::new(), "PC", &logs::date(day), "14-05-00").unwrap();
         a.logs = (0..38).map(|i| one(20_810 - i)).collect();
         a.view = View::Maintenance;
     });
@@ -414,6 +464,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         let picture = Path::new(env!("CARGO_MANIFEST_DIR")).join("branding\\ico\\pm-installer-app.ico");
         let icon = if logo { crate::icons::read(&picture, a.icon_side, &std::env::temp_dir()) } else { None };
         a.icons.insert(LOGO.into(), icon.map(|i| a.ctx.load_texture("logo", i, egui::TextureOptions::LINEAR)));
+        a.book.shop = shop.clone();
         a.edit_shop = Some(EditShop { shop, logo: None, here: false, busy: false });
         a.view = View::EditShop;
     };
@@ -465,6 +516,8 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         if new {
             e.source = Some(PathBuf::from("D:\\Downloads\\Driver pack 7.2.zip"));
             e.app.file.clear();
+        } else {
+            a.book.apps[1] = e.app.clone();
         }
         a.edit_app = Some(e);
         a.view = View::EditApp;
@@ -491,7 +544,8 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.logs = (0..34i64).map(|i| {
             let day = today - i * i / 3;
             let count = logs::Count { ok: (i % 9) as usize, failed: (i % 5 == 1) as usize * 2, unsure: (i % 7 == 3) as usize };
-            logs::Entry { file: PathBuf::from(format!("E:\\logs\\{i}.txt")), pc: names[i as usize % 4].into(), when: format!("{} 14:{:02}", logs::date(day), 59 - i), day, count: Some(count) }
+            let entry = logs::Entry::new(PathBuf::from(format!("E:\\logs\\{i}.txt")), names[i as usize % 4], &logs::date(day), &format!("{:02}-{:02}-00", 9 + i % 9, 59 - i));
+            logs::Entry { count: Some(count), ..entry.unwrap() }
         }).collect();
         a.logs[4].pc = logs::CRASH.into();
         a.logs[4].count = Some(logs::Count::default());
@@ -501,9 +555,9 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     shoot(dir, "57-logs-empty", normal, 1.0, None, f, |a| a.view = View::Logs);
     shoot(dir, "58-logs-delete", normal, 1.0, None, f, |a| {
         some_logs(a);
-        a.dialog = Some(Dialog::DeleteLogs(vec![PathBuf::new(); 24], "2026-11-23".into()));
+        a.dialog = Some(Dialog::DeleteLogs(vec![PathBuf::new(); 24], "23-11-2026".into()));
     });
-    let log = "DESKTOP-4F7KQ2, 2026-12-23 14:59:07\n\nGoogle Chrome: ok, 0:41\n7-Zip: ok, 0:06\nAdobe Acrobat Reader: FAILED\n    The installer failed\n    Why: It ran into a serious error, which Windows calls 1603. Usually an older version is in the way or the PC needs a restart first.\n    Fix: Restart the PC and try again.\n    Exit code: 1603\nShop details: left on this PC\n";
+    let log = "DESKTOP-4F7KQ2, 23-12-2026 2:59 PM\n\nGoogle Chrome: ok, 0:41\n7-Zip: ok, 0:06\nAdobe Acrobat Reader: FAILED\n    The installer failed\n    Why: It ran into a serious error, which Windows calls 1603. Usually an older version is in the way or the PC needs a restart first.\n    Fix: Restart the PC and try again.\n    Exit code: 1603\nShop details: left on this PC\n";
     shoot(dir, "59-log", normal, 1.0, None, f, |a| {
         some_logs(a);
         a.log = Some((a.logs[0].clone(), Some(log.into())));
@@ -640,16 +694,14 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
 
     // Steps after a run.
     shoot(dir, "90-steps-done", normal, 1.0, None, f, |a| with_steps(a, true, [How::Done; 3]));
-    shoot(dir, "91-steps-mixed", normal, 1.0, None, f, |a| with_steps(a, true, [How::Skipped, How::Done, How::Failed]));
-    shoot(dir, "92-steps-skipped-open", normal, 1.0, None, f, |a| {
-        with_steps(a, true, [How::Skipped, How::Done, How::Done]);
-        a.opened_row = Some(3);
-    });
+    shoot(dir, "91-steps-pins-failed", normal, 1.0, None, f, |a| with_steps(a, true, [How::Done, How::Done, How::Failed]));
+    shoot(dir, "92-steps-bookmarks-failed", normal, 1.0, None, f, |a| with_steps(a, true, [How::Failed, How::Done, How::Done]));
     shoot(dir, "93-steps-again", normal, 1.0, None, f, |a| {
-        with_steps(a, true, [How::Skipped, How::Done, How::Working]);
-        a.queue.as_ref().unwrap().run.lock().unwrap().again = true;
+        with_steps(a, true, [How::Working, How::Done, How::Done]);
+        let mut run = a.queue.as_ref().unwrap().run.lock().unwrap();
+        (run.again, run.steps[0].retried) = (true, true);
     });
-    shoot(dir, "94-tiny-steps", (456, 900), 1.0, None, f, |a| with_steps(a, true, [How::Skipped, How::Done, How::Failed]));
+    shoot(dir, "94-tiny-steps", (456, 900), 1.0, None, f, |a| with_steps(a, true, [How::Failed, How::Done, How::Failed]));
 
     let whole_page = |a: &mut App| {
         a.book.shop = shop();
@@ -733,11 +785,106 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         installing(a, View::Run);
         a.edit_shop = Some(EditShop { shop: shop(), logo: None, here: false, busy: false });
     });
+
+    // Files that were changed in an app's folder by hand.
+    let by_hand = |a: &mut App, gone: bool| {
+        let saved = a.book.apps[1].clone();
+        stock(&a.folders, &saved);
+        let dir = a.folders.app(&saved.id);
+        if gone {
+            std::fs::remove_file(dir.join(&saved.file)).unwrap();
+        } else {
+            std::fs::write(dir.join(&saved.file), b"MZ Nullsoft.NSIS another").unwrap();
+            for name in ["settings.ini", "language.txt"] {
+                std::fs::write(dir.join(name), name).unwrap();
+            }
+        }
+        a.edit_app = Some(edit(a, 1));
+        a.view = View::EditApp;
+        let folder = crate::folder::look(&a.folders, &saved, &Default::default(), false);
+        a.folder_seen(&saved, folder);
+    };
+    shoot(dir, "C0-folder-changed", normal, 1.0, None, f, |a| by_hand(a, false));
+    shoot(dir, "C1-folder-refused", normal, 1.0, None, f, |a| by_hand(a, true));
+    shoot(dir, "C2-smallest-folder-changed", (760, 560), 1.0, None, f, |a| by_hand(a, false));
+    shoot(dir, "C3-tiny-folder-changed", (456, 900), 1.0, None, f, |a| by_hand(a, false));
+    shoot(dir, "C4-tiny-folder-refused", (456, 900), 1.0, None, f, |a| by_hand(a, true));
+    let none_left = |a: &mut App| {
+        a.open_starters();
+        a.shelf.as_mut().unwrap().apps.retain(|(s, _)| ["google-chrome", "firefox"].contains(&s.id().as_str()));
+    };
+    shoot(dir, "C5-starters-none-left", normal, 1.0, None, f, none_left);
+    shoot(dir, "C6-tiny-starters-none-left", (456, 900), 1.0, None, f, none_left);
+    shoot(dir, "C7-ending", normal, 1.0, None, f, |a| {
+        installing(a, View::Run);
+        a.ending = true;
+    });
+    shoot(dir, "C8-close-during-run", normal, 1.0, None, f, |a| {
+        installing(a, View::Run);
+        a.dialog = Some(Dialog::CloseWhileBusy);
+    });
+    shoot(dir, "C9-one-install-almost-done", normal, 1.0, None, f, |a| {
+        let j = Job::App(a.book.apps[1].clone());
+        run(a, false, false, vec![(j, done(6, ""), "")]);
+    });
+    let changes = |ours: &mut book::Book, theirs: &mut book::Book| {
+        let app = |book: &mut book::Book, i: usize, change: &dyn Fn(&mut book::App)| change(&mut book.apps[i]);
+        app(ours, 0, &|a| a.files[0].sha256 = "newer".into());
+        app(ours, 10, &|a| a.presets.push("Office".into()));
+        app(ours, 8, &|a| a.args = "/passive".into());
+        app(ours, 2, &|a| a.presets.push("Office".into()));
+        app(theirs, 2, &|a| (a.files[0].sha256, a.name) = ("other".into(), "VLC".into()));
+        ours.commands[1].script += " ";
+        ours.commands[1].sha256 = hash_text(&ours.commands[1].script);
+        theirs.commands.remove(1);
+        ours.apps.remove(9);
+        ours.apps[4].files[0].size += 1;
+        theirs.shop = shop();
+        theirs.bookmarks = marks();
+    };
+    let first = |ours: &mut book::Book, theirs: &mut book::Book| {
+        ours.apps.truncate(8);
+        ours.apps[1].files[0].sha256 = "newer".into();
+        theirs.apps.drain(2..6);
+        theirs.commands.truncate(2);
+        ours.commands.truncate(1);
+    };
+    let found = |last: Option<&str>| Some(sync::Found { root: "E:\\PM Installer".into(), last: last.map(str::to_owned) });
+    for (name, last) in [("E0-flash-drive", Some("2026-12-23")), ("E1-flash-drive-new", None)] {
+        shoot(dir, name, normal, 1.0, None, f, |a| {
+            a.sync.found = found(last);
+            a.records = 214;
+            a.view = View::Maintenance;
+        });
+    }
+    for (name, size) in [("E2-sync", normal), ("E3-sync-small", (760, 560)), ("E4-sync-narrow", (456, 900))] {
+        shoot(dir, name, size, 1.0, None, f, |a| {
+            let look = compared(a, false, changes);
+            a.show_sync(look, None);
+        });
+    }
+    shoot(dir, "E5-sync-first", normal, 1.0, None, f, |a| {
+        let look = compared(a, true, first);
+        a.show_sync(look, None);
+    });
+    shoot(dir, "E6-sync-going", normal, 1.0, None, f, |a| {
+        let look = compared(a, false, changes);
+        a.show_sync(look, Some(("Google Chrome", 0.37)));
+    });
+    shoot(dir, "E7-sync-newer", normal, 1.0, None, f, |a| a.show_sync(sync::Look::Newer("0.9.0".into(), PathBuf::new()), None));
+    shoot(dir, "E8-sync-same", normal, 1.0, None, f, |a| {
+        let theirs = a.folders.root.join("flash");
+        a.book.save(&book::Folders { root: theirs.clone(), ..a.folders.clone() }).unwrap();
+        let look = sync::look(&a.folders, &a.book, &theirs, None).unwrap();
+        a.show_sync(look, None);
+    });
+    shoot(dir, "D0-apps-long-name", normal, 1.0, Some(Pos2::new(800.0, 296.0)), f, |a| tick(a, &["a:microsoft-visual-c-2015-2022-redistributable-x64"]));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue;
     use egui::{Key, Modifiers, PointerButton};
 
     /// A mouse for an app with no window.
@@ -852,10 +999,10 @@ mod tests {
         hand.wait(&mut app);
         hand.press(&mut app, Key::End);
         hand.click(&mut app, LAST.0, LAST.1);
-        assert_eq!(tick(&app), ["a:app-119"]);
+        assert_eq!(tick(&app), ["a:app-118"], "three side by side, so the last row starts with this one");
 
         // Editing an app and coming back doesn't lose the place.
-        app.edit_app = Some(EditApp::new(app.book.apps[118].clone(), false));
+        app.edit_app = Some(EditApp::new(app.book.apps[117].clone(), false));
         app.go(View::EditApp);
         hand.wait(&mut app);
         hand.press(&mut app, Key::Escape);
@@ -870,10 +1017,10 @@ mod tests {
         app.dialog = None;
         hand.wait(&mut app);
         hand.click(&mut app, LAST.0, LAST.1);
-        assert_eq!(tick(&app), ["a:app-119"]);
+        assert_eq!(tick(&app), ["a:app-118"]);
         hand.press(&mut app, Key::PageUp);
         hand.click(&mut app, LAST.0, LAST.1);
-        assert!(!app.ticked.contains("a:app-117") && app.ticked.len() == 2, "a page further up: {:?}", app.ticked);
+        assert!(!app.ticked.contains("a:app-115") && app.ticked.len() == 2, "a page further up: {:?}", app.ticked);
     }
 
     #[test]
@@ -881,11 +1028,12 @@ mod tests {
         let (mut app, mut hand, base) = long_app("license");
         app.book.apps.truncate(1);
         let first = &mut app.book.apps[0];
-        (first.silent, first.args) = (false, String::new());
+        (first.silent, first.args, first.files[0].size) = (false, String::new(), 5);
+        stock(&app.folders, first);
         // Its switch, its field and "Copy" above them.
         let (switch, number, copy) = ((952.0, 458.0), (700.0, 458.0), (956.0, 424.0));
         app.open_app(app.book.apps[0].clone(), false);
-        hand.wait(&mut app);
+        looked(&mut app, &mut hand);
         hand.click(&mut app, switch.0, switch.1);
         hand.click(&mut app, number.0, number.1);
         hand.frame(&mut app, Event::Text(" AB12-34 ".into()));
@@ -907,7 +1055,7 @@ mod tests {
         // Switched off, it's gone.
         app.queue = None;
         app.open_app(app.book.apps[0].clone(), false);
-        hand.wait(&mut app);
+        looked(&mut app, &mut hand);
         hand.click(&mut app, switch.0, switch.1);
         hand.click(&mut app, 892.0, FOOT);
         assert_eq!((app.view, app.book.apps[0].license.as_str()), (View::Apps, ""));
@@ -1055,7 +1203,7 @@ mod tests {
         hand.click(&mut app, 896.0, TOP_ROW + 48.0);
         assert_eq!(app.view, View::Inside);
         hand.wait(&mut app);
-        hand.click(&mut app, 700.0, 110.0);
+        hand.click(&mut app, 500.0, 110.0);
         assert_eq!(app.view, View::EditApp);
         until(&mut app, &mut hand, &|a| !a.edit_app.as_ref().unwrap().reading);
         assert_eq!(page(&app), ("My Tool\\extra\\setup.exe".into(), false, "/S".into()));
@@ -1146,7 +1294,8 @@ mod tests {
         assert!(app.toasts.shows("ui-one updated to 1.1") && app.queue.is_none(), "nothing gets installed");
         assert_eq!((stored(&app, 0), app.edit_app.as_ref().unwrap().app.name.as_str()), (b"MZ Nullsoft.NSIS one point one".to_vec(), "My name"));
         assert_eq!(book::Book::load(&app.folders).0.apps[0].file, "One-1.1-setup.exe");
-        hand.wait(&mut app);
+        looked(&mut app, &mut hand);
+        assert!(!app.edit_app.as_ref().unwrap().folder.differs(), "the update is on the list already");
         hand.click(&mut app, 892.0, FOOT);
         assert!(app.book.apps[0].name == "My name" && app.book.apps[0].version == "1.1");
 
@@ -1175,6 +1324,7 @@ mod tests {
         hand.wait(&mut app);
         hand.click(&mut app, button.0, button.1);
         assert!(app.toasts.shows("Wait until the apps are updated") && app.edit_app.as_ref().unwrap().step.is_none());
+        looked(&mut app, &mut hand);
         hand.click(&mut app, 892.0, ABOVE);
         assert_eq!((app.view, app.book.apps[2].name.as_str()), (View::Apps, "Slow one"));
         // The line at the bottom opens the page again, and its arrow leads back to the list.
@@ -1219,6 +1369,177 @@ mod tests {
         }
     }
 
+    /// Runs the app until its edit page knows what's in the folder.
+    fn looked(app: &mut App, hand: &mut Hand) {
+        hand.frame(app, Event::PointerGone);
+        until(app, hand, &|a| a.edit_app.as_ref().is_some_and(|e| e.watch.since.is_none() && e.watch.done.is_some()));
+        hand.wait(app);
+    }
+
+    #[test]
+    fn files_changed_by_hand_are_taken_in_by_save() {
+        let (mut app, mut hand, base) = long_app("by hand");
+        app.book.apps.truncate(1);
+        let text = "MZ Nullsoft.NSIS one";
+        let saved = book::App { file: "setup.exe".into(), kind: Kind::Nsis, args: "/S".into(), silent: true, files: vec![Record { path: "setup.exe".into(), size: text.len() as u64, sha256: hash_text(text) }], ..app.book.apps[0].clone() };
+        app.book.apps[0] = saved.clone();
+        let dir = app.folders.app(&saved.id);
+        let (save, cancel, test, browse) = (892.0, 630.0, 369.0, (784.0, TOP_ROW));
+
+        // A folder that's gone is made again, or there would be nothing to open.
+        app.open_app(saved.clone(), false);
+        looked(&mut app, &mut hand);
+        assert!(app.edit_app.as_ref().unwrap().folder.text() == "setup.exe is gone");
+        hand.click(&mut app, browse.0, browse.1);
+        assert!(dir.is_dir());
+        app.edit_app.as_mut().unwrap().app.name = "Typed".into();
+        hand.click(&mut app, save, FOOT);
+        assert!(app.view == View::EditApp && app.book.apps[0] == saved, "there's no installer to save");
+
+        // It's noticed that it's back as soon as someone comes back to the window.
+        std::fs::write(dir.join("setup.exe"), text).unwrap();
+        let back = |app: &mut App, hand: &mut Hand| {
+            hand.frame(app, Event::WindowFocused(true));
+            looked(app, hand);
+        };
+        back(&mut app, &mut hand);
+        assert!(!app.edit_app.as_ref().unwrap().folder.differs());
+        app.edit_app.as_mut().unwrap().app.name = saved.name.clone();
+        hand.wait(&mut app);
+        hand.click(&mut app, save, FOOT);
+        assert_eq!(app.view, View::EditApp, "nothing is different");
+
+        std::fs::write(dir.join("setup.exe"), "MZ Nullsoft.NSIS another one").unwrap();
+        std::fs::write(dir.join("extra.txt"), "new").unwrap();
+        back(&mut app, &mut hand);
+        assert_eq!(app.edit_app.as_ref().unwrap().folder.text(), "Added extra.txt. Changed setup.exe");
+        assert_eq!(app.works()[0].said, format!("{} isn't saved yet", saved.name));
+        hand.click(&mut app, test, FOOT);
+        assert!(app.queue.is_none() && app.view == View::EditApp, "a test doesn't take them in");
+        hand.click(&mut app, cancel, FOOT);
+        assert!(app.view == View::Apps && app.book.apps[0] == saved, "neither does Cancel");
+
+        // They're still there the next time, without anyone coming back.
+        app.open_app(saved.clone(), false);
+        looked(&mut app, &mut hand);
+        hand.click(&mut app, save, FOOT);
+        assert_eq!(app.view, View::Apps);
+        let now = app.book.apps[0].clone();
+        assert!(now.files.len() == 2 && now.args == "/S" && tasks::check(&app.book, &app.folders, &mut |_| {}).is_empty());
+        assert_eq!(book::Book::load(&app.folders).0.apps, [now.clone()]);
+
+        // One with the same size only shows once a run or the file check stumbled over it.
+        std::fs::write(dir.join("extra.txt"), "old").unwrap();
+        app.open_app(now.clone(), false);
+        looked(&mut app, &mut hand);
+        assert!(!app.edit_app.as_ref().unwrap().folder.differs());
+        app.edit_app = None;
+        let found = tasks::check(&app.book, &app.folders, &mut |_| {});
+        app.tx.send(super::super::Msg::Result(found)).unwrap();
+        app.go(View::Maintenance);
+        hand.wait(&mut app);
+        app.open_app(now, false);
+        looked(&mut app, &mut hand);
+        assert_eq!(app.edit_app.as_ref().unwrap().folder.text(), "Changed extra.txt");
+
+        // Another installer that's picked takes the place of all of it.
+        let other = base.join("other.exe");
+        std::fs::write(&other, "MZ Nullsoft.NSIS other").unwrap();
+        app.picked(super::super::Ask::Installer, other);
+        until(&mut app, &mut hand, &|a| !a.edit_app.as_ref().unwrap().reading);
+        assert!(!app.edit_app.as_ref().unwrap().folder.differs());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn save_waits_for_a_change() {
+        let (mut app, mut hand, base) = long_app("grey save");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let save = 892.0;
+        let mut press = |app: &mut App| {
+            hand.wait(app);
+            hand.click(app, save, FOOT);
+            app.view
+        };
+        app.book.apps[0].files[0].size = 5;
+        stock(&app.folders, &app.book.apps[0]);
+        app.open_app(app.book.apps[0].clone(), false);
+        assert_eq!(press(&mut app), View::EditApp);
+        app.edit_app = None;
+
+        let commands = app.book.commands.clone();
+        app.open_command(commands[0].clone(), false);
+        assert_eq!(press(&mut app), View::EditCommand);
+        app.edit_command.as_mut().unwrap().command.script += " ";
+        assert_eq!(press(&mut app), View::Commands);
+        assert!(app.book.commands[0].script.ends_with(' ') && app.book.commands[0].intact());
+        // One that was changed outside the app won't run until it's saved again.
+        app.book.commands[1].script += "typed elsewhere";
+        app.open_command(app.book.commands[1].clone(), false);
+        assert_eq!(press(&mut app), View::Commands);
+        assert!(app.book.commands[1].intact());
+
+        app.book.shop = shop();
+        app.open_shop();
+        assert_eq!(press(&mut app), View::EditShop);
+        app.edit_shop.as_mut().unwrap().shop.phone = "01800-000000".into();
+        assert_eq!(press(&mut app), View::Maintenance);
+
+        app.book.bookmarks = marks();
+        app.open_bookmarks();
+        assert_eq!(press(&mut app), View::Bookmarks);
+        app.edit_bookmarks.as_mut().unwrap().rows.push(Bookmark::default());
+        assert!(press(&mut app) == View::Bookmarks && !app.unsaved_bookmarks(), "an empty row is nothing to save");
+        app.edit_bookmarks.as_mut().unwrap().on = false;
+        // A drive that can't be written to leaves it there to press again.
+        let list = base.join("drive\\apps.toml");
+        let _ = std::fs::remove_file(&list);
+        std::fs::create_dir_all(list.join("in the way")).unwrap();
+        assert!(press(&mut app) == View::Bookmarks && app.unsaved_bookmarks());
+        app.troubles.clear();
+        app.dialog = None;
+        std::fs::remove_dir_all(&list).unwrap();
+        assert_eq!(press(&mut app), View::Maintenance);
+        assert!(app.book.settings.no_bookmarks && app.book.bookmarks == marks());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The PC gets its bookmarks and the shop's details first, and then the window goes.
+    #[test]
+    fn closing_in_the_middle_of_a_run_ends_it_first() {
+        let (mut app, mut hand, base) = long_app("close run");
+        let key = format!("Software\\PM Installer Test close-{}", std::process::id());
+        let _clean = queue::tests::Clean(base, key.clone());
+        let places = queue::tests::pretend_pc(&_clean.0, &key);
+        let text = "@echo off\r\nping -n 60 127.0.0.1 >nul";
+        let record = Record { path: "setup.bat".into(), size: text.len() as u64, sha256: hash_text(text) };
+        let slow = book::App { id: "slow".into(), name: "Slow".into(), file: "setup.bat".into(), kind: Kind::Nsis, silent: true, pin: true, files: vec![record], ..book::App::default() };
+        std::fs::create_dir_all(app.folders.app("slow")).unwrap();
+        std::fs::write(app.folders.app("slow").join("setup.bat"), text).unwrap();
+        app.queue = Some(Queue::start(vec![Job::App(slow)], app.folders.clone(), queue::tests::setup(&app.folders, places.clone()), || {}));
+        (app.settled, app.view) = (false, View::Run);
+        until(&mut app, &mut hand, &|a| matches!(a.queue.as_ref().unwrap().run.lock().unwrap().items[0].state, State::Running(_)));
+
+        app.close();
+        assert!(app.dialog.is_some() && !app.quit);
+        hand.answer(&mut app, 404.0);
+        assert!(app.busy() && !app.ending && !app.queue.as_ref().unwrap().skipping(), "Keep going keeps going");
+        app.close();
+        hand.answer(&mut app, 595.0);
+        until(&mut app, &mut hand, &|a| a.quit);
+        assert!(!app.busy() && app.settled && places.used());
+        let steps: Vec<_> = app.queue.as_ref().unwrap().run.lock().unwrap().steps.iter().map(|s| (s.which, s.how)).collect();
+        assert_eq!(steps[1..], [(Which::Shop, How::Done), (Which::Pins, How::Skipped)]);
+
+        // Someone who asks a second time doesn't want to wait for that.
+        app.quit = false;
+        app.queue.as_ref().unwrap().run.lock().unwrap().over = false;
+        app.close();
+        assert!(app.ending && app.dialog.is_none() && !app.quit, "only the steps are left, so there's nothing to ask");
+        app.close();
+        assert!(app.quit);
+    }
+
     #[test]
     fn ready_made_apps_are_ticked_and_added() {
         use crate::demo::web::{self, Reply};
@@ -1234,7 +1555,7 @@ mod tests {
         assert_eq!(app.view, View::Starters);
         until(&mut app, &mut hand, &|a| a.icons.len() > 2);
         hand.wait(&mut app);
-        let (one, two) = ((200.0, 122.0), (700.0, 122.0));
+        let (one, two) = ((200.0, 122.0), (500.0, 122.0));
         let (add, by_hand) = (892.0, 108.0);
         hand.click(&mut app, add, FOOT);
         assert!(!app.working(), "nothing is ticked");
@@ -1260,10 +1581,13 @@ mod tests {
         assert_eq!(std::fs::read(app.folders.app("one").join(&saved.file)).unwrap(), b"MZ Nullsoft.NSIS one");
         assert_eq!(book::Book::load(&app.folders).0.apps, [saved]);
 
-        // It's there now. The first can't be ticked a second time.
+        // It's there now. The one that was added is gone from here, so this is the first.
         web::put("/ui-starters/two.exe", Reply::new(200, b"MZ Nullsoft.NSIS two"));
         hand.wait(&mut app);
-        hand.click(&mut app, one.0, one.1);
+        for ticked in [0, 1] {
+            hand.click(&mut app, one.0, one.1);
+            assert_eq!(app.shelf.as_ref().unwrap().ticked.iter().filter(|id| *id == "two").count(), ticked);
+        }
         hand.click(&mut app, add, FOOT);
         until(&mut app, &mut hand, &|a| a.view == View::Apps);
         assert!(app.toasts.shows("Two added") && app.book.apps.len() == 2 && app.shelf.is_none());
@@ -1274,6 +1598,17 @@ mod tests {
         hand.wait(&mut app);
         hand.click(&mut app, by_hand, FOOT);
         assert!(app.view == View::EditApp && app.edit_app.as_ref().unwrap().new);
+
+        // With all of them on the list that's the only thing left to do.
+        app.edit_app = None;
+        app.go(View::Apps);
+        app.starters.truncate(2);
+        app.open_starters();
+        hand.wait(&mut app);
+        hand.click(&mut app, one.0, one.1);
+        assert!(app.shelf.as_ref().unwrap().ticked.is_empty());
+        hand.click(&mut app, add, FOOT);
+        assert!(app.view == View::EditApp && app.edit_app.as_ref().unwrap().new && app.shelf.is_none());
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1384,6 +1719,87 @@ mod tests {
     }
 
     #[test]
+    fn a_flash_drive_is_synced() {
+        let (mut app, mut hand, base) = long_app("sync page");
+        let theirs = book::Folders { root: base.join("flash"), work: base.join("work") };
+        // Two small apps, on both sides.
+        app.book.apps.truncate(2);
+        for (i, a) in app.book.apps.iter_mut().enumerate() {
+            let text = format!("installer {i}");
+            for f in [&app.folders, &theirs] {
+                std::fs::create_dir_all(f.app(&a.id)).unwrap();
+                std::fs::write(f.app(&a.id).join(&a.file), &text).unwrap();
+            }
+            a.files = vec![Record { path: a.file.clone(), size: text.len() as u64, sha256: hash_text(&text) }];
+        }
+        for f in [&app.folders, &theirs] {
+            app.book.save(f).unwrap();
+        }
+        const SYNC: (f32, f32) = (902.0, 130.0);
+        let ready = |a: &App| a.plan().is_some();
+        app.sync.found = Some(sync::Found::at(&app.folders.root, theirs.root.clone()));
+        app.go(View::Maintenance);
+        hand.wait(&mut app);
+        hand.click(&mut app, SYNC.0, SYNC.1);
+        assert_eq!(app.view, View::Sync);
+        until(&mut app, &mut hand, &ready);
+        assert!(app.plan().unwrap().empty(), "both are the same, and that's written down");
+        hand.press(&mut app, Key::Escape);
+        assert_eq!(app.view, View::Maintenance);
+        hand.wait(&mut app);
+        assert!(!ready(&app));
+
+        // Something that isn't saved could be changed by it.
+        app.open_shop();
+        app.edit_shop.as_mut().unwrap().shop.phone = "1".into();
+        app.go(View::Maintenance);
+        hand.wait(&mut app);
+        hand.click(&mut app, SYNC.0, SYNC.1);
+        assert!(app.view == View::Maintenance && app.toasts.shows("Save or cancel the shop details first"));
+        app.edit_shop = None;
+
+        let command = |book: &mut book::Book, script: &str| (book.commands[0].script, book.commands[0].sha256) = (script.into(), hash_text(script));
+        let mut there = app.book.clone();
+        command(&mut there, "dir theirs");
+        there.shop.phone = "2".into();
+        there.apps.remove(1);
+        there.save(&theirs).unwrap();
+        std::fs::remove_dir_all(theirs.app("app-2")).unwrap();
+        std::fs::write(theirs.logs().join("LAPTOP 2026-12-01 10-00-00.txt"), "text").unwrap();
+        command(&mut app.book, "dir ours");
+        app.save();
+        app.ticked.extend(["a:app-1".to_owned(), "a:app-2".to_owned()]);
+        hand.wait(&mut app);
+        hand.click(&mut app, SYNC.0, SYNC.1);
+        until(&mut app, &mut hand, &ready);
+        assert_eq!(app.plan().unwrap().items.len(), 3);
+
+        // It waits for an answer about the command that both changed.
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(ready(&app) && !app.syncing());
+        hand.click(&mut app, 251.0, 196.0);
+        assert!(app.plan().unwrap().decided());
+        hand.click(&mut app, 113.0, 196.0);
+        hand.click(&mut app, 251.0, 196.0);
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.view == View::Maintenance);
+        assert!(app.toasts.shows("Both sides are the same now") && app.dialog.is_none());
+        assert_eq!((app.book.commands[0].script.as_str(), app.book.shop.phone.as_str(), app.book.apps.len()), ("dir theirs", "2", 1));
+        assert!(!app.folders.app("app-2").exists() && app.ticked.iter().eq(["a:app-1"]));
+        until(&mut app, &mut hand, &|a| a.logs.len() == 1);
+        assert_eq!(app.sync.found.as_ref().unwrap().last, Some(crate::win::now().0));
+
+        // The drive is pulled out while its page is open.
+        hand.wait(&mut app);
+        hand.click(&mut app, SYNC.0, SYNC.1);
+        until(&mut app, &mut hand, &ready);
+        app.drive_found(None);
+        assert!(app.view == View::Maintenance && app.toasts.shows("The flash drive was unplugged"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn logs_are_shown_and_old_ones_deleted() {
         let (mut app, mut hand, base) = long_app("logs page");
         let today = logs::day(&crate::win::now().0).unwrap();
@@ -1416,7 +1832,7 @@ mod tests {
         let left = |app: &App| std::fs::read_dir(app.folders.logs()).unwrap().count();
         let delete = 108.0;
         hand.click(&mut app, delete, FOOT);
-        assert!(matches!(&app.dialog, Some(Dialog::DeleteLogs(which, _)) if which.len() == 2));
+        assert!(matches!(&app.dialog, Some(Dialog::DeleteLogs(which, before)) if which.len() == 2 && *before == crate::when::day_first(&logs::date(today - 30))));
         hand.answer(&mut app, 404.0);
         assert_eq!(left(&app), 4, "Cancel deletes nothing");
         hand.click(&mut app, 516.0, FOOT);

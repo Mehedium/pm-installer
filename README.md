@@ -35,13 +35,14 @@ Windows asks for administrator rights each time, because installers need them. T
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
 - **PowerShell commands** can be saved and run after the apps.
 - **PC specs** on one page: processor, memory, each disk with its health and free space, graphics, Windows, serial number, battery wear and network. Problems such as a missing driver or a failing disk stand out. Copy puts it all on the clipboard as text.
-- **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run.
+- **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run. To change one yourself, press Open folder on the app's edit page, then Save.
+- **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back.
 - **Logs** of every run can be read under Maintenance. Ones older than the number of days you type can be deleted there.
 - **Any screen.** On a small one everything gets smaller to fit, and the window follows when the resolution or scaling changes.
 
 ## Ready-made apps
 
-Add app shows a list: 7-Zip, AnyDesk, Everything, Firefox, PdfCraft, PotPlayer, Prism Download Manager, qBittorrent, Steam, SumatraPDF and VLC media player. Tick some and press Add. Each is downloaded from its maker's site or GitHub project to the drive. Nothing is installed.
+Add app shows the ones you don't have yet from this list: 7-Zip, AnyDesk, Everything, Firefox, PdfCraft, PotPlayer, Prism Download Manager, qBittorrent, Steam, SumatraPDF and VLC media player. Tick some and press Add. Each is downloaded from its maker's site or GitHub project to the drive. Nothing is installed.
 
 The list is [starter/apps.toml](starter/apps.toml) in this project, so new apps show up without a new version. A copy of it is inside the exe, for when there's no internet.
 
@@ -68,6 +69,22 @@ Update only replaces the installer on the drive. The next install uses it. The a
 
 Maintenance, App updates lists every app that has a link and updates one or all of them. You can leave that page and edit apps meanwhile, but installs wait until it's done. A page that only starts its download in a browser doesn't work.
 
+## Your PC and the flash drive
+
+Keep one copy of the folder on your own PC, where adding and changing apps is quick, and one on the flash drive. When the drive is plugged in, Maintenance on your PC has a Sync button. It finds the drive by itself, right on it or one folder deep.
+
+Before anything happens it shows what goes where, what will be deleted and how large it is. Then:
+
+- **Apps, commands, bookmarks, shop details and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
+- **Logs and install data** end up on both. A log you deleted on one side goes on the other as well.
+- **PM Installer itself** goes to the drive if your PC has a newer version. If the drive has the newer one, your PC takes that first.
+
+The first time there's nothing to compare with, so your PC's version counts, and you decide about each thing that's only on the drive.
+
+Clocks don't matter, since both sides remember how things were at the last sync. Files are copied beside the old ones and checked before they take their place, so pulling out the drive halfway breaks nothing. Sync again and it goes on from there.
+
+The main folder for copying files back, and how fast the drive is, stay different on each side.
+
 ## Installers that ask questions
 
 A silent install asks nothing and takes the installer's own default choices. To make a different choice every time, add it to the silent switches, such as `/COMPONENTS=` for Inno Setup or a property for an MSI. Its maker's site lists what it accepts.
@@ -86,7 +103,7 @@ The number is kept as plain text in `apps.toml` and its backup on the drive, so 
 
 Under Maintenance, Bookmarks, write down the websites every customer should get, with folders if you like, or import a file that a browser exported. After a run they're on the bookmark bar of every browser on the PC: Edge, Chrome, Brave, Opera, Opera GX, Vivaldi and Firefox, whether it was there before or came with the run. They're normal bookmarks that the customer can change or delete.
 
-A browser in which someone saved a bookmark of their own is left alone, and the run says how to import `bookmarks.html` from the drive by hand. The same goes for browsers that aren't on the list. A browser has to be closed to take them: one that only runs in the background is ended, and one with an open window is left alone until you close it and click Try again. One switch turns bookmarks off.
+A browser in which someone saved a bookmark of their own is left alone, and the log says how to import `bookmarks.html` from the drive by hand. The same goes for browsers that aren't on the list. A browser has to be closed to take them: one that only runs in the background is ended, and one with an open window is left alone until you close it and click Try again. One switch turns bookmarks off.
 
 ## Start menu
 
@@ -100,7 +117,9 @@ Newer versions of Windows only let their own programs change pins directly. On W
 
 ## When something goes wrong
 
-Bookmarks, shop details and pins each have a row of their own at the end of a run: done, skipped or failed, with the reason, what to do and a button to try just that again. It's all in the log. None of it changes whether an app counts as installed.
+Pins have a row of their own at the end of a run: done, skipped or failed, with the reason, what to do and a button to try just that again. Bookmarks and shop details only get one if they fail. It's all in the log. None of it changes whether an app counts as installed.
+
+Cancel all stops the installs and still leaves the bookmarks and your shop's details on the PC. So does closing the window during a run. Pins are skipped then.
 
 ## Your shop's details
 
@@ -121,7 +140,7 @@ Every install adds a line to `stats\installs.csv` on the drive, which Excel can 
 - the app, its installer type and size, and the folder it was installed to
 - the estimate, the real copy and install times, and the result with its exit code
 
-It's there to make estimates and installs better later. It stays on the drive and isn't sent anywhere. Names of people and PCs, serial numbers and network addresses are left out. To start over, delete the file.
+It's there to make estimates and installs better later. Only a sync copies it, between your own PC and the drive. It isn't sent anywhere. Names of people and PCs, serial numbers and network addresses are left out. To start over, delete the file, on both sides if you sync.
 
 ## Antivirus
 
@@ -142,6 +161,7 @@ It goes online for that, for the ready-made list when you press Add app, and for
     logs\          one file per run, and a backup of apps.toml
     shop\          your logo, if you added one
     stats\         a line for every install
+    sync.toml      how things were at the last sync
 
 To move to another drive, copy the folder.
 

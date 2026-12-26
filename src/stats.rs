@@ -1,5 +1,6 @@
 //! A record of every install, kept on the drive to learn from later: on what kind of PC, where it
-//! went, how long it took and how that compares with the estimate. It never leaves the drive.
+//! went, how long it took and how that compares with the estimate. It only leaves the drive for the
+//! shop's own PC, with Sync.
 //!
 //! One line each in `stats\installs.csv`, which Excel can open. PCs are only known by their make
 //! and parts. Names of people and computers, serial numbers and addresses are left out.

@@ -57,15 +57,23 @@ pub struct Step {
     pub trouble: Option<Trouble>,
     /// Trying again could end differently.
     pub again: bool,
+    /// It failed before this try.
+    pub retried: bool,
 }
 
 impl Step {
     pub fn new(which: Which) -> Step {
-        Step { which, how: How::Waiting, said: String::new(), trouble: None, again: false }
+        Step { which, how: How::Waiting, said: String::new(), trouble: None, again: false, retried: false }
     }
 
     pub fn over(&self) -> bool {
         matches!(self.how, How::Done | How::Skipped | How::Failed)
+    }
+
+    /// Whether it has a row in its run. Nobody waits for the bookmarks and the shop's details, so
+    /// they only get one when something went wrong with them.
+    pub fn shown(&self) -> bool {
+        !matches!(self.which, Which::Bookmarks | Which::Shop) || self.how == How::Failed || self.retried
     }
 
     fn ended(self, how: How, said: impl Into<String>, trouble: Option<Trouble>, again: bool) -> Step {
@@ -158,17 +166,19 @@ impl Extras {
         }
     }
 
-    /// Does one step after a run that installed `apps`.
-    pub fn go(&self, step: Step, apps: &[App], folders: &Folders, places: &Places) -> Step {
+    /// Does one step after a run that installed `apps`. If it was `cut_short` by someone, the PC
+    /// gets the bookmarks and the shop's details even without any.
+    pub fn go(&self, step: Step, apps: &[App], cut_short: bool, folders: &Folders, places: &Places) -> Step {
         match step.which {
             Which::Defender => step,
+            Which::Bookmarks | Which::Shop if apps.is_empty() && !cut_short => step.nothing_installed(),
             Which::Bookmarks => self.bookmark(step, apps, folders, places),
             Which::Shop => match &self.card {
-                Some(card) if !apps.is_empty() => match card.put(places) {
+                Some(card) => match card.put(places) {
                     Ok(()) => step.ended(How::Done, "Left on this PC", None, false),
                     Err(why) => step.failed(Trouble { what: "They couldn't be left on this PC".into(), ..why }),
                 },
-                _ => step.nothing_installed(),
+                None => step,
             },
             Which::Pins => {
                 let mut session = self.session.lock().unwrap();
@@ -188,9 +198,6 @@ impl Extras {
 
     /// Every browser on this PC gets them, whether this run brought it or not.
     fn bookmark(&self, step: Step, apps: &[App], folders: &Folders, places: &Places) -> Step {
-        if apps.is_empty() {
-            return step.nothing_installed();
-        }
         let file = folders.root.join(bookmarks::FILE);
         let (mut done, mut taken, mut failed) = (Vec::new(), Vec::new(), Vec::new());
         for browser in Browser::here(apps, places) {
@@ -228,7 +235,8 @@ impl Extras {
     }
 }
 
-fn listed(names: &[impl AsRef<str>]) -> String {
+/// `A, B and C`.
+pub fn listed(names: &[impl AsRef<str>]) -> String {
     let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
     match names.as_slice() {
         [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
@@ -263,12 +271,19 @@ mod tests {
         assert_eq!((which(&[], &extras), which(&[&zip, &chrome], &Extras::default())), (vec![], vec![]));
 
         extras.look(&places);
-        let go = |which: Which, apps: &[App]| extras.go(Step::new(which), apps, &folders, &places);
-        // Nothing of it makes sense when nothing was installed.
+        let go = |which: Which, apps: &[App]| extras.go(Step::new(which), apps, false, &folders, &places);
+        // Nothing of it makes sense when every install failed.
         for which in [Which::Bookmarks, Which::Shop, Which::Pins] {
             let step = go(which, &[]);
             assert!(step.how == How::Skipped && !step.said.is_empty() && !step.again, "{step:?}");
         }
+        // When someone cancelled them it does, except for the pins.
+        fs::create_dir_all(base.join("pc\\Program Files\\Brave")).unwrap();
+        let cut = |which: Which| extras.go(Step::new(which), &[], true, &folders, &places);
+        assert_eq!((cut(Which::Bookmarks).said.as_str(), cut(Which::Shop).how, places.used(), cut(Which::Pins).how), ("1 added to Brave", How::Done, true, How::Skipped));
+        fs::remove_dir_all(base.join("pc\\Program Files\\Brave")).unwrap();
+        places.clear().unwrap();
+        assert!(!places.used());
         extras.note(&[chrome.clone(), zip.clone()]);
         let all = [zip.clone(), chrome.clone()];
         assert_eq!(go(Which::Bookmarks, &all).said, "1 added to Chrome");
@@ -295,6 +310,14 @@ mod tests {
         let odd = go(Which::Bookmarks, &all);
         assert!(odd.how == How::Failed && odd.again && odd.said == "They couldn't be added to Chrome" && odd.trouble.is_some_and(|t| t.detail.contains("Added to: Edge")));
         assert_eq!([&["A"][..], &["A", "B"], &["A", "B", "C"], &[]].map(listed), ["A", "A and B", "A, B and C", ""]);
+
+        // Only pins have a row without a reason. Another try keeps the row it was asked for on.
+        let row = |which: Which, how: How, retried: bool| Step { how, retried, ..Step::new(which) }.shown();
+        for which in [Which::Bookmarks, Which::Shop] {
+            assert_eq!([How::Waiting, How::Working, How::Done, How::Skipped, How::Failed].map(|how| row(which, how, false)), [false, false, false, false, true]);
+            assert!(row(which, How::Working, true) && row(which, How::Done, true));
+        }
+        assert!(row(Which::Pins, How::Waiting, false) && row(Which::Defender, How::Failed, false));
 
         // However a step ends, the log doesn't count it as an install.
         let steps = [pins, taken, go(Which::Shop, &all), Step::new(Which::Pins).cancelled()];

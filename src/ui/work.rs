@@ -10,6 +10,7 @@ use super::{
     pages::{PAD, plural},
 };
 use crate::{
+    bookmarks::Bookmark,
     eta,
     queue::{Job, State},
     shop::Shop,
@@ -63,7 +64,7 @@ impl App {
         let shelf = self.shelf.as_ref().and_then(|s| round(s.apps.iter().map(|(a, r)| (a.name.as_str(), r)), s.round, ("Adding", "added"), View::Starters));
         let name = |id: &str| self.book.apps.iter().find(|a| a.id == id).map_or("", |a| a.name.as_str());
         let updates = self.updates.as_ref().and_then(|u| round(u.rows.iter().map(|(id, r)| (name(id), r)), u.round, ("Updating", "updated"), View::Updates));
-        let mut all: Vec<Work> = [self.run_work(), shelf, updates, self.edit_work(), self.check_work()].into_iter().flatten().chain(self.typed()).collect();
+        let mut all: Vec<Work> = [self.run_work(), shelf, updates, self.edit_work(), self.check_work(), self.sync_work()].into_iter().flatten().chain(self.typed()).collect();
         all.sort_by_key(|w| w.wait.is_none());
         all
     }
@@ -146,6 +147,11 @@ impl App {
         Some(Work { said, share, page: View::Maintenance, wait: Some(wait.into()) })
     }
 
+    fn sync_work(&self) -> Option<Work> {
+        let share = self.synced_share();
+        self.syncing().then(|| Work { said: format!("Syncing{}", percent(share)), share, page: View::Sync, wait: Some("Wait until the sync is over".into()) })
+    }
+
     /// The other pages that were left with something on them that isn't saved.
     fn typed(&self) -> impl Iterator<Item = Work> {
         let command = self.unsaved_command().map(|name| (format!("{} isn't saved yet", if name.is_empty() { "The command" } else { name }), View::EditCommand));
@@ -171,7 +177,8 @@ impl App {
     }
 
     pub(super) fn unsaved_bookmarks(&self) -> bool {
-        self.edit_bookmarks.as_ref().is_some_and(|e| e.on == self.book.settings.no_bookmarks || e.rows != self.book.bookmarks)
+        // A row nobody has typed in yet is nothing to save.
+        self.edit_bookmarks.as_ref().is_some_and(|e| e.on == self.book.settings.no_bookmarks || !e.rows.iter().filter(|b| **b != Bookmark::default()).eq(&self.book.bookmarks))
     }
 
     /// Whether something else has to be over first. If so it says what, and the caller does nothing.
@@ -239,7 +246,8 @@ impl App {
     /// The line at the bottom of every other page. Returns how much room it takes.
     pub(super) fn strip(&mut self, ui: &mut Ui, full: Rect) -> f32 {
         let here = |page: View| self.view == page || self.editing() && matches!(page, View::EditApp | View::Download);
-        let work = self.works().into_iter().find(|w| !here(w.page));
+        // Nobody leaves the page of a sync, since that changes what the others show.
+        let work = self.works().into_iter().find(|w| !here(w.page)).filter(|_| !self.syncing());
         let tall = ui.ctx().animate_value_with_time(Id::unique("strip"), if work.is_some() { TALL } else { 0.0 }, 0.15);
         let Some(work) = work else { return tall };
         let rect = Rect::from_min_max(pos2(MARGIN, full.bottom() - 48.0), pos2(full.right() - MARGIN, full.bottom() - 16.0));

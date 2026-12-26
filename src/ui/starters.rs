@@ -3,12 +3,12 @@
 
 use super::{
     App, Area, Dialog, Msg, View,
-    kit::{self, DANGER, DIM, Look, TEXT},
+    kit::{self, DANGER, DIM, Look, TEXT, body, line},
     links::{Fetch, Row, progress_row, share_of, teller, two_lines, words},
     pages::{PAD, TOP, grid, heading, plural, scroll},
 };
 use crate::{book, icons, starter::{self, Starter}, tasks};
-use egui::{Id, Key, Ui, pos2};
+use egui::{Align2, Id, Key, Ui, pos2};
 use std::{
     collections::BTreeSet,
     fs,
@@ -179,32 +179,34 @@ impl App {
     pub(super) fn starters_page(&mut self, ui: &mut Ui, area: Area) {
         let Some(shelf) = &self.shelf else { return self.back(View::Apps) };
         let (opened, busy) = (self.opened, shelf.busy());
+        // What's on the list already has nothing to do here.
+        let left: Vec<&(Starter, Row)> = shelf.apps.iter().filter(|(s, _)| !self.book.apps.iter().any(|a| s.is(a))).collect();
+        if left.is_empty() {
+            line(ui, area.full.center(), Align2::CENTER_CENTER, "All ready-made apps are on the list already", body(15.0), DIM, area.right - area.left);
+        }
         let back = heading(ui, area, "Add app") || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape)));
         let (mut why, mut turned) = (None, None);
         scroll(ui, area, "starters", TOP, area.foot - 12.0, |ui| {
-            grid(ui, area, shelf.apps.len(), 60.0, opened, |ui, i, rect| {
-                let (starter, row) = &shelf.apps[i];
+            grid(ui, area, left.len(), 60.0, opened, |ui, i, rect| {
+                let (starter, row) = left[i];
                 let id = starter.id();
-                let there = self.book.apps.iter().any(|a| starter.is(a));
                 let key = Id::unique(("starter", &id));
-                let free = !there && !busy;
-                let (r, h) = kit::touch(ui, key, rect, &starter.name, free);
+                let (r, h) = kit::touch(ui, key, rect, &starter.name, !busy);
                 kit::tile(ui, rect, h);
                 let mid = rect.center().y;
                 kit::icon(ui, pos2(rect.left() + PAD + 16.0, mid), self.icons.get(&icon_key(&id)), &starter.name);
                 let mut right = rect.right() - PAD;
-                if free {
+                if !busy {
                     kit::checkbox(ui, key, pos2(right - 10.0, mid), shelf.ticked.contains(&id));
                     right -= 32.0;
                 }
                 let (said, ink) = match row {
-                    _ if there => ("Added".into(), DIM),
                     Row::Waiting => ("Waiting for its turn".into(), DIM),
                     Row::Going(step) => (words(*step).0, TEXT),
                     Row::Failed(t) => (t.what.clone(), DANGER),
                     _ => (String::new(), DIM),
                 };
-                if let (Row::Failed(t), false) = (row, there) {
+                if let Row::Failed(t) = row {
                     let (details, edge) = kit::link(ui, pos2(right + 4.0, mid), key.with("why"), "Details", 1.0);
                     right = edge - 4.0;
                     if details.clicked() {
@@ -229,9 +231,19 @@ impl App {
             }
             return;
         }
-        let picked = shelf.ticked.len();
+        let picked = left.iter().filter(|(s, _)| shelf.ticked.contains(&s.id())).count();
+        let by_hand = "Add by hand";
+        if left.is_empty() {
+            if kit::spread(ui, area.left, area.right, area.foot, &[(by_hand, Look::Primary, true)])[0] {
+                self.add_by_hand();
+            } else if back {
+                self.shelf = None;
+                self.back(View::Apps);
+            }
+            return;
+        }
         let add = if picked == 0 { "Add".to_owned() } else { format!("Add {}", plural(picked, "app")) };
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Add by hand", Look::Glass, true), (&add, Look::Primary, picked > 0)]);
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(by_hand, Look::Glass, true), (&add, Look::Primary, picked > 0)]);
         if let Some(why) = why {
             self.dialog = Some(Dialog::Trouble(why));
         } else if let (Some(id), Some(shelf)) = (turned, &mut self.shelf) {
@@ -241,14 +253,18 @@ impl App {
         } else if clicked[1] {
             self.add_starters();
         } else if clicked[0] {
-            self.open_app(book::App::default(), true);
-            // It may say that another one has to be saved first.
-            if self.view != View::Starters {
-                self.shelf = None;
-            }
+            self.add_by_hand();
         } else if back {
             self.shelf = None;
             self.back(View::Apps);
+        }
+    }
+
+    fn add_by_hand(&mut self) {
+        self.open_app(book::App::default(), true);
+        // It may say that another one has to be saved first.
+        if self.view != View::Starters {
+            self.shelf = None;
         }
     }
 }

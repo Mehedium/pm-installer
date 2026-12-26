@@ -7,14 +7,17 @@ mod pages;
 #[cfg(feature = "dev")]
 pub mod shots;
 mod starters;
+mod sync;
 mod work;
 
 use crate::{
     book::{self, Book, Folders},
     bookmarks::Bookmark,
-    eta, guard, icons, installer, logs,
+    eta,
+    folder::{self, Folder},
+    guard, icons, installer, logs,
     pc::Pc,
-    queue::{Job, Queue, Setup, State},
+    queue::{Item, Job, Queue, Setup, State},
     shop::{self, Card, Logo, Places, Shop},
     source::{self, Got, Offer, Step},
     specs::{self, Block},
@@ -30,6 +33,7 @@ use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOpti
 use kit::{Look, Toasts};
 use links::{Fetch, Updates};
 use starters::Shelf;
+use sync::Sync;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
@@ -39,7 +43,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +66,8 @@ pub enum View {
     Specs,
     Logs,
     Log,
+    /// What's different on the flash drive.
+    Sync,
     Run,
 }
 
@@ -88,6 +94,8 @@ enum Msg {
     Starters(Vec<Starter>),
     /// About an app's download. The first part tells which download it was.
     Fetch(Arc<AtomicBool>, String, Fetch),
+    /// What's in the folder of an app that was saved like this.
+    Folder(Box<book::App>, Box<Folder>),
     Storing(f32),
     Stored(Result<book::App, Trouble>),
     Checked(usize),
@@ -103,6 +111,15 @@ enum Msg {
     Logs(Vec<logs::Entry>),
     Log(PathBuf, std::io::Result<String>),
     LogsDeleted(Result<usize, Trouble>, Vec<logs::Entry>),
+    /// The flash drive with PM Installer on it, if there's one now.
+    Drive(Option<crate::sync::Found>),
+    /// How it compares. The number tells which comparison it was.
+    Compared(u32, Result<crate::sync::Look, Trouble>),
+    /// What a sync is at, and how much is done.
+    Syncing(String, f32),
+    Synced(Box<crate::sync::Outcome>),
+    /// The newer version from the flash drive is beside this one.
+    Taken(Result<String, Trouble>),
 }
 
 /// How far the search for a newer version is.
@@ -155,11 +172,14 @@ struct EditApp {
     saving: bool,
     /// Ends either.
     stop: Arc<AtomicBool>,
+    /// What someone changed in the app's folder by hand. It's in `app` already.
+    folder: Folder,
+    watch: Watch,
 }
 
 impl EditApp {
     fn new(app: book::App, new: bool) -> EditApp {
-        EditApp { licensed: !app.license.is_empty(), app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, offers: Vec::new(), got: None, preset: String::new(), step: None, saving: false, stop: Arc::default() }
+        EditApp { licensed: !app.license.is_empty(), app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, offers: Vec::new(), got: None, preset: String::new(), step: None, saving: false, stop: Arc::default(), folder: Folder::default(), watch: Watch::default() }
     }
 
     /// What to call the app in a sentence.
@@ -180,6 +200,19 @@ impl EditApp {
             None => self.app.zipped().then(|| folders.app(&self.app.id).join(&self.app.file)),
         }
     }
+}
+
+/// When the folder of the app on the edit page is looked at.
+#[derive(Default)]
+struct Watch {
+    /// Since when that's going on.
+    since: Option<Instant>,
+    /// Once more after that, because someone came back in the meantime.
+    again: bool,
+    /// When it was over.
+    done: Option<Instant>,
+    /// The visit to the page it was done for.
+    visit: Option<f64>,
 }
 
 struct EditCommand {
@@ -274,14 +307,19 @@ pub struct App {
     deleting_logs: bool,
     /// Installs that couldn't be recorded because the drive was gone.
     unsaved: String,
+    /// Apps with a file that turned out to have changed, by id.
+    doubtful: BTreeSet<String>,
     /// How long the ticked ones will take, and which ones those were.
     estimate: Option<(BTreeSet<String>, f32)>,
+    sync: Sync,
     update: Update,
     /// The user is waiting for the answer, so a failure has to be shown.
     update_asked: bool,
     /// An install is going on. Downloads wait for it.
     busy_flag: Arc<AtomicBool>,
     relaunch: bool,
+    /// The window goes as soon as the run is over.
+    ending: bool,
     closing: bool,
     pub asks: Vec<Ask>,
     pub quit: bool,
@@ -312,6 +350,7 @@ impl App {
     pub fn new(ctx: &Context, folders: Folders) -> App {
         kit::install(ctx);
         let (book, trouble) = Book::load(&folders);
+        crate::sync::mend_all(&folders.root, &book);
         let (tx, rx) = channel();
         let mut app = App {
             ctx: ctx.clone(),
@@ -356,11 +395,14 @@ impl App {
             log_days: "30".into(),
             deleting_logs: false,
             unsaved: String::new(),
+            doubtful: BTreeSet::new(),
             estimate: None,
+            sync: Sync::default(),
             update: Update::Never,
             update_asked: false,
             busy_flag: Arc::default(),
             relaunch: false,
+            ending: false,
             closing: false,
             asks: Vec::new(),
             quit: false,
@@ -376,6 +418,7 @@ impl App {
         if !self.book.settings.no_auto_update {
             self.look_for_update(false);
         }
+        self.look_for_drive();
         let folders = self.folders.clone();
         self.spawn(move |send| {
             send(Msg::Installed(installer::installed()));
@@ -409,6 +452,9 @@ impl App {
         self.view = view;
         self.below.clear();
         self.unseen &= view != View::Maintenance;
+        if view == View::Maintenance {
+            self.look_for_drive();
+        }
         self.opened = self.ctx.input(|i| i.time);
         self.ctx.memory_mut(|m| m.stop_text_input());
         self.ctx.request_repaint();
@@ -548,7 +594,12 @@ impl App {
         if self.closing {
             return;
         }
-        if self.working() {
+        if self.ending {
+            // Whoever asks twice doesn't want to wait.
+            self.leave();
+        } else if self.finishing() {
+            self.end();
+        } else if self.working() {
             self.dialog = Some(Dialog::CloseWhileBusy);
         } else {
             self.leave();
@@ -556,8 +607,27 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Only what comes after the installs is still going on, which doesn't take long.
+    fn finishing(&self) -> bool {
+        self.busy() && self.queue.as_ref().is_some_and(|q| q.run.lock().unwrap().items.iter().all(|i| i.state.over()))
+    }
+
+    /// Cancels what isn't finished, and leaves once the run is over. The PC gets the bookmarks and
+    /// the shop's details until then.
+    fn end(&mut self) {
+        if !self.busy() {
+            return self.leave();
+        }
+        if !self.finishing() {
+            _ = self.queue.as_ref().map(Queue::cancel_all);
+        }
+        self.dialog = None;
+        self.ending = true;
+    }
+
     fn leave(&mut self) {
         self.dialog = None;
+        self.ending = false;
         self.wind_down();
         self.record();
         if !guard::temporary(&self.folders) {
@@ -686,6 +756,7 @@ impl App {
                 }
                 Msg::Starters(list) => self.restock(list),
                 Msg::Fetch(token, id, what) => self.fetched(token, id, what),
+                Msg::Folder(was, folder) => self.folder_seen(&was, *folder),
                 Msg::Storing(share) => {
                     if let Some(edit) = &mut self.edit_app {
                         edit.step = Some(Step::Storing(share));
@@ -782,8 +853,14 @@ impl App {
                         Err(why) => self.complain(why),
                     }
                 }
+                Msg::Drive(found) => self.drive_found(found),
+                Msg::Compared(turn, result) => self.compared(turn, result),
+                Msg::Syncing(name, share) => self.sync_step(name, share),
+                Msg::Synced(out) => self.synced(*out),
+                Msg::Taken(result) => self.taken(result),
                 Msg::Checked(n) => self.check = Check::Running(n),
                 Msg::Result(problems) => {
+                    self.doubtful.extend(problems.iter().filter(|p| p.trouble.what == "Changed").filter_map(|p| p.file.as_ref()).map(|(id, _)| id.clone()));
                     let away = self.view != View::Maintenance;
                     if away && problems.is_empty() {
                         self.say("File check: nothing has changed");
@@ -804,8 +881,12 @@ impl App {
         }
         self.settle();
         self.close_edit();
+        self.forget_plan();
         if matches!(self.dialog, Some(Dialog::CloseWhileBusy)) && !self.working() {
             self.dialog = None;
+        }
+        if self.ending && !self.busy() {
+            self.leave();
         }
     }
 
@@ -828,6 +909,8 @@ impl App {
                 }
             }
         }
+        let altered = |i: &&Item| i.state == State::Failed && i.trouble.as_ref().is_some_and(|t| t.what.ends_with(tasks::ALTERED));
+        self.doubtful.extend(run.items.iter().filter(altered).filter_map(|i| if let Job::App(a) = &i.job { Some(a.id.clone()) } else { None }));
         // The first thing that needs attention explains itself right away.
         let alone = run.items.len() == 1;
         let row = run.items.iter().position(|i| i.trouble.is_some() || (alone && !i.output.is_empty()));
@@ -880,6 +963,7 @@ impl App {
 
     fn put(&mut self, app: book::App) {
         self.read_icons(vec![self.icon_file(&app)]);
+        self.doubtful.remove(&app.id);
         match self.book.apps.iter_mut().find(|a| a.id == app.id) {
             Some(old) => *old = app,
             None => self.book.apps.push(app),
@@ -983,6 +1067,79 @@ impl App {
         });
     }
 
+    /// Opens the app's own folder, to change its files by hand.
+    fn open_folder(&mut self) {
+        let Some(edit) = &self.edit_app else { return };
+        let dir = self.folders.app(&edit.app.id);
+        // One that's gone would only open the documents.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return self.complain(Trouble::io("Couldn't open its folder", &e).path("Folder", &dir));
+        }
+        #[cfg(not(test))]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{}\"", dir.display())).spawn();
+        }
+    }
+
+    /// Looks for changed files in the folder of the app on the edit page: when the page opens, when
+    /// someone comes back to the window, and every now and then while a file can't be read.
+    fn watch_folder(&mut self, came_back: bool) {
+        let (opened, now) = (self.opened, Instant::now());
+        let Some(edit) = self.edit_app.as_mut().filter(|e| !e.new && e.source.is_none() && e.step.is_none()) else { return };
+        const PAUSE: Duration = Duration::from_secs(2);
+        let retry = edit.folder.busy && edit.watch.since.is_none();
+        if retry {
+            self.ctx.request_repaint_after(PAUSE);
+        }
+        if came_back || edit.watch.visit != Some(opened) || retry && edit.watch.done.is_none_or(|at| now - at > PAUSE) {
+            edit.watch.visit = Some(opened);
+            self.look_at_folder();
+        }
+    }
+
+    fn look_at_folder(&mut self) {
+        let Some(edit) = self.edit_app.as_mut().filter(|e| !e.new) else { return };
+        let Some(saved) = self.book.apps.iter().find(|a| a.id == edit.app.id).cloned() else { return };
+        if edit.watch.since.is_some() {
+            edit.watch.again = true;
+            return;
+        }
+        edit.watch.since = Some(Instant::now());
+        let (folders, last, doubtful) = (self.folders.clone(), edit.folder.clone(), self.doubtful.contains(&saved.id));
+        self.spawn(move |send| {
+            let folder = folder::look(&folders, &saved, &last, doubtful);
+            send(Msg::Folder(Box::new(saved), Box::new(folder)));
+        });
+    }
+
+    /// Puts what's in the folder on the edit page. Only Save puts it on the list.
+    fn folder_seen(&mut self, was: &book::App, folder: Folder) {
+        let Some(edit) = self.edit_app.as_mut().filter(|e| !e.new && e.app.id == was.id) else { return };
+        let again = std::mem::take(&mut edit.watch.again);
+        (edit.watch.since, edit.watch.done) = (None, Some(Instant::now()));
+        // Another installer that was picked replaces the whole folder.
+        if edit.source.is_some() || edit.step.is_some() {
+            return;
+        }
+        let Some(saved) = self.book.apps.iter().find(|a| a.id == was.id) else { return };
+        if again || saved.files != was.files {
+            return self.look_at_folder();
+        }
+        let before = edit.folder.now.take().unwrap_or_else(|| saved.clone());
+        let after = folder.now.clone().unwrap_or_else(|| saved.clone());
+        edit.folder = folder;
+        if before.files == after.files {
+            return;
+        }
+        edit.app.take_over(&before, &after);
+        let main = |app: &book::App| app.files.iter().find(|r| r.path == app.file).cloned();
+        if main(&before) != main(&after) {
+            (edit.programs, edit.ico) = (Vec::new(), None);
+            self.list_programs();
+        }
+    }
+
     fn open_logs(&mut self) {
         let folders = self.folders.clone();
         self.spawn(move |send| send(Msg::Logs(logs::list(&folders, true))));
@@ -1012,6 +1169,8 @@ impl App {
     fn take(&mut self, path: PathBuf, got: Option<Got>) {
         let Some(edit) = &mut self.edit_app else { return };
         let title = got.as_ref().and_then(|g| g.title.clone());
+        // That goes with the rest of the old folder.
+        edit.folder = Folder::default();
         edit.source = Some(path.clone());
         (edit.app.inside, edit.app.portable, edit.reading) = (String::new(), false, false);
         (edit.programs, edit.ico) = (Vec::new(), None);
@@ -1087,9 +1246,10 @@ impl App {
         }
         let full = ui.ctx().viewport_rect();
         let mut area = Area { full, left: MARGIN, right: full.right() - MARGIN, foot: full.bottom() - MARGIN - kit::PILL_H };
-        if self.closing {
+        if self.closing || self.ending {
             let c = full.center();
-            kit::line(ui, c - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "Removing the exclusion", kit::title(), kit::TEXT, 440.0);
+            let said = if self.closing { "Removing the exclusion" } else { "Finishing the run" };
+            kit::line(ui, c - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, said, kit::title(), kit::TEXT, 440.0);
             kit::wave(ui, c + vec2(-99.0, 24.0), 198.0, 0);
             return;
         }
@@ -1109,6 +1269,7 @@ impl App {
             View::Specs => self.specs_page(ui, area),
             View::Logs => self.logs_page(ui, area),
             View::Log => self.log_page(ui, area),
+            View::Sync => self.sync_page(ui, area),
             View::Run => self.run_page(ui, area),
         }
         let ctx = ui.ctx().clone();
@@ -1128,8 +1289,9 @@ impl App {
         let (title, body, other, yes, look) = match dialog {
             Dialog::DeleteApp(id) => (format!("Delete {}?", name(id)), "Its files are deleted from the drive too.".into(), "Cancel", "Delete", Look::Danger),
             Dialog::DeleteCommand(id) => (format!("Delete {}?", name(id)), String::new(), "Cancel", "Delete", Look::Danger),
+            Dialog::CloseWhileBusy if self.syncing() => ("Close while it's still syncing?".into(), "What was copied already stays. The next sync goes on from there.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if !self.busy() => ("Close while it's still working?".into(), "What isn't finished is thrown away. Installers that were there before stay.".into(), "Keep going", "Close", Look::Danger),
-            Dialog::CloseWhileBusy => ("Close while it's still working?".into(), "Installs that have started carry on, but nothing checks whether they worked.".into(), "Keep going", "Close", Look::Danger),
+            Dialog::CloseWhileBusy => ("Close while it's still working?".into(), "What isn't finished is cancelled. Apps that are halfway may leave parts behind.".into(), "Keep going", "Close", Look::Danger),
             Dialog::Restart => ("Restart this PC now?".into(), String::new(), "Later", "Restart", Look::Primary),
             Dialog::CancelOne(_) => ("Stop Windows Installer halfway?".into(), "It's changing this PC right now. Parts of the app may be left behind, and the PC should be restarted before you try again.".into(), "Keep going", "Stop it", Look::Danger),
             Dialog::CancelAll => ("Cancel everything that isn't finished?".into(), "Apps that are halfway may leave parts behind. Finished ones stay.".into(), "Keep going", "Cancel all", Look::Danger),
@@ -1201,7 +1363,7 @@ impl App {
                 self.save();
                 self.go(View::Commands);
             }
-            (Dialog::CloseWhileBusy, true) => self.leave(),
+            (Dialog::CloseWhileBusy, true) => self.end(),
             (Dialog::CloseWhileBusy, false) => self.relaunch = false,
             (Dialog::CancelOne(index), true) => _ = self.queue.as_ref().map(|q| q.cancel(index)),
             (Dialog::CancelAll, true) => _ = self.queue.as_ref().map(|q| q.cancel_all()),
@@ -1251,12 +1413,18 @@ impl App {
     /// Saves what was typed. False if the drive refused.
     fn save_shop(&mut self) -> bool {
         let Some(edit) = &mut self.edit_shop else { return false };
-        self.book.shop = Shop { paused: self.book.shop.paused, ..edit.shop.clone().trimmed() };
         if let Some(Err(why)) = edit.logo.as_ref().map(|logo| logo.save(&self.folders)) {
             self.complain(why);
             return false;
         }
-        self.save()
+        let shop = Shop { paused: self.book.shop.paused, ..edit.shop.clone().trimmed() };
+        let was = std::mem::replace(&mut self.book.shop, shop);
+        let saved = self.save();
+        if !saved {
+            // It still has to be saved, so the page has to know that.
+            self.book.shop = was;
+        }
+        saved
     }
 
     /// Puts what's typed on this very PC and shows the card, or takes it away again.

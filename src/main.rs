@@ -11,6 +11,7 @@ mod bookmarks;
 mod demo;
 mod eta;
 mod files;
+mod folder;
 mod guard;
 mod icons;
 mod installer;
@@ -30,11 +31,13 @@ mod starter;
 mod startmenu;
 mod stats;
 mod steps;
+mod sync;
 mod taskbar;
 mod tasks;
 mod trouble;
 mod ui;
 mod update;
+mod when;
 mod win;
 mod zips;
 
@@ -63,6 +66,8 @@ enum Nudge {
     Wake(Instant),
     /// The screen isn't what it was.
     Screen,
+    /// A drive was plugged in or pulled out.
+    Drives,
 }
 
 struct Host {
@@ -242,7 +247,12 @@ impl ApplicationHandler<Nudge> for Host {
         let input = egui_winit::State::new(self.ctx.clone(), ViewportId::ROOT, &window, Some(window.scale_factor() as f32), Some(Theme::Dark), Some(8192));
         if let Some(handle) = handle(&window) {
             let tell = self.tell.clone();
-            win::watch_screen(handle, move || _ = tell.send_event(Nudge::Screen));
+            win::watch(handle, move |changed| {
+                _ = tell.send_event(match changed {
+                    win::Changed::Screen => Nudge::Screen,
+                    win::Changed::Drives => Nudge::Drives,
+                })
+            });
         }
         self.window = Some(Shown { window, surface, input });
         self.settle(true);
@@ -263,6 +273,7 @@ impl ApplicationHandler<Nudge> for Host {
         match nudge {
             Nudge::Wake(at) => self.wake_at(Some(at)),
             Nudge::Screen => self.unsettled = true,
+            Nudge::Drives => self.app.look_for_drive(),
         }
     }
 

@@ -15,7 +15,7 @@ use std::{
 };
 use zip::{CompressionMethod, ZipArchive, result::ZipError};
 
-/// What can be run from a zip.
+/// What can be run, in a zip or beside one.
 const RUNS: [&str; 8] = ["exe", "msi", "msix", "appx", "msixbundle", "appxbundle", "bat", "cmd"];
 
 /// One file in a zip.
@@ -31,6 +31,10 @@ impl Entry {
     pub fn parts(&self) -> (&str, &str) {
         self.path.rsplit_once('\\').unwrap_or(("", &self.path))
     }
+}
+
+pub fn runs(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| RUNS.iter().any(|r| ext.eq_ignore_ascii_case(r)))
 }
 
 pub fn is_zip(file: &Path) -> bool {
@@ -179,7 +183,6 @@ fn root(all: &[(usize, Entry, bool)]) -> String {
 pub fn programs(zip: &Path) -> Result<Vec<Entry>, Trouble> {
     let file = files::lock(zip).map_err(|e| Trouble::io("Couldn't read the zip", &e).path("File", zip))?;
     let zip = ZipArchive::new(io::BufReader::new(file)).map_err(damaged)?;
-    let runs = |path: &str| path.rsplit_once('.').is_some_and(|(_, ext)| RUNS.iter().any(|r| ext.eq_ignore_ascii_case(r)));
     Ok(contents(&zip)?.into_iter().filter(|(_, e, dir)| !dir && runs(&e.path)).map(|(_, e, _)| e).collect())
 }
 

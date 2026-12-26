@@ -1,7 +1,7 @@
 //! What's inside this PC, in words. Windows answers through one PowerShell script that only
 //! reads, and works without internet.
 
-use crate::{files::size_text, shell, trouble::Trouble, win};
+use crate::{files::size_text, shell, trouble::Trouble, when, win};
 use std::{collections::HashMap, path::Path, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +20,12 @@ pub enum Glyph {
     Bookmark,
     Card,
     Pin,
+    /// What else a sync takes along.
+    Page,
+    Table,
+    Sliders,
+    Folder,
+    Prompt,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,14 +112,12 @@ impl Found<'_> {
     }
 }
 
-/// `2024-08-19` as `19 Aug 2024`, with the time behind it if there is one.
+/// `2024-08-19` as `19-08-2024`, with the time behind it if there is one.
 fn date(iso: &str) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let (day, time) = iso.split_once(' ').unwrap_or((iso, ""));
-    let mut parts = day.split('-').filter_map(|p| p.parse::<usize>().ok());
-    let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else { return iso.to_owned() };
-    let Some(month) = MONTHS.get(m.wrapping_sub(1)) else { return iso.to_owned() };
-    format!("{d} {month} {y}{}{time}", if time.is_empty() { "" } else { ", " })
+    match iso.split_once(' ') {
+        Some((day, time)) => when::both(day, time),
+        None => when::day_first(iso),
+    }
 }
 
 /// The size on the label of a disk, which counts in thousands.
@@ -461,7 +465,7 @@ mod tests {
         assert_eq!(["AMD Ryzen 5 3600 6-Core Processor", "Intel(R) Core(TM) i7-4770 CPU @ 3.40GHz", "Intel(R) N100"].map(processor), ["AMD Ryzen 5 3600", "Intel Core i7-4770", "Intel N100"]);
         assert!(matches!(find(&b, "Network").rows[0], Row::Warning(_)));
         assert!(b.iter().all(|b| !["Battery", "System", "Storage", "Processor", "Screen"].contains(&b.title)));
-        assert_eq!((date("2024-08-19"), date("2026-12-22 21:23"), date("?")), ("19 Aug 2024".into(), "22 Dec 2026, 21:23".into(), "?".into()));
+        assert_eq!((date("2024-08-19"), date("2026-12-22 21:23"), date("?")), ("19-08-2024".into(), "22-12-2026 9:23 PM".into(), "?".into()));
         assert_eq!([256_060_514_304, 1_000_204_886_016, 960_197_124_096, 2_500_000_000_000].map(label_size), ["256 GB", "1 TB", "960 GB", "2.5 TB"]);
         assert_eq!([100_000_000, 2_500_000_000, 1_000_000_000].map(link_speed), ["100 Mbit/s", "2.5 Gbit/s", "1 Gbit/s"]);
     }

@@ -1,6 +1,6 @@
 //! The logs of earlier runs: finding them, how each run went, and deleting old ones.
 
-use crate::{book::Folders, trouble::Trouble};
+use crate::{book::Folders, trouble::Trouble, when};
 use std::{
     cmp::Reverse,
     fs,
@@ -16,8 +16,10 @@ pub struct Entry {
     pub file: PathBuf,
     /// The PC it's about.
     pub pc: String,
-    /// `2026-12-23 14:05`.
+    /// `23-12-2026 2:05 PM`.
     pub when: String,
+    /// The same with the year first and down to the second, to sort by.
+    pub stamp: String,
     /// Days since 1970.
     pub day: i64,
     /// How it went, once the file has been read.
@@ -25,6 +27,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// `date` and `time` are as in the name of its file.
+    pub fn new(file: PathBuf, pc: &str, date: &str, time: &str) -> Option<Entry> {
+        Some(Entry { file, pc: pc.into(), when: when::both(date, time), stamp: format!("{date} {time}"), day: day(date)?, count: None })
+    }
+
     pub fn crash(&self) -> bool {
         self.pc == CRASH
     }
@@ -47,13 +54,18 @@ pub fn list(folders: &Folders, read: bool) -> Vec<Entry> {
         .flatten()
         .filter_map(|file| entry(&file.path()))
         .collect();
-    all.sort_by_cached_key(|e| Reverse((e.when.clone(), e.file.clone())));
+    all.sort_by_cached_key(|e| Reverse((e.stamp.clone(), e.file.clone())));
     if read {
         for e in &mut all {
             e.count = fs::read(&e.file).ok().map(|text| count(&String::from_utf8_lossy(&text)));
         }
     }
     all
+}
+
+/// Whether this file is one of them, going by its name.
+pub fn is_log(file: &Path) -> bool {
+    entry(file).is_some()
 }
 
 /// Files are called `PC 2026-12-23 14-05-09.txt`. Anything else in the folder isn't a log.
@@ -63,7 +75,7 @@ fn entry(file: &Path) -> Option<Entry> {
         // From before crashes had their time in the name.
         let since = fs::metadata(file).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         let day = (since.as_secs() / 86400) as i64;
-        return Some(Entry { file: file.to_owned(), pc: CRASH.into(), when: date(day), day, count: None });
+        return Entry::new(file.to_owned(), CRASH, &date(day), "").map(|e| Entry { when: when::day_first(&date(day)), ..e });
     }
     let mut parts = name.rsplitn(3, ' ');
     let (time, date, pc) = (parts.next()?, parts.next()?, parts.next()?);
@@ -71,7 +83,7 @@ fn entry(file: &Path) -> Option<Entry> {
     if clock.len() != 3 || !clock.iter().all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit())) {
         return None;
     }
-    Some(Entry { file: file.to_owned(), pc: pc.into(), when: format!("{date} {}:{}", clock[0], clock[1]), day: day(date)?, count: None })
+    Entry::new(file.to_owned(), pc, date, time)
 }
 
 /// Counts the lines the queue writes, one for each app or command.
@@ -153,8 +165,9 @@ mod tests {
         let folders = Folders { root: base.join("drive"), work: base.join("pc\\work") };
         fs::create_dir_all(folders.logs()).unwrap();
         fs::create_dir_all(folders.logs_here()).unwrap();
-        let text = "PC-1, 2026-12-23 14:05:09\r\n\r\n7-Zip: ok, 0:07\r\nChrome: ok, 0:41, needs a restart\r\nDiscord: NOT CONFIRMED, 0:02\r\n    Why: it: ok, 1\r\nZoom: FAILED\r\n    The installer failed\r\nLast: cancelled before it started\r\nShop details: left on this PC\r\n";
-        for (dir, name) in [(folders.logs(), "PC-1 2026-12-23 14-05-09.txt"), (folders.logs(), "PC-2 2026-11-20 09-00-00.txt"), (folders.logs_here(), "PC-1 2026-10-01 10-00-00.txt"), (folders.logs(), "Crash 2026-09-01 10-00-00.txt")] {
+        let text = "PC-1, 23-12-2026 2:05 PM\r\n\r\n7-Zip: ok, 0:07\r\nChrome: ok, 0:41, needs a restart\r\nDiscord: NOT CONFIRMED, 0:02\r\n    Why: it: ok, 1\r\nZoom: FAILED\r\n    The installer failed\r\nLast: cancelled before it started\r\nShop details: left on this PC\r\n";
+        // Going by what's shown, the one from October would come first.
+        for (dir, name) in [(folders.logs(), "PC-1 2026-12-23 14-05-09.txt"), (folders.logs(), "PC-2 2026-12-23 09-00-00.txt"), (folders.logs_here(), "PC-1 2026-10-31 10-00-00.txt"), (folders.logs(), "Crash 2026-09-01 10-00-00.txt")] {
             fs::write(dir.join(name), text).unwrap();
         }
         let others = ["apps.toml.bak", "apps.damaged.toml", "my notes.txt", "notes 2026-01-01 x.txt"];
@@ -162,14 +175,14 @@ mod tests {
 
         assert!(list(&folders, false).iter().all(|e| e.count.is_none()));
         let all = list(&folders, true);
-        assert_eq!(all.iter().map(|e| (e.pc.as_str(), e.when.as_str())).collect::<Vec<_>>(), [("PC-1", "2026-12-23 14:05"), ("PC-2", "2026-11-20 09:00"), ("PC-1", "2026-10-01 10:00"), ("Crash", "2026-09-01 10:00")]);
+        assert_eq!(all.iter().map(|e| (e.pc.as_str(), e.when.as_str())).collect::<Vec<_>>(), [("PC-1", "23-12-2026 2:05 PM"), ("PC-2", "23-12-2026 9:00 AM"), ("PC-1", "31-10-2026 10:00 AM"), ("Crash", "01-09-2026 10:00 AM")]);
         assert_eq!(all[0].count, Some(Count { ok: 2, failed: 1, unsure: 1 }));
         assert!(all[3].crash());
 
         let today = day("2026-12-23").unwrap();
-        assert_eq!([0, 32, 33, 34, 400].map(|days| older(&all, days, today).len()), [3, 3, 2, 2, 0]);
-        assert_eq!(delete(&folders, &older(&all, 32, today)), Ok(3));
-        assert_eq!(list(&folders, false).len(), 1);
+        assert_eq!([0, 52, 53, 54, 400].map(|days| older(&all, days, today).len()), [2, 2, 1, 1, 0]);
+        assert_eq!(delete(&folders, &older(&all, 52, today)), Ok(2));
+        assert_eq!(list(&folders, false).len(), 2);
         assert!(others.iter().all(|name| folders.logs().join(name).exists()) && !folders.logs_here().exists());
         // One that's in use says so, and the rest still go.
         let one = folders.logs().join("PC-1 2026-12-23 14-05-09.txt");

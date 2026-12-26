@@ -67,22 +67,22 @@ impl App {
                 return false;
             }
         };
-        let file = self.folders.root.join(bookmarks::FILE);
-        let written = if rows.is_empty() {
-            fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-        } else {
-            fs::write(&file, bookmarks::html(&rows))
-        };
-        if let Err(e) = written {
-            self.complain(Trouble::io("Couldn't save the bookmarks", &e).path("File", &file));
+        if let Err(e) = bookmarks::save_file(&self.folders, &rows) {
+            self.complain(Trouble::io("Couldn't save the bookmarks", &e).path("File", &self.folders.root.join(bookmarks::FILE)));
             return false;
         }
-        self.book.settings.no_bookmarks = !edit.on;
-        self.book.bookmarks = rows;
-        self.save()
+        let off = std::mem::replace(&mut self.book.settings.no_bookmarks, !edit.on);
+        let was = std::mem::replace(&mut self.book.bookmarks, rows);
+        let saved = self.save();
+        if !saved {
+            // They still have to be saved, so the page has to know that.
+            (self.book.settings.no_bookmarks, self.book.bookmarks) = (off, was);
+        }
+        saved
     }
 
     pub(super) fn bookmarks_page(&mut self, ui: &mut Ui, area: Area) {
+        let changed = self.unsaved_bookmarks();
         let Some(edit) = &mut self.edit_bookmarks else { return self.go(View::Maintenance) };
         let back = heading(ui, area, "Bookmarks");
         let (l, r) = (area.left, area.right);
@@ -139,7 +139,7 @@ impl App {
             ui.memory_mut(|m| m.stop_text_input());
             edit.rows.remove(i);
         }
-        let clicked = kit::spread(ui, l, r, area.foot, &[("Import", Look::Glass, true), ("Add", Look::Glass, true), ("Cancel", Look::Glass, true), ("Save", Look::Primary, true)]);
+        let clicked = kit::spread(ui, l, r, area.foot, &[("Import", Look::Glass, true), ("Add", Look::Glass, true), ("Cancel", Look::Glass, true), ("Save", Look::Primary, changed)]);
         if clicked[0] {
             self.asks.push(Ask::Bookmarks);
         } else if clicked[1] {

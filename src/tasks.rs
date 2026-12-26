@@ -2,7 +2,8 @@
 
 use crate::{
     book::{App, Book, Folders},
-    files, installer,
+    files,
+    installer::{self, Kind},
     source::{self, Fetched, Have, Offer, Step},
     starter::Starter,
     trouble::Trouble,
@@ -96,21 +97,54 @@ fn replace(folders: &Folders, mut app: App, source: &Path, picture: Picture, ste
         return Err(failed(&e, &target));
     }
     let _ = fs::remove_file(&aside);
-    let _ = match picture {
-        Picture::Stays => Ok(()),
-        Picture::New(ico) => fs::write(app.ico(folders), ico),
-        Picture::Goes => fs::remove_file(app.ico(folders)),
-    };
+    picture.keep(folders, &app);
     app.files.retain(|f| !f.path.eq_ignore_ascii_case(&app.file) && !f.path.eq_ignore_ascii_case(&name));
     app.files.insert(0, files::Record { path: name.clone(), size, sha256 });
     app.file = name;
     Ok(app)
 }
 
-enum Picture {
+/// What becomes of the icon beside an installer when that changes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Picture {
+    #[default]
     Stays,
     New(Vec<u8>),
     Goes,
+}
+
+impl Picture {
+    /// Only a picture. Without it the list shows a letter.
+    pub fn keep(&self, folders: &Folders, app: &App) {
+        let _ = match self {
+            Picture::Stays => Ok(()),
+            Picture::New(ico) => fs::write(app.ico(folders), ico),
+            Picture::Goes => fs::remove_file(app.ico(folders)),
+        };
+    }
+}
+
+/// Fits an app to another installer. How it's installed stays as it was set, unless this is another
+/// kind of installer. `was` says what kind the old one was, or the old zip with this file in it.
+pub fn fit(app: &mut App, file: &Path, was: &dyn Fn(Option<&str>) -> Option<Kind>, work: &Path) -> Result<Picture, Trouble> {
+    if zips::is_zip(file) {
+        let list = zips::programs(file)?;
+        let wanted = source::alike(list.iter().map(|e| e.path.as_str()), &app.inside).filter(|_| app.zipped());
+        let found = zips::look(file, wanted, 32, work)?;
+        if wanted.is_none() || found.kind != was(Some(&app.inside)).unwrap_or(app.kind) {
+            (app.kind, app.args, app.silent, app.portable) = (found.kind, found.args, found.silent, found.portable);
+        }
+        (app.inside, app.from_drive) = (found.inside, false);
+        return Ok(found.ico.map_or(Picture::Goes, Picture::New));
+    }
+    let (kind, args, silent) = installer::detect(file).map_err(|e| Trouble::io("Couldn't read the installer", &e).path("File", file))?;
+    // The icon of one from inside a zip belongs to the file that was in there.
+    let picture = if app.zipped() { Picture::Goes } else { Picture::Stays };
+    if app.zipped() || kind != was(None).unwrap_or(app.kind) {
+        (app.kind, app.args, app.silent) = (kind, args, silent);
+    }
+    (app.inside, app.portable) = (String::new(), false);
+    Ok(picture)
 }
 
 pub enum Updated {
@@ -140,27 +174,11 @@ pub fn update(folders: &Folders, mut app: App, chosen: Option<Offer>, tell: &mut
         }
         Fetched::New(got) => got,
     };
-    let kind_of = |file: &Path| installer::detect(file).map_err(|e| Trouble::io("Couldn't read the download", &e).path("File", file));
-    // One from inside a zip belongs to the file that was in there.
-    let mut picture = if app.zipped() { Picture::Goes } else { Picture::Stays };
-    // How it's installed stays as it was set, unless it's another kind of installer now.
-    if zips::is_zip(&got.file) {
-        let list = zips::programs(&got.file)?;
-        let wanted = source::alike(list.iter().map(|e| e.path.as_str()), &app.inside).filter(|_| app.zipped());
-        let found = zips::look(&got.file, wanted, 32, &folders.work)?;
-        let was = if wanted.is_some() { zips::look(&old, Some(&app.inside), 32, &folders.work).map_or(app.kind, |f| f.kind) } else { app.kind };
-        if wanted.is_none() || found.kind != was {
-            (app.kind, app.args, app.silent, app.portable) = (found.kind, found.args, found.silent, found.portable);
-        }
-        (app.inside, app.from_drive) = (found.inside, false);
-        picture = found.ico.map_or(Picture::Goes, Picture::New);
-    } else {
-        let (kind, args, silent) = kind_of(&got.file)?;
-        if app.zipped() || kind != kind_of(&old).map_or(app.kind, |f| f.0) {
-            (app.kind, app.args, app.silent) = (kind, args, silent);
-        }
-        (app.inside, app.portable) = (String::new(), false);
-    }
+    let was = |inside: Option<&str>| match inside {
+        Some(_) => zips::look(&old, inside, 32, &folders.work).ok().map(|f| f.kind),
+        None => installer::detect(&old).ok().map(|f| f.0),
+    };
+    let picture = fit(&mut app, &got.file, &was, &folders.work)?;
     if !tell(Step::Storing(0.0)) {
         return Err(source::stopped());
     }
@@ -209,6 +227,9 @@ pub struct Problem {
     pub trouble: Trouble,
 }
 
+/// How a run says that, behind the file's name.
+pub const ALTERED: &str = "has changed since it was added";
+
 /// A file that no longer has the hash it was added with.
 pub fn changed(path: &Path, was: &files::Record, hash: &str, size: u64) -> Trouble {
     let why = if size == was.size {
@@ -216,7 +237,7 @@ pub fn changed(path: &Path, was: &files::Record, hash: &str, size: u64) -> Troub
     } else {
         "The file is a different size than when it was added. It was replaced, or a copy was cut short."
     };
-    Trouble::new("Changed", why, "Copy it back from the main PC on the Maintenance screen. If you replaced it on purpose, edit the app and pick the file again.")
+    Trouble::new("Changed", why, "Copy it back from the main PC on the Maintenance screen. If you changed it on purpose, edit the app and press Save.")
         .path("File", path)
         .fact("Size", format!("{size} bytes, was {}", was.size))
         .fact("SHA-256", hash)
@@ -310,10 +331,7 @@ mod tests {
 
     #[test]
     fn updates_only_the_installer() {
-        use crate::{
-            demo::web::{self, Reply},
-            installer::Kind,
-        };
+        use crate::demo::web::{self, Reply};
         let base = std::env::temp_dir().join(format!("pm installer update app-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let folders = Folders { root: base.join("stick"), work: base.join("work") };

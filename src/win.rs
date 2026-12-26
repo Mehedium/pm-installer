@@ -5,7 +5,7 @@ use std::{
     ffi::{CStr, CString, OsStr, c_char, c_void},
     fs, io, mem,
     os::windows::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     ptr,
     sync::OnceLock,
 };
@@ -16,7 +16,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{
         Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
-        Diagnostics::ToolHelp::*,
+        Diagnostics::{
+            Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode},
+            ToolHelp::*,
+        },
         IO::DeviceIoControl,
         Ioctl::{DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty},
         JobObjects::*,
@@ -29,7 +32,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{DefSubclassProc, SetWindowSubclass},
-        WindowsAndMessaging::{EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
+        WindowsAndMessaging::{EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_SETWORKAREA, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
     },
 };
 use windows_sys::core::{BOOL, GUID};
@@ -156,10 +159,7 @@ pub fn tpm() -> &'static str {
 pub fn disk() -> Disk {
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     unsafe {
-        let disk = CreateFileW(wide(format!("\\\\.\\{drive}")).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut());
-        if disk == INVALID_HANDLE_VALUE {
-            return Disk::Ssd;
-        }
+        let Some(disk) = open_disk(&drive) else { return Disk::Ssd };
         let about: Option<STORAGE_DEVICE_DESCRIPTOR> = ask_disk(disk, StorageDeviceProperty);
         let seeks: Option<DEVICE_SEEK_PENALTY_DESCRIPTOR> = ask_disk(disk, StorageDeviceSeekPenaltyProperty);
         CloseHandle(disk);
@@ -171,6 +171,56 @@ pub fn disk() -> Disk {
             Disk::Ssd
         }
     }
+}
+
+/// Only to ask about it, which needs no rights. `drive` is such as `C:`.
+unsafe fn open_disk(drive: &str) -> Option<HANDLE> {
+    let disk = unsafe { CreateFileW(wide(format!("\\\\.\\{drive}")).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
+    (disk != INVALID_HANDLE_VALUE).then_some(disk)
+}
+
+/// Whether a drive such as `E:` is a flash drive, a card, or a disk that's connected by USB.
+fn plugged(drive: &str) -> bool {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    unsafe {
+        match GetDriveTypeW(wide(format!("{drive}\\")).as_ptr()) {
+            DRIVE_REMOVABLE => true,
+            // Large ones often say they're built in.
+            DRIVE_FIXED => open_disk(drive).is_some_and(|disk| {
+                let about: Option<STORAGE_DEVICE_DESCRIPTOR> = ask_disk(disk, StorageDeviceProperty);
+                CloseHandle(disk);
+                about.is_some_and(|a| a.BusType == BusTypeUsb)
+            }),
+            _ => false,
+        }
+    }
+}
+
+/// The drive a file or folder is on, such as `E:`. None on a network.
+pub fn drive_of(path: &Path) -> Option<String> {
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(format!("{}:", letter.to_ascii_uppercase() as char)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether it can be unplugged with the drive it's on.
+pub fn on_plugged(path: &Path) -> bool {
+    drive_of(path).is_some_and(|drive| plugged(&drive))
+}
+
+/// The root folders of every drive that was plugged in.
+pub fn plugged_drives() -> Vec<PathBuf> {
+    let all = unsafe {
+        // A card reader without a card would ask for one in a window of its own.
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS, ptr::null_mut());
+        GetLogicalDrives()
+    };
+    (0..26u8).filter(|i| all >> i & 1 == 1).map(|i| format!("{}:", (b'A' + i) as char)).filter(|drive| plugged(drive)).map(|drive| PathBuf::from(drive + "\\")).collect()
 }
 
 /// `T` has to be the plain data Windows answers this question with.
@@ -474,19 +524,33 @@ pub fn work_area(window: isize) -> Option<[i32; 4]> {
     }
 }
 
-static SCREEN_CHANGED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// Something about the PC that Windows tells every window.
+pub enum Changed {
+    /// The resolution changed, a screen came or went, or the taskbar moved.
+    Screen,
+    /// A drive was plugged in or pulled out.
+    Drives,
+}
 
-/// Calls `tell` when the resolution changes, a screen comes or goes, or the taskbar moves.
-pub fn watch_screen(window: isize, tell: impl Fn() + Send + Sync + 'static) {
+static CHANGED: OnceLock<Box<dyn Fn(Changed) + Send + Sync>> = OnceLock::new();
+
+/// Calls `tell` whenever that happens.
+pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
     unsafe extern "system" fn look(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
-        if (message == WM_DISPLAYCHANGE || message == WM_SETTINGCHANGE && w == SPI_SETWORKAREA as usize)
-            && let Some(tell) = SCREEN_CHANGED.get()
-        {
-            tell();
+        const DBT_DEVICEARRIVAL: usize = 0x8000;
+        const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+        let changed = match message {
+            WM_DISPLAYCHANGE => Some(Changed::Screen),
+            WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => Some(Changed::Screen),
+            WM_DEVICECHANGE if [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE].contains(&w) => Some(Changed::Drives),
+            _ => None,
+        };
+        if let (Some(changed), Some(tell)) = (changed, CHANGED.get()) {
+            tell(changed);
         }
         unsafe { DefSubclassProc(window, message, w, l) }
     }
-    let _ = SCREEN_CHANGED.set(Box::new(tell));
+    let _ = CHANGED.set(Box::new(tell));
     unsafe { SetWindowSubclass(window as HWND, Some(look), 1, 0) };
 }
 

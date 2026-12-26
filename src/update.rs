@@ -31,7 +31,7 @@ fn number(version: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(all)
 }
 
-fn newer(theirs: &str, ours: &str) -> bool {
+pub fn newer(theirs: &str, ours: &str) -> bool {
     matches!((number(theirs), number(ours)), (Some(a), Some(b)) if a > b)
 }
 
@@ -105,6 +105,19 @@ fn wrong(release: &Release, got: u64, hash: &str) -> Trouble {
         .fact("Size", format!("{got} bytes, should be {}", release.size))
         .fact("SHA-256", hash)
         .fact("Should be", &release.sha256)
+}
+
+/// Copies another PM Installer to where a downloaded one would be, for [`swap`].
+pub fn take(from: &Path, exe: &Path) -> Result<(), Trouble> {
+    let to = beside(exe, "update");
+    let result = files::copy(from, &to, &mut |_| true).and_then(|(sha256, _)| {
+        let (hash, _) = files::hash(files::lock(&to)?, None, &mut |_| true)?;
+        if hash == sha256 { Ok(()) } else { Err(std::io::ErrorKind::InvalidData.into()) }
+    });
+    result.map_err(|e| {
+        let _ = fs::remove_file(&to);
+        Trouble::io("Couldn't copy PM Installer itself", &e).path("From", from).path("To", &to)
+    })
 }
 
 /// Puts the downloaded exe in place of `exe`, which may be running. Windows allows renaming a

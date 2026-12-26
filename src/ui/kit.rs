@@ -120,10 +120,16 @@ pub fn galley(p: &Painter, text: &str, font: FontId, colour: Color32) -> Arc<Gal
 
 /// One line, cut with "…" when it's wider than `width`. Returns where it landed.
 pub fn line(ui: &Ui, at: Pos2, anchor: Align2, text: &str, font: FontId, colour: Color32, width: f32) -> Rect {
+    lines(ui, at, anchor, text, font, colour, width, 1)
+}
+
+/// The same over as many as `rows` lines.
+#[allow(clippy::too_many_arguments)]
+pub fn lines(ui: &Ui, at: Pos2, anchor: Align2, text: &str, font: FontId, colour: Color32, width: f32, rows: usize) -> Rect {
     let mut job = LayoutJob::single_section(text.to_owned(), TextFormat { font_id: font, color: colour, ..Default::default() });
     job.wrap.max_width = width.max(1.0);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
     let g = ui.painter().layout_job(job);
     let rect = anchor.anchor_size(at, g.size());
     ui.painter().galley(rect.min, g, colour);
@@ -315,12 +321,15 @@ pub fn tabs(ui: &Ui, centre: Pos2, names: &[&str], picked: usize) -> Option<usiz
     slots(ui, bar.shrink(4.0), Id::unique("tabs"), names, picked, 14.0)
 }
 
-/// Equal slots with a pill sliding between them. Returns the one just clicked.
+/// Equal slots with a pill sliding between them, or without it if none of them is picked. Returns
+/// the one just clicked.
 fn slots(ui: &Ui, inner: Rect, id: Id, names: &[&str], picked: usize, size: f32) -> Option<usize> {
     let width = inner.width() / names.len() as f32;
     let slot = |i: f32| Rect::from_min_size(inner.min + vec2(width * i, 0.0), vec2(width, inner.height()));
-    let at = ui.ctx().animate_value_with_time(id.with("at"), picked as f32, 0.16);
-    liquid(ui.painter(), slot(at), inner.height() / 2.0, glass(0.09), 0.0, 0.9);
+    let at = if picked < names.len() { ui.ctx().animate_value_with_time(id.with("at"), picked as f32, 0.16) } else { f32::INFINITY };
+    if at.is_finite() {
+        liquid(ui.painter(), slot(at), inner.height() / 2.0, glass(0.09), 0.0, 0.9);
+    }
     let mut clicked = None;
     for (i, name) in names.iter().enumerate() {
         let rect = slot(i as f32);
@@ -494,6 +503,30 @@ pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
             path(&[(-7.0, 3.5), (-2.0, 3.5)]);
             path(&[(1.5, -2.0), (6.5, -2.0)]);
             path(&[(1.5, 2.0), (6.5, 2.0)]);
+        }
+        Glyph::Page => {
+            path(&[(-6.0, -8.0), (2.0, -8.0), (6.0, -4.0), (6.0, 8.0), (-6.0, 8.0), (-6.0, -8.0)]);
+            for y in [-2.0, 1.0, 4.0] {
+                path(&[(-3.0, y), (3.0, y)]);
+            }
+        }
+        Glyph::Table => {
+            frame(18.0, 14.0, 0.0, 2.0);
+            path(&[(-9.0, -2.5), (9.0, -2.5)]);
+            path(&[(-9.0, 2.3), (9.0, 2.3)]);
+            path(&[(-2.5, -7.0), (-2.5, 7.0)]);
+        }
+        Glyph::Sliders => {
+            for (y, x) in [(-5.5, 3.0), (0.0, -3.5), (5.5, 1.0)] {
+                path(&[(-8.5, y), (8.5, y)]);
+                p.circle_filled(centre + vec2(x, y), 2.4, pen.color);
+            }
+        }
+        Glyph::Folder => path(&[(-9.0, 7.0), (-9.0, -6.5), (-3.0, -6.5), (-1.0, -4.0), (9.0, -4.0), (9.0, 7.0), (-9.0, 7.0)]),
+        Glyph::Prompt => {
+            frame(20.0, 15.0, 0.0, 2.0);
+            path(&[(-6.0, -3.0), (-3.0, 0.0), (-6.0, 3.0)]);
+            path(&[(-0.5, 3.5), (5.0, 3.5)]);
         }
         Glyph::Pin => {
             path(&[(-4.0, -8.0), (4.0, -8.0)]);

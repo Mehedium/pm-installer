@@ -38,8 +38,8 @@ use windows_sys::Win32::{
     UI::{
         Shell::{DefSubclassProc, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify, SetWindowSubclass},
         WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE,
-            SPIF_UPDATEINIFILE, SetWindowLongPtrW, SystemParametersInfoW, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
+            ANIMATIONINFO, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible, SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_GETDESKWALLPAPER,
+            SPI_SETANIMATION, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SetWindowLongPtrW, SystemParametersInfoW, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -877,6 +877,64 @@ pub fn wallpaper() -> String {
 pub fn set_wallpaper(picture: &str) -> io::Result<()> {
     let set = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, wide(picture).as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
     if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// One of Windows' effects, 1 for on. `ask` is one of the `SPI_GET` numbers for a yes or no.
+pub fn effect(ask: u32) -> Option<u32> {
+    let mut on: BOOL = 0;
+    (unsafe { SystemParametersInfoW(ask, 0, (&raw mut on).cast(), 0) } != 0).then_some((on != 0) as u32)
+}
+
+pub fn set_effect(tell: u32, on: u32) -> io::Result<()> {
+    // These take the value itself where others take a pointer to it.
+    let set = unsafe { SystemParametersInfoW(tell, 0, on as usize as *mut c_void, SPIF_UPDATEINIFILE) };
+    if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Whether windows grow and shrink when they're opened and closed.
+pub fn window_animation() -> Option<u32> {
+    let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 0 };
+    (unsafe { SystemParametersInfoW(SPI_GETANIMATION, info.cbSize, (&raw mut info).cast(), 0) } != 0).then_some((info.iMinAnimate != 0) as u32)
+}
+
+pub fn set_window_animation(on: u32) -> io::Result<()> {
+    let mut info = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: on as i32 };
+    let set = unsafe { SystemParametersInfoW(SPI_SETANIMATION, info.cbSize, (&raw mut info).cast(), SPIF_UPDATEINIFILE) };
+    if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Tells every open window that some of Windows' settings changed.
+pub fn settings_changed(what: &str) {
+    let what = wide(what);
+    unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, what.as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 200, ptr::null_mut()) };
+}
+
+/// The kind of file this PC hibernates to: 1 for a small one, 2 for a full one, 0 for none.
+pub fn hibernation() -> u32 {
+    unsafe {
+        let mut can: SYSTEM_POWER_CAPABILITIES = mem::zeroed();
+        if GetPwrCapabilities(&mut can) && can.HiberFilePresent { can.HiberFileType as u32 } else { 0 }
+    }
+}
+
+/// Fills in names between percent signs, such as `%ProgramFiles%`.
+pub fn expand(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        match after.split_once('%').and_then(|(name, more)| Some((std::env::var(name).ok()?, more))) {
+            Some((value, more)) => {
+                out.push_str(&value);
+                rest = more;
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
 }
 
 /// Such as 19045. Windows 11 still calls itself 10, but its builds start at 22000.

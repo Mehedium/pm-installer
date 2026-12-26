@@ -191,6 +191,23 @@ One folder, copied anywhere, on any drive letter.
 9. The app comes without drivers. The makers of network adapters don't allow others to hand theirs out, or don't say.
 10. Tests, the demo and any development build never change the drivers of the PC they run on.
 
+## Clean up
+
+1. The third entry on the Commands page removes what came with the PC and has the switches for speed. Nothing on it is ticked or switched by itself, and a run does none of it.
+2. Only apps on a list inside the program can be removed. The Store, Get Help, Windows Defender, drivers with their panels, the parts of Xbox that games sign in with, and small tools such as Photos and Calculator are never on it. A new app has to be added to that list by its exact package name.
+3. A preinstalled app goes for the account that's signed in and for new ones, new ones first. One that Windows won't remove stays, with the reason, and doesn't stop the rest.
+4. An antivirus only goes through its own uninstaller, whose window the user follows. It counts as removed when it's gone from Windows' list of apps. "Select all" leaves these out.
+5. It asks before anything is removed. Cancel finishes the app it's at, because half an app is worse than a whole one. An uninstaller that's open stays open.
+6. Every switch does what Windows' own settings or Task Manager would do. What was there before is noted on the PC first. Turning the switch back brings exactly that back, and so does removing everything from the PC, unless someone changed it since.
+   - Fewer effects: no animations and no transparency. Smooth letters and thumbnails stay.
+   - Monthly clean-up: Windows' own Storage Sense, for temporary files and what has been in the recycle bin for 30 days. Never the downloads.
+   - Smaller hibernation file: only on a PC without a battery that has a full one.
+   - Startup apps: one switch for each program, however many places it starts from. Security programs, and those for the touchpad, sound, graphics and special keys, aren't shown.
+7. With a hard disk or 4 GB of memory, the page says that an SSD or more memory would help most.
+8. The registry is never cleaned. Services, Windows Update and Windows Defender are never turned off.
+9. If the PC is used by another account than the administrator's, only the startup apps that all accounts share have a switch, and the page says so.
+10. Tests, the demo and any development build only ever change a pretend PC.
+
 ## Install data
 
 1. Every install and command adds one line to `stats\installs.csv`: what kind of PC, where the app went, how long it took against the estimate, and how it ended. A command that opens a window of its own only counts until then.
@@ -217,7 +234,7 @@ One folder, copied anywhere, on any drive letter.
 3. Support lines filled in by the PC's maker are never replaced.
 4. Websites on the same page, each with a name and an address, get a shortcut on the desktop that opens them in the default browser. A site's own icon is fetched when it's added and kept on the drive. Without one the shortcut has a plain icon. The switch for the shop's details counts for these too.
 5. A password can keep the shop's details, the websites and the wallpapers closed, with the switches that belong to them. It's typed once and unlocks them until the app closes. Empty means none. It's kept as plain text on the drive and never in the program, because it only has to stop a curious hand.
-6. Nothing runs in the background. All of it can be removed from the same page, and so can Windows setup and the wallpaper. What was there before comes back, unless someone changed it since. Only the clock stays right. A test install leaves nothing.
+6. Nothing runs in the background. All of it can be removed from the same page, and so can Windows setup, the wallpaper and the switches for speed. What was there before comes back, unless someone changed it since. Only the clock stays right. A test install leaves nothing.
 
 ## Windows setup
 

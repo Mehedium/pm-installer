@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     Painter,
+    bloat::{self, Bloat, How as Gets},
     book::{self, Runs},
     files::{Record, hash_text},
     bookmarks::Bookmark,
@@ -17,12 +18,14 @@ use crate::{
     devices::Fault,
     drivers::{self, Missing, Saved},
     guard,
-    installer::Kind,
+    installer::{Kind, Listed},
     logs,
+    pc::Disk,
     queue::{Item, Job, Queue, Run, State},
     shop::{Card, Logo, Shop},
     sites::Website,
     source::{Offer, Step},
+    speed,
     stats,
     steps::{self, How, Which},
     sync,
@@ -1139,6 +1142,65 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         let why = a.drivers.found.as_ref().unwrap().missing[0].trouble(false);
         a.dialog = Some(Dialog::Trouble(why));
     });
+
+    // Cleaning up: what can go, and the switches for speed.
+    let bloat = |name: &str| Bloat { name: name.into(), how: Gets::Packages(Vec::new()) };
+    let bloated = |a: &mut App, picked: &[&str]| {
+        let mut list: Vec<Bloat> = ["McAfee LiveSafe", "WebAdvisor by McAfee"].map(|n| Bloat { name: n.into(), how: Gets::Own(Listed::sample(n)) }).into();
+        list.extend(["3D Viewer", "Candy Crush Saga", "Cortana", "Feedback Hub", "HP Connected Photo", "HP JumpStarts", "Mail and Calendar", "Maps", "Microsoft 365", "Mixed Reality Portal", "Movies & TV", "OneNote for Windows 10", "Phone Link", "Skype", "Solitaire Collection", "Spotify", "Tips", "Weather", "Xbox Console Companion"].map(bloat));
+        a.cleanup.list = Some(list);
+        a.cleanup.picked = picked.iter().map(|p| (*p).to_owned()).collect();
+        a.view = View::Cleanup;
+    };
+    shoot(dir, "J0-clean-up", normal, 1.0, None, f, |a| bloated(a, &[]));
+    let some = ["McAfee LiveSafe", "Candy Crush Saga", "Cortana", "Skype"];
+    shoot(dir, "J1-clean-up-ticked", normal, 1.0, Some(Pos2::new(500.0, 240.0)), f, |a| bloated(a, &some));
+    for (name, picked) in [("J2-remove-both", &some[..]), ("J3-remove-one", &some[1..2]), ("J4-remove-antivirus", &some[..1])] {
+        shoot(dir, name, normal, 1.0, None, f, |a| {
+            bloated(a, picked);
+            a.dialog = Some(Dialog::RemoveApps);
+        });
+    }
+    let removing = |a: &mut App, said: &str| {
+        bloated(a, &some);
+        a.cleanup.job = Some((said.into(), Some(0.5)));
+    };
+    shoot(dir, "J5-removing", normal, 1.0, None, f, |a| removing(a, "Removing Cortana"));
+    shoot(dir, "J6-removing-antivirus", normal, 1.0, None, f, |a| removing(a, "Follow the uninstaller of McAfee LiveSafe"));
+    shoot(dir, "J7-apps-while-removing", normal, 1.0, None, f, |a| {
+        removing(a, "Removing Cortana");
+        a.view = View::Apps;
+    });
+    shoot(dir, "J8-close-while-removing", normal, 1.0, None, f, |a| {
+        removing(a, "Removing Cortana");
+        a.dialog = Some(Dialog::CloseWhileBusy);
+    });
+    shoot(dir, "J9-nothing-to-remove", normal, 1.0, None, f, |a| {
+        bloated(a, &[]);
+        a.cleanup.list = Some(Vec::new());
+    });
+    shoot(dir, "JA-smallest-clean-up", (760, 560), 1.0, None, f, |a| bloated(a, &some));
+    shoot(dir, "JB-tiny-clean-up", (456, 900), 1.0, None, f, |a| bloated(a, &some));
+    shoot(dir, "JC-still-there", normal, 1.0, None, f, |a| {
+        bloated(a, &some);
+        a.removed(bloat::sample());
+    });
+    let speedy = |a: &mut App, weak: bool| {
+        bloated(a, &[]);
+        (a.pc.memory_gb, a.pc.disk) = if weak { (3.9, Disk::Hdd) } else { (16.0, Disk::Ssd) };
+        let on = Some(!weak);
+        a.cleanup.state = Some(speed::sample(on, on, on));
+        a.cleanup.speed = true;
+    };
+    shoot(dir, "JD-speed", normal, 1.0, None, f, |a| speedy(a, true));
+    shoot(dir, "JE-speed-on", normal, 1.0, Some(Pos2::new(500.0, 160.0)), f, |a| speedy(a, false));
+    shoot(dir, "JF-smallest-speed", (760, 560), 1.0, None, f, |a| speedy(a, true));
+    shoot(dir, "JG-tiny-speed", (456, 900), 1.0, None, f, |a| speedy(a, true));
+    shoot(dir, "JH-speed-another-account", normal, 1.0, None, f, |a| {
+        speedy(a, false);
+        a.pc.disk = Disk::Hdd;
+        a.cleanup.state = Some(speed::sample(None, None, None));
+    });
     shoot(dir, "D0-apps-long-name", normal, 1.0, Some(Pos2::new(800.0, 296.0)), f, |a| tick(a, &["a:microsoft-visual-c-2015-2022-redistributable-x64"]));
 }
 
@@ -2242,6 +2304,73 @@ mod tests {
         // The icons are there from the first run.
         assert_eq!(second, [(Which::Bookmarks, How::Done), (Which::Icons, How::Skipped), (Which::Wallpaper, How::Done), (Which::Pins, How::Failed)]);
         assert_eq!((third[3], good, wall.as_str()), ((Which::Pins, How::Done), 1, "hills"));
+    }
+
+    #[test]
+    fn apps_are_removed_and_switches_flipped() {
+        let (mut app, mut hand, base) = long_app("clean up");
+        let key = format!("Software\\PM Installer Test clean up-{}", std::process::id());
+        let _clean = crate::queue::tests::Clean(base.clone(), key.clone());
+        let pc = base.join("this pc");
+        let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        bloat::Pretend { user: names(&["Microsoft.WindowsStore", "Microsoft.BingNews", "Microsoft.SkypeApp", "Microsoft.Todos"]), ..Default::default() }.write(&pc).unwrap();
+        let mut places = crate::shop::Places::pretend(&pc, &format!("{key} shop"));
+        places.list = format!("{key}\\list");
+        speed::furnish(&places).unwrap();
+        app.cleanup.places = places.clone();
+        app.go(View::Commands);
+        hand.wait(&mut app);
+        hand.click(&mut app, 800.0, 166.0);
+        assert!(app.view == View::Cleanup && app.ticked.is_empty());
+        until(&mut app, &mut hand, &|a| a.cleanup.list.is_some());
+        hand.wait(&mut app);
+        assert!(app.cleanup.picked.is_empty(), "nothing is ticked by itself");
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.dialog.is_none(), "nothing to remove yet");
+
+        // News, Skype and To Do, side by side under their heading.
+        let (tiles, all) = (148.0, (925.0, 102.0));
+        hand.click(&mut app, all.0, all.1);
+        assert_eq!(app.cleanup.picked.len(), 3);
+        hand.click(&mut app, all.0, all.1);
+        assert!(app.cleanup.picked.is_empty());
+        hand.click(&mut app, 200.0, tiles);
+        hand.click(&mut app, 500.0, tiles);
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!(app.removal_question().0, "Remove 2 apps?");
+        hand.answer(&mut app, 404.0);
+        assert!(app.cleanup.job.is_none(), "Cancel leaves everything");
+        // Something else that's going on comes first.
+        app.check = Check::Running(1);
+        hand.click(&mut app, 892.0, FOOT - 32.0);
+        assert!(app.dialog.is_none() && app.toasts.shows("Wait until the file check is over"));
+        app.check = Check::Never;
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        hand.answer(&mut app, 595.0);
+        until(&mut app, &mut hand, &|a| a.toasts.shows("2 apps removed"));
+        until(&mut app, &mut hand, &|a| a.cleanup.list.as_ref().is_some_and(|l| l.iter().map(|b| b.name.as_str()).eq(["To Do"])));
+        assert_eq!(bloat::Pretend::read(&pc).user, ["Microsoft.WindowsStore", "Microsoft.Todos"]);
+
+        // The switches, on a PC that needs no advice.
+        (app.pc.memory_gb, app.pc.disk) = (16.0, Disk::Ssd);
+        hand.click(&mut app, 925.0, 50.0);
+        assert!(app.cleanup.speed);
+        hand.wait(&mut app);
+        let now = |a: &App| a.cleanup.state.clone().unwrap();
+        assert_eq!((now(&app).effects, now(&app).hibernation), (Some(false), Some(false)));
+        hand.click(&mut app, 200.0, 154.0);
+        hand.click(&mut app, 940.0, 154.0);
+        until(&mut app, &mut hand, &|a| !a.switching());
+        assert_eq!(app.cleanup.state, Some(speed::look(&places)));
+        assert_eq!((now(&app).effects, now(&app).clean_up, now(&app).hibernation), (Some(true), Some(false), Some(true)));
+        assert!(places.used());
+        hand.click(&mut app, 200.0, 154.0);
+        hand.click(&mut app, 940.0, 154.0);
+        until(&mut app, &mut hand, &|a| !a.switching());
+        assert!(now(&app).effects == Some(false) && !places.used());
+        hand.press(&mut app, Key::Escape);
+        assert_eq!(app.view, View::Commands);
     }
 
     #[test]

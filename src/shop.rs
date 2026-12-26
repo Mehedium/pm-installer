@@ -5,7 +5,7 @@
 //! The folder also has a note of everything else that was changed on the PC, so all of it can be
 //! taken away again at once.
 
-use crate::{book::Folders, files, setup, shell, sites, trouble::Trouble, walls, win};
+use crate::{book::Folders, files, setup, shell, sites, speed, trouble::Trouble, walls, win};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -206,6 +206,15 @@ impl Places {
         all.into_iter().filter_map(|(dir, inside)| Some((dir?, inside))).collect()
     }
 
+    /// The folder in the Start menu whose contents start with Windows.
+    pub fn startup_folder(&self, shared: bool) -> Option<PathBuf> {
+        match &self.pretend {
+            _ if shared => Some(self.shortcuts[1].join("Startup")),
+            Some(pc) => Some(pc.join("My Startup")),
+            None => std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup")),
+        }
+    }
+
     pub fn card(&self) -> PathBuf {
         self.folder.join("contact.html")
     }
@@ -233,9 +242,18 @@ impl Places {
         let mut placed = self.placed();
         change(&mut placed);
         let note = self.note();
-        fs::create_dir_all(&self.folder)
-            .and_then(|()| fs::write(&note, toml::to_string(&placed).map_err(io::Error::other)?))
-            .map_err(|e| Trouble::io("Couldn't write down what was changed on this PC", &e).path("File", &note))
+        let write = || {
+            let text = toml::to_string(&placed).map_err(io::Error::other)?;
+            if toml::to_string(&Placed::default()).is_ok_and(|nothing| nothing == text) {
+                // Everything is back as it was, so there's nothing to know any more.
+                let _ = fs::remove_file(&note);
+                let _ = fs::remove_dir(&self.folder);
+                return Ok(());
+            }
+            fs::create_dir_all(&self.folder)?;
+            fs::write(&note, text)
+        };
+        write().map_err(|e| Trouble::io("Couldn't write down what was changed on this PC", &e).path("File", &note))
     }
 
     /// Whether anything on this PC was put there or changed.
@@ -258,6 +276,18 @@ impl Places {
         RegKey::predef(HKEY_CURRENT_USER).create_subkey(path).map(|(k, _)| k)
     }
 
+    /// One of the settings that all users of this PC share.
+    pub fn shared(&self, path: &str) -> io::Result<RegKey> {
+        if self.pretend.is_some() { self.key(&format!("{}\\shared\\{path}", self.key)) } else { self.key(path) }
+    }
+
+    /// Either of them, only to read it. None if there's no such key.
+    pub fn look(&self, shared: bool, path: &str) -> Option<RegKey> {
+        let root = if shared && self.machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+        let path = if self.pretend.is_some() { format!("{}\\{}\\{path}", self.key, if shared { "shared" } else { "personal" }) } else { path.to_owned() };
+        RegKey::predef(root).open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY).ok()
+    }
+
     /// Whether the desktop on the screen belongs to the account this runs as.
     pub fn mine(&self) -> bool {
         self.pretend.as_ref().map_or_else(win::desktop_is_mine, |pc| !pc.join("another account").exists())
@@ -275,6 +305,7 @@ impl Places {
         sites::take_away(&placed.sites, self)?;
         setup::undo(&placed, self)?;
         walls::undo(&placed.wall, self)?;
+        speed::undo(&placed, self)?;
         if !placed.support.is_empty()
             && let Ok(key) = self.support(KEY_READ | KEY_WRITE)
             && key.get_value::<String, _>("Manufacturer").is_ok_and(|m| m == placed.support)
@@ -315,6 +346,15 @@ pub struct Placed {
     /// Icons on the desktop that were hidden.
     pub icons: Vec<Icon>,
     pub wall: walls::Was,
+    /// What started with Windows and doesn't any more, or the other way round.
+    pub startup: Vec<speed::Before>,
+    /// Windows' effects before they were turned off.
+    pub effects: Vec<speed::Was>,
+    /// The settings of its monthly clean-up.
+    pub clean_up: Vec<speed::Was>,
+    /// The kind of hibernation file there was, 1 for a small one and 2 for a full one. 0 if that
+    /// wasn't changed.
+    pub hibernation: u32,
 }
 
 /// One of Windows' own icons, and what its value was. None if it had none.

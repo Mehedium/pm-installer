@@ -5,6 +5,7 @@
 //! (`art`), and only when something changed.
 
 mod art;
+mod bloat;
 mod book;
 mod bookmarks;
 #[cfg(feature = "dev")]
@@ -34,6 +35,7 @@ mod shop;
 mod sites;
 mod source;
 mod specs;
+mod speed;
 mod starter;
 mod startmenu;
 mod stats;

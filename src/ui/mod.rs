@@ -1,6 +1,7 @@
 //! App state, background work, and what each screen shows.
 
 mod bookmarks;
+mod cleanup;
 mod commands;
 mod drivers;
 pub mod kit;
@@ -39,6 +40,7 @@ use crate::{
 };
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
+use cleanup::Cleanup;
 use drivers::{Doing, Drivers};
 use license::{Bar, Taken};
 use links::{Fetch, Updates};
@@ -79,6 +81,7 @@ pub enum View {
     Bookmarks,
     Specs,
     Drivers,
+    Cleanup,
     Logs,
     Log,
     /// What's different on the flash drive.
@@ -152,6 +155,13 @@ enum Msg {
     /// What's going on with the drivers, and how much is done.
     Driving(String, Option<f32>),
     Driven(Box<drivers::Done>),
+    /// What can be removed from this PC.
+    Bloat(Vec<crate::bloat::Bloat>, Option<Trouble>),
+    /// What's being removed, and how much is done.
+    Removing(String, Option<f32>),
+    Removed(Box<crate::bloat::Gone>),
+    /// How the switches for speed are. After one was used, also what went wrong with it.
+    Speed(Box<crate::speed::State>, Option<Option<Trouble>>),
     /// The newer version from the flash drive is beside this one.
     Taken(Result<String, Trouble>),
 }
@@ -172,6 +182,8 @@ enum Dialog {
     DeleteApp(String),
     DeleteCommand(String),
     DeleteDrivers(String),
+    /// The ones that are ticked.
+    RemoveApps,
     CloseWhileBusy,
     Restart,
     CancelOne(usize),
@@ -377,6 +389,7 @@ pub struct App {
     estimate: Option<(BTreeSet<String>, f32)>,
     sync: Sync,
     drivers: Drivers,
+    cleanup: Cleanup,
     update: Update,
     /// The user is waiting for the answer, so a failure has to be shown.
     update_asked: bool,
@@ -481,6 +494,7 @@ impl App {
             estimate: None,
             sync: Sync::default(),
             drivers: Drivers::default(),
+            cleanup: Cleanup::default(),
             update: Update::Never,
             update_asked: false,
             busy_flag: Arc::default(),
@@ -543,6 +557,9 @@ impl App {
         }
         if view == View::Drivers {
             self.look_at_drivers();
+        }
+        if view == View::Cleanup {
+            self.look_at_bloat();
         }
         self.opened = self.ctx.input(|i| i.time);
         self.ctx.memory_mut(|m| m.stop_text_input());
@@ -986,6 +1003,10 @@ impl App {
                 Msg::Connected => self.look_at_drivers(),
                 Msg::Driving(said, share) => self.driving(said, share),
                 Msg::Driven(done) => self.driven(*done),
+                Msg::Bloat(list, trouble) => self.bloat_seen(list, trouble),
+                Msg::Removing(said, share) => self.removing(said, share),
+                Msg::Removed(gone) => self.removed(*gone),
+                Msg::Speed(state, switched) => self.speed_seen(*state, switched),
                 Msg::Checked(n) => self.check = Check::Running(n),
                 Msg::Result(problems) => {
                     self.doubtful.extend(problems.iter().filter(|p| p.trouble.what == "Changed").filter_map(|p| p.file.as_ref()).map(|(id, _)| id.clone()));
@@ -1416,6 +1437,7 @@ impl App {
             View::Bookmarks => self.bookmarks_page(ui, area),
             View::Specs => self.specs_page(ui, area),
             View::Drivers => self.drivers_page(ui, area),
+            View::Cleanup => self.cleanup_page(ui, area),
             View::Logs => self.logs_page(ui, area),
             View::Log => self.log_page(ui, area),
             View::Sync => self.sync_page(ui, area),
@@ -1446,9 +1468,14 @@ impl App {
             }
             Dialog::CloseWhileBusy if matches!(self.drivers.job, Some((Doing::PutBack | Doing::Online, ..))) => ("Close while drivers are being installed?".into(), "The ones that are in already stay. The one it's at may not work until it's installed again.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if matches!(self.drivers.job, Some((Doing::Save, ..))) => ("Close while the drivers are being saved?".into(), "They won't be on the drive.".into(), "Keep going", "Close", Look::Danger),
+            Dialog::CloseWhileBusy if self.cleanup.job.is_some() => ("Close while apps are being removed?".into(), "What's gone already stays gone. The one it's at may leave parts behind.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if self.syncing() => ("Close while it's still syncing?".into(), "What was copied already stays. The next sync goes on from there.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if !self.busy() => ("Close while it's still working?".into(), "What isn't finished is thrown away. Installers that were there before stay.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy => ("Close while it's still working?".into(), "What isn't finished is cancelled. Apps that are halfway may leave parts behind.".into(), "Keep going", "Close", Look::Danger),
+            Dialog::RemoveApps => {
+                let (title, body) = self.removal_question();
+                (title, body, "Cancel", "Remove", Look::Danger)
+            }
             Dialog::Restart => ("Restart this PC now?".into(), String::new(), "Later", "Restart", Look::Primary),
             Dialog::CancelOne(_) => ("Stop Windows Installer halfway?".into(), "It's changing this PC right now. Parts of the app may be left behind, and the PC should be restarted before you try again.".into(), "Keep going", "Stop it", Look::Danger),
             Dialog::CancelAll => ("Cancel everything that isn't finished?".into(), "Apps that are halfway may leave parts behind. Finished ones stay.".into(), "Keep going", "Cancel all", Look::Danger),
@@ -1539,6 +1566,7 @@ impl App {
                 self.go(View::Commands);
             }
             (Dialog::DeleteDrivers(id), true) => self.delete_drivers(&id),
+            (Dialog::RemoveApps, true) => self.remove_bloat(),
             (Dialog::CloseWhileBusy, true) => self.end(),
             (Dialog::CloseWhileBusy, false) => self.relaunch = false,
             (Dialog::CancelOne(index), true) => _ = self.queue.as_ref().map(|q| q.cancel(index)),

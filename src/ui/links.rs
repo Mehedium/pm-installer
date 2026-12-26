@@ -302,17 +302,17 @@ impl App {
 
     /// Something is being downloaded or put on a drive.
     pub(super) fn fetching(&self) -> bool {
-        self.syncing() || self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy) || self.shelf.as_ref().is_some_and(Shelf::busy) || self.drivers.job.is_some()
+        self.syncing() || self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy) || self.shelf.as_ref().is_some_and(Shelf::busy) || self.drivers.job.is_some() || self.cleanup.job.is_some()
     }
 
     /// Before the app closes: an installer that's being swapped in right now has to end up in the
     /// list as well, and a download has to take its files with it.
     pub(super) fn wind_down(&mut self) {
-        let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop), self.shelf.as_ref().map(|s| &s.stop), Some(&self.drivers.stop)];
+        let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop), self.shelf.as_ref().map(|s| &s.stop), Some(&self.drivers.stop), Some(&self.cleanup.stop)];
         stops.into_iter().flatten().for_each(|stop| stop.store(true, Ordering::Relaxed));
         self.stop_sync();
         let begun = Instant::now();
-        while self.fetching() && begun.elapsed() < Duration::from_secs(3) {
+        while (self.fetching() || self.switching()) && begun.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(10));
             self.receive();
         }

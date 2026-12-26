@@ -189,6 +189,55 @@ fn names(root: HKEY, path: &str, view: u32) -> Vec<String> {
         .collect()
 }
 
+/// An app on Windows' list that says how to remove it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub name: String,
+    /// The command that removes it.
+    pub line: String,
+    /// Its own place on the list, and whether that belongs to one user only.
+    path: String,
+    user: bool,
+    view: u32,
+}
+
+impl Listed {
+    #[cfg(feature = "dev")]
+    pub fn sample(name: &str) -> Listed {
+        Listed { name: name.into(), line: String::new(), path: String::new(), user: true, view: 0 }
+    }
+
+    /// Whether it's still on the list.
+    pub fn there(&self) -> bool {
+        let root = if self.user { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE };
+        RegKey::predef(root).open_subkey_with_flags(&self.path, KEY_READ | self.view).is_ok_and(|key| !text(&key, "DisplayName").is_empty())
+    }
+}
+
+/// Everything on Windows' list that can be removed by a command, or on the list that stands in
+/// for it.
+pub fn removable(pretend: Option<&str>) -> Vec<Listed> {
+    const LIST: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    let lists = match pretend {
+        Some(list) => vec![(list, true, 0)],
+        None => vec![(LIST, false, KEY_WOW64_64KEY), (LIST, false, KEY_WOW64_32KEY), (LIST, true, 0)],
+    };
+    let mut all = Vec::new();
+    for (path, user, view) in lists {
+        let root = if user { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE };
+        let Ok(list) = RegKey::predef(root).open_subkey_with_flags(path, KEY_READ | view) else { continue };
+        for id in list.enum_keys().flatten() {
+            let Ok(key) = list.open_subkey_with_flags(&id, KEY_READ | view) else { continue };
+            let line = [text(&key, "UninstallString"), text(&key, "QuietUninstallString")].into_iter().find(|l| !l.is_empty());
+            let (name, part) = (text(&key, "DisplayName"), key.get_value::<u32, _>("SystemComponent").is_ok_and(|v| v == 1));
+            if let Some(line) = line.filter(|_| !name.is_empty() && !part) {
+                all.push(Listed { name, line, path: format!("{path}\\{id}"), user, view });
+            }
+        }
+    }
+    all
+}
+
 /// Where Windows says an app went, and its version. Empty for what it doesn't say.
 pub fn place(name: &str, listed_as: &str) -> (String, String) {
     entry(name, listed_as).map(|key| (folder(&key), text(&key, "DisplayVersion"))).unwrap_or_default()
@@ -263,7 +312,7 @@ fn folder(key: &RegKey) -> String {
 }
 
 /// The file a line starts with, such as `"C:\App\uninstall.exe" /S`.
-fn file_in(line: &str) -> Option<&str> {
+pub fn file_in(line: &str) -> Option<&str> {
     match line.strip_prefix('"') {
         Some(rest) => rest.split('"').next(),
         None => line.get(..line.to_lowercase().find(".exe").map_or(line.rfind(',').unwrap_or(line.len()), |i| i + 4)),

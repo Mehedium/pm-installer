@@ -658,7 +658,7 @@ impl App {
         let opened = self.opened;
         scroll(ui, area, "commands", top, area.foot - 12.0, |ui| {
             // These are built in, and have a page of their own instead of an output.
-            const BUILT_IN: [(&str, View); 2] = [("PC specs", View::Specs), ("Drivers", View::Drivers)];
+            const BUILT_IN: [(&str, View); 3] = [("PC specs", View::Specs), ("Drivers", View::Drivers), ("Clean up", View::Cleanup)];
             grid(ui, area, BUILT_IN.len() + self.book.commands.len(), 60.0, opened, |ui, i, rect| {
                 let Some(command) = i.checked_sub(BUILT_IN.len()).map(|i| &self.book.commands[i]) else {
                     let (name, page) = BUILT_IN[i];
@@ -697,6 +697,7 @@ impl App {
         });
         match built_in {
             Some(View::Drivers) => return self.open_drivers(),
+            Some(View::Cleanup) => return self.open_cleanup(),
             Some(page) => {
                 if self.specs.is_empty() {
                     self.read_specs();

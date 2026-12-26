@@ -64,7 +64,7 @@ impl App {
         let shelf = self.shelf.as_ref().and_then(|s| round(s.apps.iter().map(|(a, r)| (a.name.as_str(), r)), s.round, ("Adding", "added"), View::Starters));
         let name = |id: &str| self.book.apps.iter().find(|a| a.id == id).map_or("", |a| a.name.as_str());
         let updates = self.updates.as_ref().and_then(|u| round(u.rows.iter().map(|(id, r)| (name(id), r)), u.round, ("Updating", "updated"), View::Updates));
-        let mut all: Vec<Work> = [self.run_work(), shelf, updates, self.edit_work(), self.check_work(), self.sync_work(), self.driver_work()].into_iter().flatten().chain(self.typed()).collect();
+        let mut all: Vec<Work> = [self.run_work(), shelf, updates, self.edit_work(), self.check_work(), self.sync_work(), self.driver_work(), self.removing_work()].into_iter().flatten().chain(self.typed()).collect();
         all.sort_by_key(|w| w.wait.is_none());
         all
     }
@@ -161,6 +161,11 @@ impl App {
             Doing::PutBack | Doing::Online => "Wait until the drivers are installed",
         };
         Some(Work { said: format!("{said}{}", percent(*share)), share: *share, page: View::Drivers, wait: Some(wait.into()) })
+    }
+
+    fn removing_work(&self) -> Option<Work> {
+        let (said, share) = self.cleanup.job.as_ref()?;
+        Some(Work { said: format!("{said}{}", percent(*share)), share: *share, page: View::Cleanup, wait: Some("Wait until the apps are removed".into()) })
     }
 
     /// The other pages that were left with something on them that isn't saved.

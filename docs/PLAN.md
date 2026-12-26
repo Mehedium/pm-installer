@@ -10,7 +10,7 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 | 4 | Commands and license copying | Done on 26-12-2026, not released yet |
 | 5 | PC specs and battery | Done on 26-12-2026, not released yet |
 | 6 | Drivers | Done on 26-12-2026, not released yet |
-| 7 | Bloat remover and speed | Not started |
+| 7 | Bloat remover and speed | Done on 26-12-2026, not released yet |
 
 ## Rules for every chat
 
@@ -201,6 +201,16 @@ What later phases need to know:
 3. No registry cleaning, and Windows Update, Defender and services stay on.
 4. If the PC has a hard disk or 4 GB of memory, the page says that an SSD or more memory would help most.
 
+What to know:
+
+- `src/bloat.rs` has the list of what can be removed, `KNOWN` for packages and `SECURITY` for makers of antivirus programs. `src/speed.rs` has the switches. The page is `src/ui/cleanup.rs`, the third entry in `BUILT_IN`.
+- Anything that isn't on `KNOWN` never shows up. A test holds the packages that have to stay. HP Support Assistant and Dell SupportAssist were left out because they also bring drivers.
+- What a switch changes goes through `Places::note_down` first, so Remove from this PC covers it. A note with nothing left in it is deleted.
+- Cancel puts a file in the work folder that the script looks for between two apps. The script is never ended in the middle of one.
+- A development build only starts uninstallers from the folder of the pretend PC, and only changes that PC's part of the registry.
+- `cargo test --features dev -- --ignored --nocapture what_this_pc` prints what a real PC would be offered. It only reads.
+- Only a shop PC can show: that the apps really go on Windows 10 and 11 and stay away for a new account; the uninstallers of McAfee and Norton; that the taskbar and open windows take on fewer effects without signing out; that a startup app that was turned off stays off after a restart and shows the same in Task Manager; the smaller hibernation file on a desktop; and all of it with an ordinary account signed in.
+
 ## To talk about with the user after the last phase
 
 - **Old InstallShield installers that pretend to work.** On a shop PC with 0.7.0, Photoshop CS and Illustrator 10 were set to install silently, ended after 1.6 seconds with a success code and installed nothing. The run said "Not confirmed". Such setups probably need a recorded answer file (`setup.iss`) to be silent, which still has to be checked. The likely fix is to recognise them when they're added and set them to install in their own window. The user wants to discuss it first.
@@ -231,3 +241,11 @@ Phase 6:
 - Find online: one driver is found, one fails, and the last device has none to find.
 - Saved: delete one, then Add drivers with "Realtek LAN drivers.zip" from the pretend downloads.
 - Sync with the pretend flash drive: the drivers of an HP come along.
+
+Phase 7:
+
+- Commands, Clean up: nothing is ticked. Tick a few apps and People, then Remove. People can't be removed and says why.
+- Press Cancel while it removes several: the one it's at is finished first.
+- Tick McAfee LiveSafe and Remove. A dummy uninstaller opens. Cancel in it leaves the program there, and after about 10 seconds the app says so. OK removes it.
+- Speed: use every switch, turn some back, leave the page and open it again.
+- Leave some switched, then Maintenance, Shop details, Remove from this PC. All switches are back as they were.

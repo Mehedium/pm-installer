@@ -5,14 +5,16 @@
 
 use crate::{
     book::{App, Book, Command, Folders, Runs, Settings, new_id},
+    bloat,
     bookmarks::{self, Bookmark, Browser},
     devices::Device,
     drivers::{self, Here, Pretend, Saved},
     files, inf,
     installer::Kind,
     logs, profiles,
-    shop::Shop,
+    shop::{Places, Shop},
     sites::Website,
+    speed,
     starter::{self, ReadyMade},
     stats, sync,
     walls::{self, Pair},
@@ -138,7 +140,7 @@ fn register(name: &str) {
 
 /// A copy of this exe called "... setup.exe" is one of the pretend installers, and one called
 /// "... portable.exe" a pretend app.
-/// Its arguments are what to do, for how many seconds, and the name to add.
+/// Its arguments are what to do, for how many seconds, and the name to add, or to take away again.
 pub fn act_as_installer() {
     let exe = env::current_exe().unwrap_or_default();
     let stem = exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -164,6 +166,14 @@ pub fn act_as_installer() {
             if answer != rfd::MessageDialogResult::Ok {
                 exit(1602);
             }
+        }
+        "remove" => {
+            let answer = rfd::MessageDialog::new().set_title(&name).set_description("Dummy uninstaller. OK takes it off the demo's list, and nothing else.").set_buttons(rfd::MessageButtons::OkCancel).show();
+            if answer != rfd::MessageDialogResult::Ok {
+                exit(1602);
+            }
+            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(format!("{KEY}\\{name}"));
+            exit(0)
         }
         _ => {}
     }
@@ -531,6 +541,44 @@ fn laptops(ours: &Folders, theirs: &Folders, pc: &Path) -> io::Result<[Saved; 3]
     Ok([dell, Saved { name: "Realtek LAN".into(), ..intel }, hp])
 }
 
+/// What the pretend PC came with: apps from the Store, one of which won't go, and an antivirus.
+fn bloated(pc: &Path) -> io::Result<()> {
+    let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let user = [
+        "Microsoft.WindowsStore",
+        "Microsoft.WindowsCalculator",
+        "Microsoft.549981C3F5F10",
+        "Microsoft.BingWeather",
+        "Microsoft.GetHelp",
+        "Microsoft.Getstarted",
+        "Microsoft.Microsoft3DViewer",
+        "Microsoft.MicrosoftOfficeHub",
+        "Microsoft.MicrosoftSolitaireCollection",
+        "Microsoft.MixedReality.Portal",
+        "Microsoft.People",
+        "Microsoft.SkypeApp",
+        "Microsoft.windowscommunicationsapps",
+        "Microsoft.WindowsFeedbackHub",
+        "Microsoft.WindowsMaps",
+        "Microsoft.XboxApp",
+        "Microsoft.XboxIdentityProvider",
+        "Microsoft.YourPhone",
+        "Microsoft.ZuneVideo",
+        "RealtekSemiconductorCorp.RealtekAudioControl",
+        "SpotifyAB.SpotifyMusic",
+        "king.com.CandyCrushSaga",
+        "AD2F1837.HPJumpStarts",
+    ];
+    let stuck = [["Microsoft.People", "Deployment failed with HRESULT: 0x80073CFA, Removal failed. Please contact your software vendor."]].map(|s| s.map(str::to_owned)).to_vec();
+    bloat::Pretend { slow: 900, user: names(&user), new: names(&["Microsoft.WindowsStore", "Microsoft.BingWeather", "MicrosoftTeams"]), stuck }.write(pc)?;
+    let file = pc.join("Program Files\\Trial antivirus\\Trial antivirus setup.exe");
+    installer(&file, 12)?;
+    const NAME: &str = "McAfee LiveSafe";
+    register(NAME);
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(format!("{KEY}\\{NAME}"))?;
+    key.set_value("UninstallString", &format!("\"{}\" remove 1 {NAME}", file.display()))
+}
+
 /// Builds the pretend drive and points the app at it.
 pub fn set_up() -> io::Result<()> {
     ON.store(true, Ordering::Relaxed);
@@ -657,7 +705,8 @@ pub fn set_up() -> io::Result<()> {
         env::set_var("PM_INSTALLER_UNINSTALL_KEY", KEY);
         env::set_var("PM_INSTALLER_PC", place().join("this PC"));
     }
-    Ok(())
+    bloated(&pc)?;
+    speed::furnish(&Places::pretend(&pc, &format!("{KEY} PC")))
 }
 
 /// Deletes everything the demo made.

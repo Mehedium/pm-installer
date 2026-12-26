@@ -36,6 +36,7 @@ Windows asks for administrator rights each time, because installers need them. T
 - **Commands** for PowerShell or cmd can be saved and run after the apps. 27 ready-made ones repair Windows, check the PC and more. What they print is shown while they run.
 - **PC specs** on one page, in the same order on every PC: processor, memory, disks, graphics, screen, Windows, serial number, battery and network. Simple shows what matters, Detailed shows everything. Problems such as a missing driver stand out. Copy puts all the details on the clipboard as text.
 - **Drivers.** Save a PC's drivers before you wipe it and put them back after, without internet. The rest comes from Windows Update.
+- **Clean up.** Tick preinstalled apps and trial antivirus programs to remove them, and make a weak PC faster with a few switches that can all be turned back.
 - **Disk and battery health** as a bar with three zones: bad, caution and good. It comes from the wear of an SSD, the bad sectors of a hard disk, and what a battery still holds.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run. To change one yourself, press Open folder on the app's edit page, then Save.
 - **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back.
@@ -131,6 +132,23 @@ Without Wi-Fi and cable, the page says how to get online with an Android phone a
 
 For a backup of your own, download network drivers from their makers and add them under Saved, Add drivers. It takes a zip or an .inf file, but not a setup program. PM Installer comes without any, because the makers don't let others hand them out.
 
+## Clean up
+
+Commands, Clean up has two views. Nothing in them happens by itself or during an install.
+
+**Remove** lists the preinstalled apps and antivirus programs this PC has, with nothing ticked. Preinstalled apps go for the account that's signed in and for new ones. An antivirus opens its own uninstaller, and you follow its window. What can be removed is on a fixed list, so the Store, Windows Defender, drivers and what Windows needs never show up.
+
+**Speed** has a switch for each of these:
+
+- **Fewer effects** turns off Windows' animations and transparency.
+- **Monthly clean-up** has Windows delete temporary files and what has been in the recycle bin for 30 days. It leaves the downloads alone.
+- **Smaller hibernation file** frees a fifth of the memory's size on the disk. Fast startup still works, Hibernate doesn't. It's only offered on PCs without a battery.
+- **Starts with Windows** lists the programs that do, as Task Manager does. Security programs and those for the touchpad, sound and graphics aren't on it.
+
+Turning a switch back brings back what was there before. On a PC with a hard disk or 4 GB of memory the page also says that an SSD or more memory would help most, because no switch comes close to that.
+
+It doesn't clean the registry, and it never turns off services, Windows Update or Windows Defender.
+
 ## Bookmarks
 
 Under Maintenance, Bookmarks, write down the websites every customer should get, with folders if you like, or import a file that a browser exported. After a run they're on the bookmark bar of every browser on the PC: Edge, Chrome, Brave, Opera, Opera GX, Vivaldi and Firefox, whether it was there before or came with the run. They're normal bookmarks that the customer can change or delete.
@@ -164,7 +182,7 @@ Fill in the name, phone, website and logo under Maintenance, Shop details. After
 
 - a shortcut on the desktop for each website you add on the same page. It opens in the customer's usual browser and has the site's own icon, which is kept on the drive so it works offline.
 
-Nothing runs in the background. "Try on this PC" shows what a customer gets. "Remove from this PC" takes all of it away, and also puts back the time zone, the desktop icons and the wallpaper from the next two sections.
+Nothing runs in the background. "Try on this PC" shows what a customer gets. "Remove from this PC" takes all of it away, and also puts back the time zone, the desktop icons and the wallpaper from the next two sections, and the switches under Clean up.
 
 A password at the bottom of that page keeps it and the wallpapers closed until someone types it. It's a light lock against curious hands: it's plain text in `apps.toml` on the drive. If you forget it, delete the line that starts with `password` there.
 

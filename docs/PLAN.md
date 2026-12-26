@@ -219,6 +219,15 @@ What to know:
 
 - **Old InstallShield installers that pretend to work.** On a shop PC with 0.7.0, Photoshop CS and Illustrator 10 were set to install silently, ended after 1.6 seconds with a success code and installed nothing. The run said "Not confirmed". Discussed and built on 2026-12-26: both are older InstallShield setups without an MSI, which need a recorded `setup.iss` to be silent. "In its own window" failed too, because the app still passed the silent switches. Now it never does, and such setups are recognised when they're added and open their own window. Still to be proven with both on a shop PC.
 
+## Next: silent or own window, chosen by itself
+
+The app already chooses by the type of installer when one is added. The user asked for more on 2026-12-26 and saved these for next time. 1 and 2 were recommended, 3 and 4 only improve the first guess.
+
+1. **Learn from the result.** When a silent install fails, or ends as "Not confirmed" with nothing new in Windows' list, its row gets a "Use own window" button. It changes the setting and runs that app again. Never by itself, since some small apps install fine without ever being on that list.
+2. **Go by the license number.** Turning on License number for an app that installs silently switches it to its own window. It can be switched back, for a number that's in the silent switches.
+3. **Recognise more types**, such as Advanced Installer and Wise.
+4. **Look it up in winget's catalog**, which lists silent switches for many apps. It needs the internet when an app is added, and won't know very old ones.
+
 ## To try in the demo after the last phase
 
 Phase 4:

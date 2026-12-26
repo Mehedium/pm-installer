@@ -517,9 +517,10 @@ fn called(part: &str) -> String {
         "args" | "silent" => "switches",
         "from_drive" => "where it runs from",
         "pin" => "taskbar pin",
-        "license" => "license number",
+        "license" | "license_blocks" => "license number",
         "link" => "download link",
         "script" | "sha256" => "text",
+        "runs" => "what runs it",
         "paused" => "on or off",
         other => return other.replace('_', " "),
     }
@@ -1061,6 +1062,7 @@ fn name((list, id): &Key, value: &Value) -> Option<String> {
         (SETTINGS, "no_auto_update") => "Look for updates".to_owned(),
         (SETTINGS, "no_time_zone") => "Time zone and clock".to_owned(),
         (SETTINGS, "no_desktop_icons") => "Icons on the desktop".to_owned(),
+        (SETTINGS, "ready_made") => "Ready-made commands".to_owned(),
         (SETTINGS, "wallpapers") => "Wallpapers on or off".to_owned(),
         (SETTINGS, other) => capital(&other.replace('_', " ")),
         (other, "") => capital(&other.replace('_', " ")),
@@ -1256,7 +1258,7 @@ mod tests {
     }
 
     fn command(id: &str, script: &str) -> Command {
-        Command { id: id.into(), name: capital(id), script: script.into(), presets: vec![], sha256: files::hash_text(script), usual: 0 }
+        Command { id: id.into(), name: capital(id), script: script.into(), sha256: files::hash_text(script), ..Command::default() }
     }
 
     const HEAD: &str = "Date,Name";

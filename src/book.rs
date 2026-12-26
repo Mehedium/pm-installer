@@ -52,6 +52,9 @@ pub struct Settings {
     /// So do the icons on the desktop.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_desktop_icons: bool,
+    /// The ready-made commands were put on the list. Those that were deleted since stay away.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ready_made: bool,
     /// Every PC gets one of the wallpapers.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wallpapers: bool,
@@ -90,6 +93,9 @@ pub struct App {
     /// The number its installer or the app itself asks for, to copy during an install.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub license: String,
+    /// It's copied one block at a time, for installers with a field for each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub license_blocks: bool,
     /// The name Windows lists it under once installed.
     #[serde(default)]
     pub listed_as: String,
@@ -159,10 +165,30 @@ impl App {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// What a command is run by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runs {
+    #[default]
+    PowerShell,
+    /// Starts much faster, but knows less.
+    Cmd,
+    /// PM Installer puts the clock right itself, and there's no script.
+    Clock,
+}
+
+impl Runs {
+    fn usual(&self) -> bool {
+        *self == Runs::PowerShell
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Command {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Runs::usual")]
+    pub runs: Runs,
     pub script: String,
     #[serde(default)]
     pub presets: Vec<String>,
@@ -329,7 +355,7 @@ mod tests {
     fn sample() -> Book {
         let script = "Write-Output 'hi'\nexit 3\n".to_owned();
         Book {
-            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true, drive_speed: 31, scan: true, no_bookmarks: true, password: "a \"b\"".into(), no_time_zone: true, no_desktop_icons: true, wallpapers: true },
+            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true, drive_speed: 31, scan: true, ready_made: true, no_bookmarks: true, password: "a \"b\"".into(), no_time_zone: true, no_desktop_icons: true, wallpapers: true },
             shop: Shop { name: "The \"shop\"".into(), phone: "01700-000000".into(), ..Shop::default() },
             apps: vec![App {
                 id: "7-zip".into(),
@@ -343,11 +369,12 @@ mod tests {
                 listed_as: "7-Zip 24.08 (x64)".into(),
                 pin: true,
                 license: "AB12-\"C\"-34".into(),
+                license_blocks: true,
                 usual: 7,
                 files: vec![files::Record { path: "7z.exe".into(), size: 5, sha256: "00".into() }],
                 ..App::default()
             }],
-            commands: vec![Command { id: "x".into(), name: "X".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 }],
+            commands: vec![Command { id: "x".into(), name: "X".into(), sha256: files::hash_text(&script), script, runs: Runs::Cmd, ..Command::default() }],
             bookmarks: vec![Bookmark { name: "Banks & \"more\"".into(), address: "https://example.com/?a=1&b=2".into(), folder: "Money/Banks".into() }],
             websites: vec![Website { id: "shop".into(), name: "The \"shop\"".into(), address: "https://example.com/?a=1".into() }],
             wallpapers: vec![Wallpaper { id: "hills".into(), name: "Hills".into(), desktop: "desktop.jpg".into(), lock: String::new(), files: vec![files::Record { path: "desktop.jpg".into(), size: 7, sha256: "02".into() }] }],

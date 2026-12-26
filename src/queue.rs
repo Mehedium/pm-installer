@@ -2,11 +2,12 @@
 //! whatever else the PC gets.
 
 use crate::{
-    book::{App, Command, Folders},
+    book::{App, Command, Folders, Runs},
     eta, files,
     installer::{self, Kind, Verdict},
     pc::Pc,
-    portable, shell,
+    portable, setup,
+    shell::{self, News as Shown},
     shop::Places,
     startmenu,
     stats::{self, Facts},
@@ -80,7 +81,7 @@ pub struct Item {
     pub job: Job,
     pub state: State,
     pub stop: Arc<AtomicBool>,
-    /// What a command printed.
+    /// What a command printed, or its last lines while it runs.
     pub output: String,
     /// Why it failed, or why its success can't be confirmed.
     pub trouble: Option<Trouble>,
@@ -130,6 +131,10 @@ pub struct Run {
     pub started: Option<Instant>,
     /// How long all of it took, once it's over.
     pub took: Duration,
+    /// How long commands had a window of their own open, and since when one has it now. How long
+    /// that takes is up to whoever sits in front of it, so it counts as nobody's time.
+    pub away: Duration,
+    pub away_since: Option<Instant>,
     /// Bytes a second, as measured in this run, or the last one until then.
     pub copy_speed: f32,
     /// Bytes read from the drive so far, and the seconds that took.
@@ -143,6 +148,12 @@ pub struct Run {
 impl Run {
     pub fn good(&self) -> usize {
         self.items.iter().filter(|i| matches!(i.state, State::Done { sure: true, .. })).count()
+    }
+
+    /// How long it has been going on.
+    pub fn so_far(&self) -> Duration {
+        let away = self.away + self.away_since.map_or(Duration::ZERO, |s| s.elapsed());
+        self.started.map_or(Duration::ZERO, |s| s.elapsed()).saturating_sub(away)
     }
 
     /// Enough was read from the drive to know its speed.
@@ -168,6 +179,10 @@ pub struct Setup {
     pub copy_speed: f32,
     pub places: Places,
     pub extras: Extras,
+    /// The clock's command sets the time zone too.
+    pub dhaka: bool,
+    /// A PowerShell that's waiting already, for the first command that can use it.
+    pub ready: Arc<Mutex<Option<shell::Ready>>>,
 }
 
 impl Queue {
@@ -333,6 +348,7 @@ impl Shared {
         for (index, command) in commands {
             self.run_command(index, command);
         }
+        drop(self.setup.ready.lock().unwrap().take());
 
         let installed = self.installed();
         // Pins need a shortcut too, so this comes before them.
@@ -352,7 +368,7 @@ impl Shared {
         log.0.extend(run.steps.iter().flat_map(Step::log));
         run.log = log.save(&self.folders, &format!("{pc} {date} {time}.txt"));
         run.log_elsewhere = run.log.as_ref().and_then(|file| file.parent()).filter(|dir| *dir != self.folders.logs()).map(Path::to_owned);
-        run.took = run.started.map_or(Duration::ZERO, |s| s.elapsed());
+        run.took = run.so_far();
         let rows = stats::rows(&run, &self.setup.pc, &format!("{date} {}", time.replace('-', ":")));
         if !rows.is_empty() && stats::add(&self.folders, &rows).is_err() {
             run.unsaved = rows;
@@ -796,22 +812,60 @@ impl Shared {
         }
         let stop = self.run.lock().unwrap().items[index].stop.clone();
         let Some(started) = self.begin(index) else { return };
-        match shell::run(&command.script, &self.folders.work, &stop) {
-            Err(e) => self.fail(index, Trouble::io("PowerShell didn't start", &e).path("Working folder", &self.folders.work)),
+        if command.runs == Runs::Clock {
+            return match setup::sync(&self.setup.places, self.setup.dhaka) {
+                Ok(said) => {
+                    self.run.lock().unwrap().items[index].output = said;
+                    self.learn(index, |f| f.ran = started.elapsed());
+                    self.set(index, State::Done { took: started.elapsed(), sure: true, restart: false });
+                }
+                Err(trouble) => self.fail(index, trouble),
+            };
+        }
+        let cmd = command.runs == Runs::Cmd;
+        let ready = if cmd { None } else { self.setup.ready.lock().unwrap().take() };
+        let ahead = ready.is_some();
+        let mut tell = |news| {
+            let run = &mut self.run.lock().unwrap();
+            match news {
+                Shown::Printed(text) => run.items[index].output = text,
+                Shown::Opened(after) => {
+                    run.items[index].facts.opened = Some(after);
+                    run.away_since = Some(Instant::now());
+                }
+            }
+            (self.wake)();
+        };
+        let result = shell::command(&command.script, cmd, ready, &self.folders.work, &stop, &mut tell);
+        // Only what came before its window counts, wherever a time is shown or kept.
+        let took = {
+            let run = &mut self.run.lock().unwrap();
+            let away = run.away_since.take().map_or(Duration::ZERO, |s| s.elapsed());
+            run.away += away;
+            run.items[index].facts.opened.unwrap_or_else(|| started.elapsed())
+        };
+        match result {
+            Err(e) => self.fail(index, Trouble::io(if cmd { "cmd didn't start" } else { "PowerShell didn't start" }, &e).path("Working folder", &self.folders.work)),
             Ok(out) => {
                 self.run.lock().unwrap().items[index].output = out.text.clone();
-                self.learn(index, |f| (f.ran, f.code) = (started.elapsed(), Some(out.code)));
+                self.learn(index, |f| (f.ran, f.code, f.start, f.ahead) = (took, Some(out.code), out.start, ahead));
+                let time = |t: Trouble| if out.opened.is_some() { t } else { t.fact("Ran for", clock(took)) };
                 if out.stopped {
-                    self.fail(index, Trouble::new("Cancelled", "You cancelled it while it was running.", "Run it again if it still has to be done. Whatever it changed before that stays changed.").fact("Ran for", clock(started.elapsed())));
-                } else if out.code == 0 {
-                    self.set(index, State::Done { took: started.elapsed(), sure: true, restart: false });
+                    self.fail(index, time(Trouble::new("Cancelled", "You cancelled it while it was running.", "Run it again if it still has to be done. Whatever it changed before that stays changed.")));
+                } else if out.code == 0 || out.code == RESTART {
+                    let restart = out.code == RESTART;
+                    self.run.lock().unwrap().restart |= restart;
+                    self.set(index, State::Done { took, sure: true, restart });
                 } else {
-                    self.fail(index, command_failed(out.code, &out.text).fact("Ran for", clock(started.elapsed())));
+                    self.fail(index, time(command_failed(out.code, &out.text, cmd)));
                 }
             }
         }
     }
 }
+
+/// Windows' own code for "done, and the PC has to restart".
+const RESTART: u32 = 3010;
 
 fn altered(from: &Path, record: &files::Record, hash: &str, size: u64) -> Trouble {
     Trouble { what: format!("{} {}", record.path, tasks::ALTERED), ..tasks::changed(from, record, hash, size) }
@@ -821,19 +875,22 @@ fn stopped_halfway() -> Trouble {
     Trouble::new("Cancelled", "You cancelled it while it was installing.", "Try again to finish it. Parts of the app may be left on this PC until then.")
 }
 
-fn command_failed(code: u32, output: &str) -> Trouble {
-    let message = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+fn command_failed(code: u32, output: &str, cmd: bool) -> Trouble {
+    let shell = if cmd { "cmd" } else { "PowerShell" };
+    // PowerShell puts the reason first, and most tools for cmd start with their own name.
+    let mut said = output.lines().map(str::trim).filter(|l| !l.is_empty());
+    let message = if cmd { said.next_back() } else { said.next() }.unwrap_or_default();
     let has = |part: &str| output.to_lowercase().contains(part);
     let (why, fix) = if message.is_empty() {
-        ("It gave no message, only an exit code.".to_owned(), "Edit the command and run its lines one by one in PowerShell to see which one fails.")
+        ("It gave no message, only an exit code.".to_owned(), format!("Edit the command and run its lines one by one in {shell} to see which one fails."))
     } else if has("is not recognized") {
-        (format!("PowerShell doesn't know one of the words in it: {message}"), "Check the spelling. The tool may not be installed on this PC.")
+        (format!("{shell} doesn't know one of the words in it: {message}"), "Check the spelling. The tool may not be installed on this PC.".into())
     } else if has("cannot find path") || has("could not find") || has("does not exist") {
-        (format!("Something it needs isn't there: {message}"), "Check the path or name in the command. It may differ on this PC.")
+        (format!("Something it needs isn't there: {message}"), "Check the path or name in the command. It may differ on this PC.".into())
     } else if has("access") && has("denied") || has("unauthorized") {
-        (format!("Windows denied access: {message}"), "The file or setting may be protected, or in use by another program.")
+        (format!("Windows denied access: {message}"), "The file or setting may be protected, or in use by another program.".into())
     } else {
-        (message.to_owned(), "Find the line that failed in the output, then edit the command.")
+        (message.to_owned(), "Find the line that failed in the output, then edit the command.".into())
     };
     Trouble::new("The command failed", why, fix).fact("Exit code", code as i32)
 }
@@ -869,12 +926,22 @@ impl Log {
         let result = match &item.state {
             State::Done { took, sure, restart } => {
                 let word = if *sure { "ok" } else { "NOT CONFIRMED" };
-                format!("{word}, {}{}", clock(*took), if *restart { ", needs a restart" } else { "" })
+                let time = if item.facts.opened.is_some() { String::new() } else { format!(", {}", clock(*took)) };
+                format!("{word}{time}{}", if *restart { ", needs a restart" } else { "" })
             }
             State::Failed => "FAILED".into(),
             _ => "cancelled before it started".into(),
         };
         self.0.push(format!("{}: {result}", item.job.name()));
+        // Tells what a slow one was waiting for.
+        if let Some(opened) = item.facts.opened {
+            let start = match (item.facts.ahead, item.facts.start) {
+                (true, _) => ". PowerShell was ready".to_owned(),
+                (false, Some(start)) => format!(". PowerShell needed {} of that to start", seconds(start)),
+                _ => String::new(),
+            };
+            self.0.push(format!("    Its window opened after {}{start}", seconds(opened)));
+        }
         self.0.extend(item.trouble.iter().flat_map(|t| t.text().lines().map(|l| format!("    {l}")).collect::<Vec<_>>()));
         self.0.extend(item.output.lines().map(|l| format!("    {l}")));
     }
@@ -885,6 +952,11 @@ impl Log {
         let put = |dir: PathBuf| fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(name), &text)).map(|()| dir.join(name));
         put(folders.logs()).or_else(|_| put(folders.logs_here())).ok()
     }
+}
+
+/// `6.2 s`, or like [`clock`] from a minute on.
+pub fn seconds(t: Duration) -> String {
+    if t.as_secs() < 60 { format!("{:.1} s", t.as_secs_f32()) } else { clock(t) }
 }
 
 /// `0:07`, `12:40` or `1:02:03`.
@@ -916,7 +988,7 @@ pub mod tests {
             let record = files::Record { path: "setup.bat".into(), size: text.len() as u64, sha256: files::hash_text(&text) };
             App { id, name: name.into(), file: "setup.bat".into(), kind, silent: true, listed_as: listed_as.into(), files: vec![record], ..App::default() }
         };
-        let command = |name: &str, script: &str| Command { id: name.into(), name: name.into(), script: script.into(), presets: vec![], sha256: files::hash_text(script), usual: 0 };
+        let command = |name: &str, script: &str| Command { id: name.into(), name: name.into(), script: script.into(), sha256: files::hash_text(script), ..Command::default() };
 
         let tampered = app("Tampered", Kind::Nsis, "exit 0".into(), "");
         fs::write(folders.app("tampered").join("setup.bat"), "@echo off\r\nexit 1").unwrap();
@@ -1073,7 +1145,7 @@ pub mod tests {
             order: vec!["carried".into(), "zipped".into()],
             ..Extras::default()
         };
-        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, places, extras }
+        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, places, extras, dhaka: true, ready: Arc::default() }
     }
 
     pub fn pretend_pc(root: &Path, key: &str) -> Places {
@@ -1083,10 +1155,47 @@ pub mod tests {
     #[test]
     fn apps_with_a_window_come_last() {
         let app = |name: &str, silent: bool, portable: bool| Job::App(App { name: name.into(), silent, portable, ..App::default() });
-        let command = Job::Command(Command { id: "c".into(), name: "Command".into(), script: String::new(), presets: vec![], sha256: String::new(), usual: 0 });
+        let command = Job::Command(Command { id: "c".into(), name: "Command".into(), script: String::new(), sha256: String::new(), ..Command::default() });
         let mut jobs = vec![app("Window 1", false, false), app("Silent 1", true, false), command, app("Window 2", false, false), app("Portable", false, true), app("Silent 2", true, false)];
         jobs.sort_by_key(Job::turn);
         assert_eq!(jobs.iter().map(Job::name).collect::<Vec<_>>(), ["Silent 1", "Portable", "Silent 2", "Window 1", "Window 2", "Command"]);
+    }
+
+    #[test]
+    fn commands_run_by_what_they_are_for() {
+        let key = format!("Software\\PM Installer Test commands-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("pm installer commands-{}", std::process::id()));
+        let _clean = Clean(root.clone(), key.clone());
+        let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
+        let command = |name: &str, runs: Runs, script: &str| {
+            let mut c = Command { id: name.into(), name: name.into(), runs, script: script.into(), ..Command::default() };
+            c.sha256 = files::hash_text(script);
+            Job::Command(c)
+        };
+        let jobs = vec![
+            command("cmd", Runs::Cmd, "echo %0| find \"command.cmd\" >nul && echo from cmd"),
+            command("restart", Runs::Cmd, "exit /b 3010"),
+            command("broken", Runs::Cmd, "echo first\r\necho the disk is gone\r\nexit /b 7"),
+            command("powershell", Runs::PowerShell, "Write-Output \"from $($PSVersionTable.PSVersion.Major)\""),
+            command("another", Runs::PowerShell, "Write-Output again"),
+        ];
+        let setup = setup(&folders, pretend_pc(&root, &key));
+        *setup.ready.lock().unwrap() = Some(shell::Ready::new(&folders.work).unwrap());
+        let ready = setup.ready.clone();
+        let queue = Queue::start(jobs, folders.clone(), setup, || {});
+        let started = Instant::now();
+        while !queue.run.lock().unwrap().over {
+            assert!(started.elapsed() < Duration::from_secs(60), "never finished");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let run = queue.run.lock().unwrap();
+        let said: Vec<_> = run.items.iter().map(|i| i.output.trim()).collect();
+        assert_eq!(said, ["from cmd", "", "first\nthe disk is gone", "from 5", "again"]);
+        assert!(run.restart && matches!(run.items[1].state, State::Done { restart: true, .. }));
+        assert!(run.items[2].state == State::Failed && run.items[2].trouble.as_ref().unwrap().why.contains("the disk is gone"), "{:?}", run.items[2].trouble);
+        // The one that was ready goes to the first that can use it, and only to that one.
+        assert_eq!(run.items.iter().map(|i| i.facts.ahead).collect::<Vec<_>>(), [false, false, false, true, false]);
+        assert!(ready.lock().unwrap().is_none() && run.away == Duration::ZERO && run.items.iter().all(|i| i.facts.opened.is_none()));
     }
 
     #[test]
@@ -1097,7 +1206,7 @@ pub mod tests {
         let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
         let script = "exit 0".to_owned();
         let missing = App { id: "missing".into(), name: "Missing".into(), file: "setup.exe".into(), kind: Kind::Nsis, silent: true, files: vec![files::Record { path: "setup.exe".into(), size: 1, sha256: String::new() }], ..App::default() };
-        let command = Command { id: "good".into(), name: "Good".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 };
+        let command = Command { id: "good".into(), name: "Good".into(), sha256: files::hash_text(&script), script, ..Command::default() };
         let queue = Queue::start(vec![Job::App(missing), Job::Command(command)], folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
         let started = Instant::now();
         while !queue.run.lock().unwrap().over {
@@ -1111,7 +1220,7 @@ pub mod tests {
 
         // Commands alone never leave anything, cancelled or not.
         let script = "Start-Sleep 60".to_owned();
-        let slow = Command { id: "slow".into(), name: "Slow".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 };
+        let slow = Command { id: "slow".into(), name: "Slow".into(), sha256: files::hash_text(&script), script, ..Command::default() };
         let queue = Queue::start(vec![Job::Command(slow)], folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
         queue.cancel_all();
         while !queue.run.lock().unwrap().over {

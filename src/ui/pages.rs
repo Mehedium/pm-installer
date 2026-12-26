@@ -3,13 +3,15 @@
 use super::{
     App, Area, Ask, Check, Dialog, EditApp, EditCommand, MARGIN, PICKED, Update, View, key,
     kit::{self, ACCENT, DANGER, DIM, FAINT, Look, TEXT, body, line, mono, semi},
+    license::{self, Taken, in_blocks},
     links::{named, progress_row, two_lines, words},
 };
 use crate::{
-    book, eta,
+    book::{self, Runs},
+    eta,
     files::{hash_text, size_text},
     installer, logs,
-    queue::{Item, Job, State, clock},
+    queue::{Item, Job, State, clock, seconds},
     source::{self, Step},
     specs::{self, Block, Glyph, Row},
     stats,
@@ -296,15 +298,19 @@ impl App {
         let (one, two, all) = ((l, l + half), (r - half, r), (l, r));
         let zipped = edit.app.zipped();
         let program = edit.app.inside.to_lowercase().ends_with(".exe");
-        // What there is to set, in two columns.
+        // What there is to set, in two columns. The switch for the blocks of a license number is
+        // beside it, and the number stays where it is when that comes and goes.
+        let before = program as usize + 1 + edit.zip(&self.folders).is_none() as usize + (edit.app.silent && !edit.app.portable) as usize;
         let mut asked = Vec::new();
         for (ask, wanted) in [
             (Set::Type, program),
             (Set::Installs, !edit.app.portable),
             (Set::From, edit.zip(&self.folders).is_none()),
             (Set::Switches, edit.app.silent && !edit.app.portable),
-            (Set::Pin, true),
+            (Set::Pin, before % 2 == 1),
             (Set::License, true),
+            (Set::Blocks, edit.licensed),
+            (Set::Pin, before % 2 == 0),
             (Set::Presets, true),
         ] {
             if wanted {
@@ -451,7 +457,6 @@ impl App {
                                 kit::field(ui, Rect::from_min_max(field.min, field.max - vec2(60.0, 0.0)), "license", &mut app.license, "", mono(14.0));
                                 let number = app.license.trim();
                                 if !number.is_empty() && kit::link(ui, pos2(at.1 + 8.0, y + 8.0), Id::unique("copy-license"), "Copy", 1.0).0.clicked() {
-                                    ui.ctx().copy_text(number.to_owned());
                                     copied = true;
                                 }
                             } else {
@@ -459,6 +464,14 @@ impl App {
                             }
                             if kit::switch(ui, field.right_center(), LICENSE, edit.licensed).clicked() {
                                 edit.licensed ^= true;
+                            }
+                        }
+                        Set::Blocks => {
+                            const BLOCKS: &str = "Copy in blocks";
+                            let field = below(at, y);
+                            line(ui, field.left_center(), Align2::LEFT_CENTER, BLOCKS, body(15.0), TEXT, field.width() - 60.0);
+                            if kit::switch(ui, field.right_center(), BLOCKS, app.license_blocks).clicked() {
+                                app.license_blocks ^= true;
                             }
                         }
                         Set::Presets => {
@@ -470,7 +483,8 @@ impl App {
             });
         });
         if copied {
-            self.say("Copied");
+            let app = self.edit_app.as_ref().unwrap().app.clone();
+            self.copy_license(&app, None);
         }
         if change {
             return self.turn(View::Inside);
@@ -543,6 +557,7 @@ impl App {
         app.args = app.args.trim().to_owned();
         app.listed_as = app.listed_as.trim().to_owned();
         app.license = if edit.licensed { app.license.trim().to_owned() } else { String::new() };
+        app.license_blocks &= !app.license.is_empty();
         let typed = edit.preset.trim();
         if !typed.is_empty() && !app.presets.iter().any(|p| p == typed) {
             app.presets.push(typed.to_owned());
@@ -661,8 +676,12 @@ impl App {
                 let mid = rect.center().y;
                 kit::checkbox(ui, id, pos2(rect.right() - PAD - 10.0, mid), self.ticked.contains(&tick));
                 let (go, edge) = kit::link(ui, pos2(rect.right() - PAD - 26.0, mid), id.with("run"), "Run", 1.0);
-                let (edit, edge) = kit::link(ui, pos2(edge, mid), id.with("edit"), "Edit", if hovered(ui, rect) { 1.0 } else { 0.0 });
-                named(ui, pos2(rect.left() + PAD, mid), edge - rect.left() - PAD - 4.0, &command.name, false);
+                let over = hovered(ui, rect);
+                let (edit, before) = kit::link(ui, pos2(edge, mid), id.with("edit"), "Edit", if over { 1.0 } else { 0.0 });
+                // The name always leaves room for Edit, so it doesn't change under the mouse.
+                let (x, about) = (rect.left() + PAD, self.about_command(command));
+                let y = named(ui, pos2(x, mid), before - x - 4.0, &command.name, !about.is_empty());
+                line(ui, pos2(x, y), Align2::LEFT_CENTER, about, body(13.0), DIM, if over { before } else { edge } - x - 4.0);
                 if edit.clicked() {
                     open = Some(command.clone());
                 } else if go.clicked() {
@@ -685,8 +704,7 @@ impl App {
             return self.install(vec![Job::Command(command)]);
         }
         if self.list_buttons(ui, area, "Add command", self.book.commands.is_empty() && self.ticked.is_empty()) {
-            let command = book::Command { id: String::new(), name: String::new(), script: String::new(), presets: Vec::new(), sha256: String::new(), usual: 0 };
-            self.open_command(command, true);
+            self.open_more_commands();
         }
     }
 
@@ -716,10 +734,18 @@ impl App {
         kit::label(ui, pos2(r - half, TOP), "Presets");
         preset_picker(ui, r - half, r, TOP + 22.0, &presets, &mut edit.command.presets, &mut edit.preset);
         let y = TOP + BLOCK + extra_lines(ui, r - half, r, &presets);
-        kit::label(ui, pos2(l, y), "PowerShell");
-        kit::text_box(ui, Rect::from_min_max(pos2(l, y + 22.0), pos2(r, area.foot - 20.0)), "script", &mut edit.command.script, true);
+        // The clock's has nothing to write.
+        let written = edit.command.runs != Runs::Clock;
+        if written {
+            const WITH: [Runs; 2] = [Runs::PowerShell, Runs::Cmd];
+            let with = Rect::from_min_size(pos2(l, y), vec2(180.0, kit::SMALL_H));
+            if let Some(i) = kit::choice(ui, with, "runs", &["PowerShell", "cmd"], WITH.iter().position(|w| *w == edit.command.runs).unwrap_or_default()) {
+                edit.command.runs = WITH[i];
+            }
+            kit::text_box(ui, Rect::from_min_max(pos2(l, y + kit::SMALL_H + 10.0), pos2(r, area.foot - 20.0)), "script", &mut edit.command.script, true);
+        }
 
-        let ready = changed && !edit.command.name.trim().is_empty() && !edit.command.script.trim().is_empty();
+        let ready = changed && !edit.command.name.trim().is_empty() && !(written && edit.command.script.trim().is_empty());
         let (cancel, save) = (("Cancel", Look::Glass, true), ("Save", Look::Primary, ready));
         let id = edit.command.id.clone();
         let [delete, back, keep] = if edit.new {
@@ -1079,7 +1105,8 @@ impl App {
         let run = queue.run.lock().unwrap();
         let (good, items, over, restart) = (run.good(), run.items.clone(), run.over, run.restart);
         let (steps, again) = (run.steps.clone(), run.again);
-        let took = if over { run.took } else { run.started.map_or(Duration::ZERO, |s| s.elapsed()) };
+        let took = if over { run.took } else { run.so_far() };
+        let known = eta::known(&run);
         let left = if over { 0.0 } else { eta::left(&run, self.pc.limit(), slowness) };
         let (drive_free, elsewhere) = (run.drive_free, run.log_elsewhere.clone());
         drop(run);
@@ -1107,12 +1134,18 @@ impl App {
         let finishing = !over && items.iter().all(|i| i.state.over());
         let cancelling = !over && !finishing && items.iter().all(|i| i.state.over() || i.cancelling());
         let mut under = Vec::new();
-        // The row of a single item shows its time already.
-        if finishing || !matches!(&items[..], [Item { state: State::Running(_) | State::Done { sure: true, .. }, .. }]) {
+        // The row of a single item shows its time already, or its details do.
+        let timed = match &items[..] {
+            [Item { state: State::Running(_) | State::Done { sure: true, .. }, .. }] => true,
+            [one] => one.trouble.as_ref().is_some_and(|t| t.detail.contains("Ran for")),
+            _ => false,
+        };
+        if finishing || !timed {
             under.push(match (over, cancelling) {
                 (true, _) => format!("Took {}", clock(took)),
                 (_, true) => format!("{} so far, cancelling", clock(took)),
                 _ if finishing => format!("{} so far, almost done", clock(took)),
+                _ if !known => format!("{} so far", clock(took)),
                 _ => format!("{} so far, {} left", clock(took), eta::text(left)),
             });
         }
@@ -1136,7 +1169,7 @@ impl App {
 
         let opened = self.opened;
         let (mut cancel, mut retry) = (None, None);
-        let mut copied = false;
+        let (mut copied, mut license) = (false, None);
         // In the end, whatever needs attention comes first.
         let mut order: Vec<usize> = (0..items.len()).chain((items.len()..).zip(&steps).filter(|(_, s)| s.shown()).map(|(i, _)| i)).collect();
         if over {
@@ -1145,7 +1178,7 @@ impl App {
         // A long list keeps the install that's going on in view. It only moves when the next one
         // starts, and not while someone reads an error.
         let going = |s: fn(&State) -> bool| items.iter().position(|i| s(&i.state));
-        let ended = over && !self.followed.is_some_and(|(was_over, _)| was_over);
+        let ended = over && !self.followed.is_some_and(|(was_over, ..)| was_over);
         let target = match self.opened_row {
             Some(row) => Some(row),
             // The end starts at the top, where what needs attention is.
@@ -1153,17 +1186,24 @@ impl App {
             None if over => None,
             None => going(|s| matches!(s, State::Running(_) | State::Waiting)).or_else(|| going(|s| matches!(s, State::Copying(_)))).or_else(|| steps.iter().position(|s| s.how == How::Working && s.shown()).map(|i| items.len() + i)),
         };
-        let follow = target.filter(|t| self.followed != Some((over, *t)));
+        let prints = target.and_then(|t| items.get(t)).is_some_and(printing);
+        let follow = target.filter(|t| self.followed != Some((over, *t, prints)));
         let reading = self.opened_row.is_some();
+        // A lone command has the page to itself, and so has what it prints.
+        let most = if items.len() == 1 && !only_apps { (area.foot - 12.0 - TOP - 60.0 - 26.0 - PAD - GAP).max(120.0) } else { BOX };
         scroll(ui, area, "run", TOP, area.foot - 12.0, |ui| {
             for (place, i) in order.into_iter().enumerate() {
-                let entry = items.get(i).map_or_else(|| Entry::step(&steps[i - items.len()], over && !again), |item| Entry::item(item, slowness));
+                let mut entry = items.get(i).map_or_else(|| Entry::step(&steps[i - items.len()], over && !again), |item| Entry::item(item, slowness));
+                if let Some(Job::App(app)) = items.get(i).map(|item| &item.job).filter(|_| !entry.license.is_empty()) {
+                    entry.blocks = in_blocks(app).then(|| self.taken.get(&app.license).cloned().unwrap_or_default());
+                }
                 let space = ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, place);
-                    match run_row(ui, area, i, entry, drop, &self.icons, &mut self.opened_row) {
+                    match run_row(ui, area, i, entry, drop, most, &self.icons, &mut self.opened_row) {
                         Some(Wish::Cancel) => cancel = Some(i),
                         Some(Wish::Again) => retry = Some(i - items.len()),
                         Some(Wish::Copied) => copied = true,
+                        Some(Wish::License(block)) => license = Some((i, block)),
                         None => {}
                     }
                 });
@@ -1173,10 +1213,13 @@ impl App {
             }
         });
         if let Some(row) = follow {
-            self.followed = Some((over, row));
+            self.followed = Some((over, row, prints));
         }
         if copied {
             self.say("Copied");
+        }
+        if let Some((Item { job: Job::App(app), .. }, block)) = license.map(|(i, block)| (&items[i], block)) {
+            self.copy_license(app, block);
         }
         if back {
             // It carries on without this page, which is only done with once the run is.
@@ -1252,6 +1295,7 @@ enum Set {
     Switches,
     Pin,
     License,
+    Blocks,
     Presets,
 }
 
@@ -1386,6 +1430,8 @@ enum Wish {
     Cancel,
     Again,
     Copied,
+    /// Its license number, or the block of it that was clicked.
+    License(Option<usize>),
 }
 
 #[derive(PartialEq)]
@@ -1405,8 +1451,12 @@ struct Entry<'a> {
     quiet: bool,
     trouble: Option<&'a Trouble>,
     output: &'a str,
+    /// More of it may come any moment, so it's shown all the time.
+    live: bool,
     /// To copy into its window, or into the app once it's installed.
     license: &'a str,
+    /// How far that is, if it's copied in blocks.
+    blocks: Option<Taken>,
     mark: Mark,
     /// It's at work, and how far if that's known.
     busy: Option<Option<f32>>,
@@ -1423,6 +1473,14 @@ enum Picture<'a> {
     Step(Glyph),
 }
 
+/// The most of a command's output or an error's details that's shown at once.
+const BOX: f32 = 230.0;
+
+/// A command that's running and has something to show.
+fn printing(item: &Item) -> bool {
+    matches!(item.state, State::Running(_)) && !item.output.is_empty()
+}
+
 /// How a running item is doing against the time it usually takes.
 fn progress(item: &Item, since: Instant, slowness: f32) -> String {
     let (so_far, usual) = (since.elapsed(), eta::usual(&item.job, slowness));
@@ -1430,7 +1488,8 @@ fn progress(item: &Item, since: Instant, slowness: f32) -> String {
     let known = match &item.job {
         Job::App(a) if !a.quiet() => return clock(so_far),
         Job::App(a) => a.usual > 0,
-        Job::Command(c) => c.usual > 0,
+        Job::Command(c) if c.usual == 0 => return clock(so_far),
+        Job::Command(_) => true,
     };
     let late = so_far.as_secs_f32() > usual * 1.5 + 5.0;
     match (late, known) {
@@ -1453,6 +1512,7 @@ impl<'a> Entry<'a> {
             State::Copying(p) if from_drive => format!("Checking, {:.0}%", p * 100.0),
             State::Copying(p) => format!("Copying to this PC, {:.0}%", p * 100.0),
             State::Waiting => "Windows is busy with another install. Trying again every 10 seconds".into(),
+            State::Running(_) | State::Done { sure: true, .. } if item.facts.opened.is_some() => format!("Its window opened after {}", seconds(item.facts.opened.unwrap_or_default())),
             State::Running(since) => progress(item, *since, slowness),
             State::Done { sure: false, .. } | State::Failed => trouble.map(|t| t.what.clone()).unwrap_or_default(),
             State::Done { took, .. } => format!("Took {}", clock(*took)),
@@ -1469,10 +1529,12 @@ impl<'a> Entry<'a> {
             quiet,
             trouble,
             output: &item.output,
+            live: printing(item),
             license: match &item.job {
                 Job::App(a) if item.state != State::Skipped => &a.license,
                 _ => "",
             },
+            blocks: None,
             mark: match item.state {
                 State::Done { sure: true, .. } => Mark::Tick,
                 State::Done { .. } | State::Skipped => Mark::Dash,
@@ -1508,7 +1570,9 @@ impl<'a> Entry<'a> {
             quiet,
             trouble: step.trouble.as_ref().filter(|_| step.over()),
             output: "",
+            live: false,
             license: "",
+            blocks: None,
             mark: match step.how {
                 How::Waiting | How::Working => Mark::None,
                 How::Done => Mark::Tick,
@@ -1533,9 +1597,10 @@ impl<'a> Entry<'a> {
     }
 }
 
-fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
+#[allow(clippy::too_many_arguments)]
+fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, most: f32, icons: &HashMap<String, Option<TextureHandle>>, opened: &mut Option<usize>) -> Option<Wish> {
     let mut wish = None;
-    let Entry { name, trouble, output, license, .. } = entry;
+    let Entry { name, trouble, output, license, live, .. } = entry;
     // Everything known about it, from the reason to what a command printed.
     let mut detail = trouble.map(|t| t.detail.clone()).unwrap_or_default();
     if !output.is_empty() {
@@ -1543,7 +1608,7 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons
     }
     let fix = trouble.map_or("", |t| t.fix.as_str());
     let more_to_say = !detail.is_empty() || !fix.is_empty();
-    let open = *opened == Some(index) && more_to_say;
+    let open = (*opened == Some(index) || live) && more_to_say;
 
     let (l, r) = (area.left + PAD, area.right - PAD);
     let x = l + 46.0;
@@ -1555,13 +1620,25 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons
     let why = trouble.map_or("", |t| t.why.as_str());
     let why_wide = button_left - x - 40.0;
     let why_h = if why.is_empty() { 0.0 } else { kit::height(ui, why, body(13.0), why_wide) + 4.0 };
-    let license_h = if license.is_empty() { 0.0 } else { 28.0 };
+    let copy = if entry.blocks.is_some() { "Copy next" } else { "Copy license" };
+    let copy_wide = kit::galley(ui.painter(), copy, semi(13.0), DIM).size().x + 16.0;
+    let blocks = if entry.blocks.is_some() { license::places(ui.painter(), license, r - x, copy_wide) } else { Vec::new() };
+    let license_h = match blocks.last() {
+        _ if license.is_empty() => 0.0,
+        Some(last) => last.bottom() + 10.0,
+        None => 28.0,
+    };
     let head = 60.0 + why_h.max(if below { SMALL.y + 8.0 } else { 0.0 }) + license_h;
     let whole = detail.is_empty();
     let fix_wide = if fix.is_empty() { 0.0 } else if whole { r - x } else { (r - x) * 0.36 };
     let box_left = if fix.is_empty() { x } else { x + fix_wide + 20.0 };
     let more = if open {
-        let text = if whole { 0.0 } else { (kit::height(ui, &detail, mono(13.0), r - box_left - 28.0) + 22.0).clamp(44.0, 230.0) };
+        let text = match (whole, live && most == BOX) {
+            (true, _) => 0.0,
+            // Among others it doesn't push them down line by line.
+            (_, true) => BOX,
+            _ => (kit::height(ui, &detail, mono(13.0), r - box_left - 28.0) + 22.0).clamp(44.0, most),
+        };
         text.max(kit::height(ui, fix, body(14.0), fix_wide)) + 26.0 + PAD
     } else {
         0.0
@@ -1616,13 +1693,18 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons
         kit::words(ui, pos2(x, mid + 23.0), why, body(13.0), DIM, why_wide);
     }
     if !license.is_empty() {
-        const COPY: &str = "Copy license";
-        let link_w = kit::galley(ui.painter(), COPY, semi(13.0), DIM).size().x + 16.0;
-        let y = rect.top() + head - 22.0;
-        let number = line(ui, pos2(x, y), Align2::LEFT_CENTER, license, mono(13.0), TEXT, r - x - link_w - 4.0);
-        if kit::link(ui, pos2(number.right() + 4.0 + link_w, y), Id::unique(("copy-license", index)), COPY, 1.0).0.clicked() {
-            ui.ctx().copy_text(license.to_owned());
-            wish = Some(Wish::Copied);
+        let y = rect.top() + head - license_h;
+        let end = if let Some(taken) = &entry.blocks {
+            if let Some(block) = license::show(ui, Id::unique(("blocks", index)), pos2(x, y - 2.0), &blocks, license, taken) {
+                wish = Some(Wish::License(Some(block)));
+            }
+            blocks.last().map_or(pos2(x, y), |last| pos2(x + last.right(), y - 2.0 + last.center().y))
+        } else {
+            let number = line(ui, pos2(x, y + 6.0), Align2::LEFT_CENTER, license, mono(13.0), TEXT, r - x - copy_wide - 4.0);
+            pos2(number.right() + 4.0 + copy_wide, y + 6.0)
+        };
+        if kit::link(ui, end, Id::unique(("copy-license", index)), copy, 1.0).0.clicked() {
+            wish = Some(Wish::License(None));
         }
     }
     let dots = (area.full.center().x - 20.0).max(title.right() + 20.0).max(text.right() + 20.0);
@@ -1647,7 +1729,8 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, icons
             ui.ctx().copy_text(all);
             wish = Some(Wish::Copied);
         }
-        kit::text_box(ui, Rect::from_min_max(pos2(box_left, top + 24.0), pos2(r, rect.bottom() - PAD)), &format!("detail-{index}"), &mut detail, false);
+        let (rect, id) = (Rect::from_min_max(pos2(box_left, top + 24.0), pos2(r, rect.bottom() - PAD)), format!("detail-{index}"));
+        if live { kit::live_box(ui, rect, &id, &mut detail) } else { kit::text_box(ui, rect, &id, &mut detail, false) }
     }
     wish
 }

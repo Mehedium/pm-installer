@@ -28,6 +28,11 @@ pub struct Facts {
     /// What the estimate said, in seconds.
     pub expected: f32,
     pub ran: Duration,
+    /// When a command opened a window of its own. `ran` ends there too.
+    pub opened: Option<Duration>,
+    /// How long PowerShell took to start for it, and whether it had been started ahead.
+    pub start: Option<Duration>,
+    pub ahead: bool,
     /// Another install ran at the same time.
     pub beside: bool,
     pub code: Option<u32>,
@@ -153,7 +158,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("pm installer stats-{}", std::process::id()));
         let folders = Folders { root: base.clone(), work: base.join("work") };
         let app = App { id: "x".into(), name: "Say \"hi\", app".into(), file: "x.exe".into(), kind: Kind::Nsis, args: "/S".into(), silent: true, ..App::default() };
-        let command = Command { id: "c".into(), name: "Tidy".into(), script: String::new(), presets: vec![], sha256: String::new(), usual: 0 };
+        let command = Command { id: "c".into(), name: "Tidy".into(), script: String::new(), sha256: String::new(), ..Command::default() };
         let facts = Facts { copied: Duration::from_millis(1500), expected: 12.0, ran: Duration::from_secs(9), beside: true, code: Some(0), folder: "C:\\Users\\Rahim\\App".into(), version: "2.1".into(), ..Facts::default() };
         let done = State::Done { took: Duration::from_secs(9), sure: true, restart: false };
         let failed = Trouble::new("The command failed", "It\nbroke", "");

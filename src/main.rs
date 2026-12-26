@@ -58,7 +58,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     platform::windows::{Color, IconExtWindows, WindowAttributesExtWindows, WindowExtWindows},
-    window::{Icon, Theme, UserAttentionType, Window, WindowId},
+    window::{Icon, Theme, UserAttentionType, Window, WindowId, WindowLevel},
 };
 
 /// 60 frames a second at most, since nothing else paces a CPU-drawn window.
@@ -91,6 +91,16 @@ struct Host {
     /// The size it had to take on a small screen, and the one it would rather have, in points.
     squeezed: Option<([i32; 2], [f64; 2])>,
     maximized: bool,
+    /// What it goes back to, while it's the small bar with a license number.
+    before: Option<Before>,
+    /// Where someone has put that bar.
+    bar_place: Option<[i32; 2]>,
+}
+
+struct Before {
+    maximized: bool,
+    size: PhysicalSize<u32>,
+    place: PhysicalPosition<i32>,
 }
 
 struct Shown {
@@ -137,7 +147,8 @@ impl Host {
         self.next = None;
 
         let native = shown.window.scale_factor() as f32;
-        self.ctx.options_mut(|o| o.zoom_factor = screen::scale(size.width, size.height, native) / native);
+        let scale = if self.before.is_some() { native } else { screen::scale(size.width, size.height, native) };
+        self.ctx.options_mut(|o| o.zoom_factor = scale / native);
         let mut raw = shown.input.take_egui_input(&shown.window);
         if let Some(view) = raw.viewports.get_mut(&ViewportId::ROOT) {
             view.native_pixels_per_point = Some(native);
@@ -186,6 +197,10 @@ impl Host {
         };
         let want = points.map_or(now, |p| p.map(|v| (v * scale).round() as i32));
         let at = window.outer_position().ok().filter(|_| !first).map(|p| [p.x, p.y]);
+        if self.before.is_some() {
+            let (_, place) = screen::fit(work, [0, 0], now, at);
+            return window.set_outer_position(PhysicalPosition::new(place[0], place[1]));
+        }
         let (size, place) = screen::fit(work, frame, want, at);
         self.squeezed = (size != want).then(|| (size, want.map(|v| v as f64 / scale)));
         if size != now {
@@ -194,6 +209,53 @@ impl Host {
         if at != Some(place) {
             window.set_outer_position(PhysicalPosition::new(place[0], place[1]));
         }
+    }
+
+    /// Turns the window into the small bar with a license number, or back into what it was.
+    fn reshape(&mut self) {
+        let Some(Shown { window, .. }) = &self.window else { return };
+        let Some(own) = handle(window) else { return };
+        if self.app.is_bar() && self.before.is_none() {
+            let Some(work) = win::work_area(own) else { return };
+            let maximized = window.is_maximized();
+            if maximized {
+                window.set_maximized(false);
+            }
+            self.before = Some(Before { maximized, size: window.inner_size(), place: window.outer_position().unwrap_or_default() });
+            let scale = window.scale_factor();
+            let edge = (12.0 * scale).round() as i32;
+            // Above the taskbar, where few installers are.
+            let within = [work[0] + edge, work[1] + edge, work[2] - edge, work[3] - edge];
+            let want = self.app.bar_size(((within[2] - within[0]) as f64 / scale) as f32).map(|v| (v as f64 * scale).ceil() as i32);
+            let (size, place) = screen::fit(within, [0, 0], want, Some(self.bar_place.unwrap_or([(work[0] + work[2] - want[0]) / 2, work[3]])));
+            window.set_min_inner_size(None::<PhysicalSize<u32>>);
+            window.set_resizable(false);
+            window.set_decorations(false);
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+            let _ = window.request_inner_size(PhysicalSize::new(size[0] as u32, size[1] as u32));
+            window.set_outer_position(PhysicalPosition::new(place[0], place[1]));
+            // The last thing, since any of the others would undo it.
+            win::stay_behind(own, true);
+        } else if !self.app.is_bar()
+            && let Some(before) = self.before.take()
+        {
+            self.bar_place = window.outer_position().ok().map(|p| [p.x, p.y]);
+            win::stay_behind(own, false);
+            window.set_window_level(WindowLevel::Normal);
+            window.set_decorations(true);
+            window.set_resizable(true);
+            window.set_min_inner_size(Some(PhysicalSize::<u32>::from(screen::SMALLEST)));
+            let _ = window.request_inner_size(before.size);
+            window.set_outer_position(before.place);
+            if before.maximized {
+                window.set_maximized(true);
+            }
+            window.focus_window();
+            self.unsettled = true;
+        } else {
+            return;
+        }
+        window.request_redraw();
     }
 
     /// The taskbar icon says how a run ended, and flashes if nobody is looking at the window.
@@ -319,6 +381,12 @@ impl ApplicationHandler<Nudge> for Host {
             events.set_control_flow(ControlFlow::Poll);
             return events.exit();
         }
+        if std::mem::take(&mut self.app.drag)
+            && let Some(shown) = &self.window
+        {
+            let _ = shown.window.drag_window();
+        }
+        self.reshape();
         if std::mem::take(&mut self.unsettled) {
             self.settle(false);
         }
@@ -399,7 +467,7 @@ fn main() {
     }
     let work = folders.work.clone();
     let app = ui::App::new(&ctx, folders);
-    let mut host = Host { ctx, app, painter: Painter::default(), window: None, next: None, last: Instant::now() - FRAME, seen: false, icon: 1, mouse: PhysicalPosition::default(), tell, unsettled: false, squeezed: None, maximized: false };
+    let mut host = Host { ctx, app, painter: Painter::default(), window: None, next: None, last: Instant::now() - FRAME, seen: false, icon: 1, mouse: PhysicalPosition::default(), tell, unsettled: false, squeezed: None, maximized: false, before: None, bar_place: None };
     let _ = events.run_app(&mut host);
     host.window = None;
     host.app.finish();

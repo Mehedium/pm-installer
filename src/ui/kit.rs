@@ -396,6 +396,19 @@ pub fn chip_of(ui: &Ui, at: Pos2, width: f32, text: &str, on: bool) -> Response 
     r
 }
 
+/// One part of something that's copied part by part: whether it was already, and whether it's next.
+pub fn piece(ui: &Ui, id: Id, rect: Rect, text: &str, copied: bool, next: bool) -> Response {
+    let (r, h) = touch(ui, id, rect, text, true);
+    let t = ui.ctx().animate_value_with_time(id.with("copied"), if copied { 1.0 } else { 0.0 }, HOVER);
+    liquid(ui.painter(), rect, CHIP_H / 2.0, mix(GROUND.gamma_multiply(0.5), Color32::from_rgb(22, 138, 214).gamma_multiply(0.55), t), h, 0.6);
+    if next {
+        ui.painter().rect_stroke(rect, CHIP_H / 2.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+    }
+    line(ui, rect.center(), Align2::CENTER_CENTER, text, mono(13.0), TEXT, rect.width() - 8.0);
+    focus_ring(ui, &r, rect, CHIP_H / 2.0);
+    r
+}
+
 /// Small text that acts as a button inside a row. `show` fades it in.
 pub fn link(ui: &Ui, right: Pos2, id: Id, text: &str, show: f32) -> (Response, f32) {
     let g = galley(ui.painter(), text, semi(13.0), DIM);
@@ -659,6 +672,15 @@ fn entry(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, hint: &str, font
 
 /// A text box that scrolls. With `edit` false the text can only be selected and copied.
 pub fn text_box(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, edit: bool) {
+    long_text(ui, rect, id, value, edit, false);
+}
+
+/// One that text is still being added to. It stays at the end, unless someone scrolls up.
+pub fn live_box(ui: &mut Ui, rect: Rect, id: &str, value: &mut String) {
+    long_text(ui, rect, id, value, false, true);
+}
+
+fn long_text(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, edit: bool, follow: bool) {
     let box_id = ui.scope_id().with(("box", id));
     let live = edit && ui.memory(|m| m.has_focus(box_id));
     ui.painter().rect_filled(rect, 10.0, over(glass(if edit { 0.07 } else { 0.05 }), GROUND.gamma_multiply(0.72)));
@@ -668,7 +690,7 @@ pub fn text_box(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, edit: boo
     let inner = rect.shrink2(vec2(14.0, 10.0));
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     child.set_clip_rect(inner.expand2(vec2(8.0, 0.0)).intersect(ui.clip_rect()));
-    egui::ScrollArea::vertical().id_salt(box_id).auto_shrink(false).show(&mut child, |ui| {
+    egui::ScrollArea::vertical().id_salt(box_id).auto_shrink(false).stick_to_bottom(follow).show(&mut child, |ui| {
         let mut shown = value.as_str();
         let base = if edit { egui::TextEdit::multiline(value) } else { egui::TextEdit::multiline(&mut shown) };
         ui.add_sized(

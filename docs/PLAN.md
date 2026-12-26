@@ -7,7 +7,7 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 | 1 | Quick fixes | Done on 26-12-2026, not released yet |
 | 2 | Sync between the main PC and the flash drive | Done on 26-12-2026, not released yet |
 | 3 | Shop and PC setup | Done on 26-12-2026, not released yet |
-| 4 | Commands and license copying | Not started |
+| 4 | Commands and license copying | Done on 26-12-2026, not released yet |
 | 5 | PC specs and battery | Not started |
 | 6 | Drivers | Not started |
 | 7 | Bloat remover and speed | Not started |
@@ -18,7 +18,7 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 - Where a phase changes a rule in `docs/REQUIREMENTS.md` or something the README says, change that text too.
 - Make all edits first, then one build. Run `cargo test --features dev`.
 - Look at a screenshot of every changed screen, at the usual window size and a small one, and take out anything said twice.
-- Finish by running `demo.ps1`, so the user can try it with dummy data. Say what to try.
+- Don't open the demo at the end. On 26-12-2026 the user said they'll test once all phases are done. Add what to try to the list at the end of this file instead. The last phase runs `demo.ps1` and goes through that list with the user.
 - Tests and demos never change this PC's own desktop, wallpaper, time zone, taskbar, browsers, drivers or apps. What can only be proven on a shop PC is listed at the end of the chat.
 - Commit, push and release only when the user says so. The GitHub project is public: no passwords, local paths or email addresses in it.
 - At the end, set the state in the table above and write down what later phases need to know.
@@ -119,6 +119,25 @@ What later phases need to know:
    - Copying shrinks the app to a small bar that stays on top, with the blocks and a button back to the full window. The user agreed to this instead of minimizing.
    - Without the switch the whole number is copied, as now.
 
+Added by the user while it was built: only the time from the click until the command's own window opens counts. How long someone then sits in that window is up to them and appears nowhere.
+
+What was measured on the dev PC:
+
+- An empty cmd takes 0.04 s and an empty PowerShell 0.25 s. The first download inside PowerShell needs another 0.1 s for loading what it uses.
+- With a PowerShell that was kept ready, a script begins 5 ms after the click, and that first 0.1 s is mostly gone too. It holds about 65 MB while the Commands page is open and uses no processor time.
+- The user's slow command downloads a script and runs it, which then opens a cmd window. It was at 8 to 17 seconds and more in the shop's data, though that included the user's time in the window. PowerShell's start is a small part of it, so most of the wait is probably the download, which nothing here can shorten. From this version on the log splits the two: "Its window opened after 6.2 s. PowerShell needed 0.4 s of that to start".
+
+What later phases need to know:
+
+- `shell::command` runs a script with PowerShell or cmd and tells what it prints on the way. `shell::Ready` is the PowerShell that's kept ready; `App::keep_ready` starts and ends it. A page of phase 6 or 7 that needs PowerShell at once can use the same.
+- `Program::start_with` in `src/win.rs` gives a program only its own output and no keyboard, so a script with `pause` doesn't hang. `Program::opened` says whether it has a window of its own.
+- Exit code 3010 from a command means that the PC has to restart. The run then says so at the end, as after an installer.
+- Ready-made commands are in `starter/commands.toml`, only inside the app and never fetched, since they run with administrator rights. The user asked for all of them on the list from the start, and for more troubleshooting ones than planned: 27 now. `starter::stock` puts them there once, and `ready_made` in the settings says that it did. One that's added to the file later only shows up behind Add command. In a demo `demo::harmless` replaces their scripts. A new one needs a pretend script there too, or it does nothing in the demo.
+- `eta` ignores commands that never ran before and those with their own window, so a run shows no time left while one of them is at work.
+- `src/ui/license.rs` has the blocks and the bar. `App::is_bar` turns the window into the bar, and `Host::reshape` in `src/main.rs` does it. Anything that opens a dialog brings the full window back by itself.
+- Two items in one row of the edit page of an app depend on what's before them (`before` in `edit_app_page`), so that a switch never moves away under the mouse. Keep that when adding something there.
+- Only a shop PC can show: how long the user's slow command takes until its window opens now, what each of the ready-made repairs does (on the dev PC they only ran against stand-ins for Windows' tools), the BIOS key and BitLocker on a laptop that has them, restarting into the BIOS, and the bar above a real installer.
+
 ## Phase 5: PC specs and battery
 
 Start with a mock-up for the user, then build.
@@ -145,3 +164,18 @@ Start with a mock-up for the user, then build.
 2. **Speed:** startup apps, visual effects and disk space, each with a switch and a way back.
 3. No registry cleaning, and Windows Update, Defender and services stay on.
 4. If the PC has a hard disk or 4 GB of memory, the page says that an SSD or more memory would help most.
+
+## To talk about with the user after the last phase
+
+- **Old InstallShield installers that pretend to work.** On a shop PC with 0.7.0, Photoshop CS and Illustrator 10 were set to install silently, ended after 1.6 seconds with a success code and installed nothing. The run said "Not confirmed". Such setups probably need a recorded answer file (`setup.iss`) to be silent, which still has to be checked. The likely fix is to recognise them when they're added and set them to install in their own window. The user wants to discuss it first.
+
+## To try in the demo after the last phase
+
+Phase 4:
+
+- Commands: run "Opens its own window". Its row stops counting when the window opens, however long that stays open.
+- Commands: run "Repair Windows files" and watch what it prints. In the demo all ready-made ones are pretend.
+- Delete a ready-made command, then press Add command: it's offered again.
+- Add command with nothing deleted: write one for cmd.
+- Apps, AnyDesk, Edit: "Copy in blocks" beside the license number.
+- Install AnyDesk and press Copy next on its row. The window turns into the bar: copy the next block, click one that was copied, drag the bar elsewhere, then Full window.

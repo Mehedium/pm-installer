@@ -34,8 +34,8 @@ use windows_sys::Win32::{
     UI::{
         Shell::{DefSubclassProc, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify, SetWindowSubclass},
         WindowsAndMessaging::{
-            EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW, WM_DEVICECHANGE,
-            WM_DISPLAYCHANGE, WM_SETTINGCHANGE,
+            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE,
+            SPIF_UPDATEINIFILE, SetWindowLongPtrW, SystemParametersInfoW, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -57,30 +57,58 @@ unsafe impl Send for Program {}
 impl Program {
     /// Starts `command` in `dir`. With `output`, it gets no window and writes there instead.
     pub fn start(command: &str, dir: &Path, output: Option<&Path>) -> io::Result<Program> {
+        Program::start_with(command, dir, output, None)
+    }
+
+    /// The same for one that can wait for a signal.
+    pub fn start_with(command: &str, dir: &Path, output: Option<&Path>, signal: Option<&Signal>) -> io::Result<Program> {
         unsafe {
-            let mut startup: STARTUPINFOW = mem::zeroed();
-            startup.cb = size_of::<STARTUPINFOW>() as u32;
+            let mut startup: STARTUPINFOEXW = mem::zeroed();
+            startup.StartupInfo.cb = size_of::<STARTUPINFOW>() as u32;
             let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-            let mut file = ptr::null_mut();
+            let mut shared: Vec<HANDLE> = Vec::new();
+            let mut list = [0usize; 16];
             if let Some(path) = output {
                 let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: ptr::null_mut(), bInheritHandle: 1 };
-                file = CreateFileW(wide(path).as_ptr(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, ptr::null_mut());
+                let file = CreateFileW(wide(path).as_ptr(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, ptr::null_mut());
                 if file == INVALID_HANDLE_VALUE {
                     return Err(io::Error::last_os_error());
                 }
-                startup.dwFlags = STARTF_USESTDHANDLES;
-                startup.hStdOutput = file;
-                startup.hStdError = file;
+                shared.push(file);
+                // Nobody can press a key in a window that isn't there, so one that asks for it
+                // gets an empty answer instead of waiting for ever.
+                let nothing = CreateFileW(wide("NUL").as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, ptr::null_mut());
+                if nothing != INVALID_HANDLE_VALUE {
+                    shared.push(nothing);
+                    startup.StartupInfo.hStdInput = nothing;
+                }
+                shared.extend(signal.map(|s| s.0));
+                startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                startup.StartupInfo.hStdOutput = file;
+                startup.StartupInfo.hStdError = file;
                 flags |= CREATE_NO_WINDOW;
+                // Only its own files. Otherwise it could keep those of another one open, which is
+                // started at the same moment.
+                let mut size = size_of_val(&list);
+                if InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 1, 0, &mut size) != 0 {
+                    startup.lpAttributeList = list.as_mut_ptr().cast();
+                    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+                    flags |= EXTENDED_STARTUPINFO_PRESENT;
+                    UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, shared.as_ptr().cast(), size_of_val(&shared[..]), ptr::null_mut(), ptr::null());
+                }
             }
             let job = CreateJobObjectW(ptr::null(), ptr::null());
             let mut info: PROCESS_INFORMATION = mem::zeroed();
             let mut line = wide(command);
-            let ok = CreateProcessW(ptr::null(), line.as_mut_ptr(), ptr::null(), ptr::null(), output.is_some() as i32, flags, ptr::null(), wide(dir).as_ptr(), &startup, &mut info);
+            let ok = CreateProcessW(ptr::null(), line.as_mut_ptr(), ptr::null(), ptr::null(), output.is_some() as i32, flags, ptr::null(), wide(dir).as_ptr(), &startup.StartupInfo, &mut info);
             let error = io::Error::last_os_error();
-            if !file.is_null() {
-                CloseHandle(file);
+            if !startup.lpAttributeList.is_null() {
+                DeleteProcThreadAttributeList(startup.lpAttributeList);
             }
+            let theirs = signal.map(|s| s.0);
+            shared.iter().filter(|h| Some(**h) != theirs).for_each(|h| {
+                CloseHandle(*h);
+            });
             if ok == 0 {
                 CloseHandle(job);
                 return Err(error);
@@ -105,17 +133,114 @@ impl Program {
         }
     }
 
-    /// Whether anything it started is still running.
-    pub fn busy(&self) -> bool {
+    fn account(&self) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         unsafe {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = mem::zeroed();
             let ok = QueryInformationJobObject(self.job, JobObjectBasicAccountingInformation, (&raw mut info).cast(), size_of_val(&info) as u32, ptr::null_mut());
-            ok != 0 && info.ActiveProcesses > 0
+            (ok != 0).then_some(info)
         }
+    }
+
+    /// Whether anything it started is still running.
+    pub fn busy(&self) -> bool {
+        self.account().is_some_and(|info| info.ActiveProcesses > 0)
+    }
+
+    /// The processor time it has used so far, in seconds.
+    #[cfg(test)]
+    pub fn worked(&self) -> f64 {
+        self.account().map_or(0.0, |info| (info.TotalUserTime + info.TotalKernelTime) as f64 / 1e7)
+    }
+
+    /// Whether it ends together with PM Installer, however that ends.
+    pub fn tie(&self, on: bool) {
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = if on { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 };
+            SetInformationJobObject(self.job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32);
+        }
+    }
+
+    /// Whether it, or anything it started, has opened a window that wasn't there `before`.
+    pub fn opened(&self, before: &[isize]) -> bool {
+        windows().into_iter().filter(|w| !before.contains(w)).any(|window| unsafe {
+            let mut name = [0u16; 64];
+            let len = GetClassNameW(window as HWND, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+            // Windows Terminal shows the consoles of other programs, and doesn't say whose.
+            if String::from_utf16_lossy(&name[..len]) == "CASCADIA_HOSTING_WINDOW_CLASS" {
+                return true;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(window as HWND, &mut pid);
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let mut inside = 0;
+            let ok = IsProcessInJob(process, self.job, &mut inside);
+            CloseHandle(process);
+            ok != 0 && inside != 0
+        })
     }
 
     pub fn stop(&self) {
         unsafe { TerminateJobObject(self.job, 1223) };
+    }
+}
+
+/// The windows on the screen, apart from this program's own.
+pub fn windows() -> Vec<isize> {
+    unsafe extern "system" fn look(window: HWND, all: LPARAM) -> BOOL {
+        unsafe {
+            let (mut pid, mut place) = (0, mem::zeroed::<RECT>());
+            GetWindowThreadProcessId(window, &mut pid);
+            let seen = IsWindowVisible(window) != 0 && GetWindowRect(window, &mut place) != 0 && place.right > place.left && place.bottom > place.top;
+            if seen && pid != GetCurrentProcessId() {
+                (*(all as *mut Vec<isize>)).push(window as isize);
+            }
+        }
+        1
+    }
+    let mut all: Vec<isize> = Vec::new();
+    unsafe { EnumWindows(Some(look), (&raw mut all) as LPARAM) };
+    all
+}
+
+/// Something a program can wait for without doing anything. Programs that are started with an
+/// output can use it by its number.
+pub struct Signal(HANDLE);
+
+unsafe impl Send for Signal {}
+
+impl Signal {
+    pub fn new() -> io::Result<Signal> {
+        let inherit = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: ptr::null_mut(), bInheritHandle: 1 };
+        let event = unsafe { CreateEventW(&inherit, 1, 0, ptr::null()) };
+        if event.is_null() { Err(io::Error::last_os_error()) } else { Ok(Signal(event)) }
+    }
+
+    pub fn number(&self) -> usize {
+        self.0 as usize
+    }
+
+    pub fn give(&self) {
+        unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// With this a window can be clicked without becoming the active one, so what someone is typing in
+/// stays where it is.
+pub fn stay_behind(window: isize, on: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(window as HWND, GWL_EXSTYLE);
+        let flag = WS_EX_NOACTIVATE as isize;
+        SetWindowLongPtrW(window as HWND, GWL_EXSTYLE, if on { style | flag } else { style & !flag });
     }
 }
 

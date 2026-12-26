@@ -417,7 +417,7 @@ mod tests {
         assert_eq!((app.files.len(), last), (2, 1.0));
         assert!(!folders.apps().join("office.new").exists() && !folders.apps().join("office.old").exists());
 
-        let command = Command { id: "c".into(), name: "C".into(), script: "exit 0".into(), presets: vec![], sha256: files::hash_text("exit 0"), usual: 0 };
+        let command = Command { id: "c".into(), name: "C".into(), script: "exit 0".into(), sha256: files::hash_text("exit 0"), ..Command::default() };
         let mut book = Book { apps: vec![app], commands: vec![command], ..Book::default() };
         assert_eq!((check(&book, &folders, &mut |_| {}), count(&book)), (vec![], 3));
 

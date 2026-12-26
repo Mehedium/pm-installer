@@ -4,13 +4,14 @@
 //! wait a little and add a name to a registry key of their own. Everything is deleted on exit.
 
 use crate::{
-    book::{App, Book, Command, Folders, Settings, new_id},
+    book::{App, Book, Command, Folders, Runs, Settings, new_id},
     bookmarks::{self, Bookmark, Browser},
     files,
     installer::Kind,
     logs, profiles,
     shop::Shop,
     sites::Website,
+    starter::{self, ReadyMade},
     stats, sync,
     walls::{self, Pair},
     when, win,
@@ -172,6 +173,32 @@ pub fn act_as_installer() {
         }
     }
     exit(if what == "restart" { 3010 } else { 0 })
+}
+
+/// Ready-made commands change the PC they run on, so in here they only look like it.
+pub fn harmless(one: &mut ReadyMade) {
+    let wait = |s: u32| format!("ping -n {} 127.0.0.1 >nul", s + 1);
+    let (runs, usual, script) = match one.name.as_str() {
+        _ if one.runs == Runs::Clock => return,
+        "Repair Windows files" => (Runs::Cmd, 25, format!("echo This is a demo, so nothing is repaired.\n{0}\nfor /l %%p in (5,5,100) do (echo Verification %%p%% complete. & {0})\necho Windows found no damaged files.", wait(1))),
+        "Check the disk" => (Runs::Cmd, 4, format!("echo This is a demo, so no disk is checked.\n{}\necho The rest is repaired when this PC restarts.\nexit /b 3010", wait(3))),
+        "Reset the network" => (Runs::Cmd, 2, format!("echo This is a demo, so the network stays as it is.\n{}\nexit /b 3010", wait(1))),
+        "BitLocker status" => (Runs::Cmd, 1, "echo Volume C: [Windows]\necho     Conversion Status:    Fully Decrypted\necho     Protection Status:    Protection Off".into()),
+        "Windows key in the BIOS" => (Runs::PowerShell, 1, "'DEMO1-DEMO2-DEMO3-DEMO4-DEMO5'\n'[4.0] Professional OEM:DM'".into()),
+        "Recent blue screens" => (Runs::PowerShell, 1, "'12-12-2026 9:41 PM  0x00000124  WHEA_UNCORRECTABLE_ERROR'\n'03-12-2026 11:05 AM  0x0000001a  MEMORY_MANAGEMENT'".into()),
+        "Startup apps" => (Runs::PowerShell, 1, "'On   AnyDesk'\n'Off  OneDrive'\n'On   SecurityHealth'".into()),
+        "Internet check" => (Runs::PowerShell, 2, "'Connection  Wi-Fi, Demo wireless adapter'\n'Router      192.168.0.1 answers in 2 ms'\nStart-Sleep 1\n\"Internet    1.1.1.1 doesn't answer\"\n\"DNS         192.168.0.1 doesn't find websites\"\n''\n\"The internet can't be reached. Look at the router and its line.\"".into()),
+        "Sudden shutdowns" => (Runs::PowerShell, 1, "'When it was started again after that:'\n'11-12-2026 10:02 AM  power lost, or it froze'".into()),
+        "Disk errors" => (Runs::PowerShell, 1, "'  14 x  bad sector, Demo hard disk, last on 20-12-2026 4:31 PM'".into()),
+        "Recent app crashes" => (Runs::PowerShell, 1, "'   3 x  demo.exe crashed in demo.dll, last on 19-12-2026 1:15 PM'".into()),
+        "Recent updates" => (Runs::PowerShell, 1, "'OK      11-12-2026  Demo update (KB0000001)'\n'Failed  09-12-2026  Demo update (KB0000002), code 0x80070643'".into()),
+        "Busiest programs" => (Runs::PowerShell, 1, "'Processor'\n'    12.0 %   demo'\n''\n'Memory, 3.1 of 4.0 GB in use'\n'   1,024 MB  demo'".into()),
+        "What fills the disk" => (Runs::PowerShell, 2, "'9 of 119 GB free'\nStart-Sleep 2\n'   41.0 GB  C:\\Users\\Owner\\Videos'\n'   22.5 GB  C:\\Windows'".into()),
+        "Restart into the BIOS" => (Runs::Cmd, 1, "echo This PC can't open its BIOS by itself. Press its key while it starts.\nexit /b 1".into()),
+        "Test the memory" => (Runs::Cmd, 1, "echo This is a demo, so there won't be one.\nexit /b 3010".into()),
+        name => (Runs::PowerShell, 2, format!("'This is a demo, so nothing happens: {name}'\nStart-Sleep 2\n'Done'")),
+    };
+    (one.runs, one.usual, one.script) = (runs, usual, script);
 }
 
 /// Whether a file is one of the pretend ones. Anything else could really change this PC.
@@ -463,8 +490,9 @@ pub fn set_up() -> io::Result<()> {
         }
         let presets = presets.iter().map(|p| p.to_string()).collect();
         let pin = ["Google Chrome", "VLC media player", "LibreOffice"].contains(&plain);
-        let license = if plain == "AnyDesk" { "DEMO-1234-5678-ABCD" } else { "" }.into();
-        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), pin, license, presets, files: vec![record], ..App::default() });
+        let license_blocks = plain == "AnyDesk";
+        let license = if license_blocks { "DEMO-1234-5678-ABCD" } else { "" }.into();
+        apps.push(App { id, name: name.into(), file, kind, args: args.into(), silent: !args.is_empty(), pin, license, license_blocks, presets, files: vec![record], ..App::default() });
     }
     for (name, file, inside, args) in [("IrfanView (in a zip)", "IrfanView.zip", "IrfanView setup.exe", "ok 4 IrfanView 4.70 (64-bit)"), ("Rufus (portable)", "Rufus.zip", "Rufus 4.6\\Rufus portable.exe", "")] {
         let id = new_id(name.split(" (").next().unwrap(), [].into_iter());
@@ -480,7 +508,7 @@ pub fn set_up() -> io::Result<()> {
         script: script.into(),
         presets: presets.iter().map(|p| p.to_string()).collect(),
         sha256: files::hash_text(script),
-        usual: 0,
+        ..Command::default()
     };
     let shop = Shop {
         name: "Your shop".into(),
@@ -490,9 +518,11 @@ pub fn set_up() -> io::Result<()> {
         hours: "10 to 8, closed on Fridays".into(),
         ..Shop::default()
     };
+    let window = "# It waits for a moment, like one that downloads something first.\nStart-Sleep 3\nStart-Process cmd -ArgumentList '/c title Demo & echo Leave this open as long as you like. The clock stands still. & pause' -Wait";
     let commands = vec![
         command("Show the Windows version", "(Get-CimInstance Win32_OperatingSystem).Caption", &["Home", "Office"]),
         command("Show free disk space", "Get-PSDrive C | Format-List Used, Free", &[]),
+        command("Opens its own window", window, &[]),
         command("Command that fails", "Get-Item 'C:\\no such file'", &["Problems"]),
     ];
     let mark = |name: &str, address: &str, folder: &str| Bookmark { name: name.into(), address: address.into(), folder: folder.into() };
@@ -518,7 +548,9 @@ pub fn set_up() -> io::Result<()> {
     let pair = Pair { pictures: [0, 1].map(|i: usize| Some(downloads().join(pictures[i].0))), ..Pair::default() };
     let wallpapers = walls::keep(&[pair], &[], &folders).map_err(|t| io::Error::other(t.what))?;
     let settings = Settings { main_folder: main.to_string_lossy().into_owned(), password: "1234".into(), ..Settings::default() };
-    Book { settings, shop, apps, commands, bookmarks, websites, wallpapers }.save(&folders)?;
+    let mut book = Book { settings, shop, apps, commands, bookmarks, websites, wallpapers };
+    starter::stock(&mut book);
+    book.save(&folders)?;
     fs::write(downloads().join("Bookmarks to import.html"), bookmarks::html(&[mark("YouTube", "https://www.youtube.com/", ""), mark("Wikipedia", "https://www.wikipedia.org/", ""), mark("Speed test", "https://fast.com/", "Tools")]))?;
     // The pretend PC comes with Edge. Its owner saved a bookmark in Brave, and pinned something.
     // Firefox's installer has been at work, but nobody opened it.

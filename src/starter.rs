@@ -1,9 +1,11 @@
 //! The ready-made apps behind "Add app": a name, a link and the silent switches for each. The list
 //! is a file in the GitHub project, so it can grow without a new version. A copy of it is in here
 //! for when there's no internet.
+//!
+//! The ready-made commands are here too. Those only come with the app itself.
 
 use crate::{
-    book::{App, new_id},
+    book::{App, Book, Command, Runs, new_id},
     files, net, source,
 };
 use serde::Deserialize;
@@ -127,9 +129,155 @@ fn read(text: &str) -> Option<Vec<Starter>> {
     (!all.is_empty()).then_some(all)
 }
 
+/// A ready-made command.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ReadyMade {
+    pub name: String,
+    /// Something to know before it runs, if there's anything.
+    #[serde(default)]
+    pub about: String,
+    #[serde(default)]
+    pub runs: Runs,
+    /// Seconds, until it has run on a PC.
+    pub usual: u32,
+    #[serde(default)]
+    pub script: String,
+}
+
+impl ReadyMade {
+    /// Whether it's on someone's list already, whatever it's called there.
+    pub fn is(&self, command: &Command) -> bool {
+        command.name.trim().eq_ignore_ascii_case(&self.name) || self.does(command)
+    }
+
+    /// Whether a command still does what this one does.
+    pub fn does(&self, command: &Command) -> bool {
+        command.runs == self.runs && command.script.trim().lines().map(str::trim_end).eq(self.script.lines().map(str::trim_end))
+    }
+
+    pub fn command(self, id: String) -> Command {
+        Command { id, name: self.name, runs: self.runs, sha256: files::hash_text(&self.script), script: self.script, usual: self.usual, ..Command::default() }
+    }
+}
+
+/// Puts all of them on the list, once. Whoever deletes one is rid of it. Says if it did.
+pub fn stock(book: &mut Book) -> bool {
+    if book.settings.ready_made {
+        return false;
+    }
+    book.settings.ready_made = true;
+    for one in commands() {
+        if !book.commands.iter().any(|c| one.is(c)) {
+            let id = new_id(&one.name, book.commands.iter().map(|c| c.id.as_str()));
+            book.commands.push(one.command(id));
+        }
+    }
+    true
+}
+
+/// All ready-made commands.
+pub fn commands() -> Vec<ReadyMade> {
+    #[derive(Deserialize)]
+    struct All {
+        command: Vec<ReadyMade>,
+    }
+    let mut all = toml::from_str::<All>(include_str!("../starter/commands.toml")).map(|a| a.command).unwrap_or_default();
+    for one in &mut all {
+        one.script = one.script.trim().to_owned();
+        #[cfg(feature = "dev")]
+        if crate::demo::on() {
+            crate::demo::harmless(one);
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ready_made_commands_are_complete() {
+        let all = commands();
+        let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Repair Windows files",
+                "Check the disk",
+                "Reset Windows Update",
+                "Reset the network",
+                "Reset the firewall",
+                "Clear the printer queue",
+                "Restart the sound",
+                "Restart the taskbar",
+                "Rebuild the search index",
+                "Quick virus scan",
+                "Internet check",
+                "BitLocker status",
+                "Windows key in the BIOS",
+                "Recent blue screens",
+                "Sudden shutdowns",
+                "Disk errors",
+                "Recent app crashes",
+                "Recent updates",
+                "Startup apps",
+                "Busiest programs",
+                "What fills the disk",
+                "Free up space",
+                "Sync the clock",
+                "Turn off fast startup",
+                "Test the memory",
+                "Startup options",
+                "Restart into the BIOS",
+            ]
+        );
+        for one in &all {
+            assert!(one.usual > 0 && one.script.is_empty() == (one.runs == Runs::Clock), "{one:?}");
+            let command = one.clone().command("x".into());
+            assert!(command.intact() && one.is(&command));
+            assert_eq!(all.iter().filter(|other| other.is(&command)).count(), 1, "{}", one.name);
+        }
+        let named = Command { name: " sync the CLOCK".into(), ..Command::default() };
+        assert!(all[22].is(&named) && !all[0].is(&named));
+        // Several run in this order, and nothing comes after a restart.
+        let restarts = |c: &ReadyMade| c.script.contains("shutdown.exe");
+        assert_eq!(all.iter().position(restarts), Some(all.len() - 2));
+        assert!(all[25..].iter().all(restarts));
+        // Saved with other line ends and under another name it's still the same.
+        let copy = Command { name: "sfc".into(), script: all[0].script.replace('\n', "\r\n") + "\r\n", runs: Runs::Cmd, ..Command::default() };
+        assert!(all[0].is(&copy) && !all[0].is(&Command { runs: Runs::PowerShell, ..copy }));
+    }
+
+    #[test]
+    fn they_go_on_the_list_once() {
+        let mut book = Book { commands: vec![Command { id: "startup-apps".into(), name: "startup apps".into(), script: "mine".into(), ..Command::default() }], ..Book::default() };
+        assert!(stock(&mut book));
+        let all = commands();
+        assert!(book.commands.len() == all.len() && book.commands[0].script == "mine", "the user's own one stays");
+        let ids: std::collections::BTreeSet<&str> = book.commands.iter().map(|c| c.id.as_str()).collect();
+        assert!(ids.len() == all.len() && book.commands[1..].iter().all(Command::intact));
+        // Deleted ones don't come back, also after the list was read again.
+        book.commands.truncate(3);
+        let mut again = Book::parse(&toml::to_string_pretty(&book).unwrap()).unwrap();
+        assert!(!stock(&mut again) && again.commands.len() == 3);
+    }
+
+    /// PowerShell only reads them here. Running them on this PC is out of the question.
+    #[test]
+    fn powershell_understands_the_ready_made_commands() {
+        let dir = std::env::temp_dir().join(format!("pm installer ready-made-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let list: Vec<String> = commands().into_iter().filter(|c| c.runs == Runs::PowerShell).enumerate().map(|(i, one)| {
+            let file = dir.join(format!("{i}.txt"));
+            crate::shell::write_script(&file, &one.script).unwrap();
+            crate::shell::quote(file.display())
+        }).collect();
+        let look = format!("foreach ($f in {}) {{ $e = $null; [void][Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$e); $e | % {{ \"$f $_\" }} }}; 'read'", list.join(", "));
+        let out = crate::shell::run_within(&look, &dir, std::time::Duration::from_secs(60)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(list.len() == 18 && out.text == "read", "{}", out.text);
+    }
 
     #[test]
     fn the_list_inside_the_app_is_complete() {

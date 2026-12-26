@@ -24,7 +24,7 @@ Windows asks for administrator rights each time, because installers need them. T
 - **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details, the time zone, desktop icons, a wallpaper and taskbar pins.
 - **Ready-made apps.** Tick them in a list and they're downloaded with the link and the silent switches filled in.
 - **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
-- **License numbers.** An app can have one. It's on its row during an install, with a button that copies it.
+- **License numbers.** An app can have one. It's on its row during an install, with a button that copies it, whole or block by block.
 - **Zips.** An app can also be a zip, with an installer or a portable app inside. It's unpacked while it's copied.
 - **Download links.** An app can have a link to its GitHub project or its installer. Update then puts the newest installer on the drive, without installing anything.
 - **A queue that knows Windows.** Installers that are safe together run side by side, the rest take turns. How many depends on the PC's memory and disk. Apps that open their own window come last.
@@ -33,7 +33,7 @@ Windows asks for administrator rights each time, because installers need them. T
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
 - **Proof that it worked.** An app counts as installed when Windows lists it, not only when its installer says so.
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
-- **PowerShell commands** can be saved and run after the apps.
+- **Commands** for PowerShell or cmd can be saved and run after the apps. 27 ready-made ones repair Windows, check the PC and more. What they print is shown while they run.
 - **PC specs** on one page: processor, memory, each disk with its health and free space, graphics, Windows, serial number, battery wear and network. Problems such as a missing driver or a failing disk stand out. Copy puts it all on the clipboard as text.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run. To change one yourself, press Open folder on the app's edit page, then Save.
 - **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back.
@@ -95,9 +95,25 @@ To choose on the spot, set the app to install "In its own window". Its normal wi
 
 A silent install can't ask for a license number. Depending on its maker, the app installs without it and asks when it's first opened, or the install fails. So set such an app to install "In its own window", switch on License number and type it in. Copy license on the app's row then copies it, to paste into the installer or the app.
 
+If the installer has a separate box for each part of the number, turn on Copy in blocks. `1234-5678-9012` becomes three blocks, and each copy takes the next one. PM Installer shrinks to a small bar that stays on top of the installer meanwhile. Click a block to copy it again, and Full window to go back.
+
 Some installers take the number as a silent switch instead. Its maker's site says so.
 
 The number is kept as plain text in `apps.toml` and its backup on the drive, so whoever has the drive can read it. One that's in the silent switches also ends up in the log if that install fails.
+
+## Commands
+
+These are on the list from the start. Nothing runs until you press Run, or tick it and press Install.
+
+- **Repair:** Windows files, the disk, Windows Update, the network, the firewall, the printer queue, the sound, the taskbar, the search index, and a quick virus scan
+- **Check:** the internet, BitLocker, the Windows key in the BIOS, blue screens, sudden shutdowns, disk errors, app crashes, updates, startup apps, the busiest programs, what fills the disk
+- **Do:** free up space, sync the clock, turn off fast startup, test the memory, open the startup options, restart into the BIOS
+
+Edit or delete them as you like. Deleted ones don't come back by themselves, but Add command still offers them. Resetting the network also clears addresses that were set by hand, and Free up space deletes temporary files older than a day. Everything runs with administrator rights.
+
+Add command takes any script for PowerShell or cmd. Choose cmd for one that doesn't need PowerShell, since it starts sooner. Commands can't ask for anything in the app, so one with questions has to open its own window. Its time only counts until then.
+
+What a command prints also goes into the log on the drive. That includes the Windows key if you run the command that shows it.
 
 ## Bookmarks
 
@@ -167,7 +183,7 @@ Antivirus programs sometimes delete installers from the drive or in the middle o
 
 It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; your apps, lists, pictures, logs and settings are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
 
-It goes online for that, for the ready-made list when you press Add app, for the downloads you start yourself, for the icon of a website you add to your shop's details, and to ask a time server what time it is on a PC it sets up. It sends nothing about you or the PC.
+It goes online for that, for the ready-made list when you press Add app, for the downloads you start yourself, for the icon of a website you add to your shop's details, and to ask a time server what time it is on a PC it sets up. Commands such as Internet check go online when you run them. It sends nothing about you or the PC.
 
 ## What's in the folder
 

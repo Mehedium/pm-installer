@@ -95,16 +95,17 @@ impl App {
             return Some(Work { said, share: None, page, wait: None });
         }
         let left = eta::left(&run, self.pc.limit(), self.pc.slowness());
-        let so_far = run.started.map_or(0.0, |s| s.elapsed().as_secs_f32());
+        let (so_far, known) = (run.so_far().as_secs_f32(), eta::known(&run));
         let rest = if run.items.iter().all(|i| i.state.over()) { "almost done".to_owned() } else { format!("{} left", eta::text(left)) };
-        let share = Some(so_far / (so_far + left).max(1.0));
+        let share = known.then(|| so_far / (so_far + left).max(1.0));
         let (said, share, wait) = match one.map(|i| i.job.name()) {
             // It could take any time.
             Some(name) if !apps => (format!("Running {name}"), None, format!("Wait until {name} is done")),
             Some(name) => (format!("Installing {name}, {rest}"), share, format!("Wait until {name} is installed")),
             None => {
                 let wait = if run.items.iter().any(|i| matches!(i.job, Job::App(_))) { "Wait until the installs are over" } else { "Wait until the commands are done" };
-                (format!("{good} of {all} {}, {rest}", if apps { "installed" } else { "done" }), share, wait.to_owned())
+                let rest = if known { format!(", {rest}") } else { String::new() };
+                (format!("{good} of {all} {}{rest}", if apps { "installed" } else { "done" }), share, wait.to_owned())
             }
         };
         Some(Work { said, share, page, wait: Some(wait) })

@@ -36,6 +36,8 @@ One folder, copied anywhere, on any drive letter.
 
 7. A small globe marks an app with a download link, a small drive one that was only added from a file.
 8. An app can have a license number, behind a switch. It can be copied from the edit page and from the app's row in a run, also after the install. The app itself never writes it to a log.
+   - A second switch copies it in blocks, split at the hyphens. Each copy takes the next block, and after the last it starts over. Copied blocks have another colour and the next one is marked. A click on a block copies that one.
+   - Copying a block turns the window into a small bar that stays on top, with the blocks and a button back to the full window. A click on it doesn't take the focus from the installer. It can be dragged, and opens again where it was left.
 
 ## Ready-made apps
 
@@ -139,9 +141,16 @@ One folder, copied anywhere, on any drive letter.
 
 ## Commands
 
-1. PowerShell commands are saved once with a name, then run with a click. There is no live console.
-2. They can be ticked to run after the apps.
-3. The result shows the real exit code and output.
+1. A command is a script for PowerShell or cmd. It's saved once with a name, then run with a click, or ticked to run after the apps.
+2. What it prints is shown while it runs. The result shows all of it, and the real exit code if it failed. Exit code 3010 means that it worked and the PC has to restart.
+3. The time from the click until its own window opens is as short as possible, and the only time that counts. How long that window stays open appears nowhere: not in the row, the estimate, the log or the install data.
+   - One PowerShell is kept ready while the Commands page is open. It uses no processor time and ends when the page is left. Commands for cmd don't need PowerShell at all.
+   - The log says how much of that time PowerShell needed to start.
+4. Ready-made ones for repairs, checks and a few other jobs are put on the list the first time the app opens. One that's deleted doesn't come back by itself. Add command offers those that aren't on the list, with writing one by hand a button away, and opens that directly if there are none.
+   - What to know before running one, such as that it restarts the PC, is under its name until its script is changed.
+   - Several run in the order of the list, so those that restart the PC are at its end.
+   - They come with the app and are never fetched, because they run with administrator rights.
+   - Tests and the demo never run the real ones.
 
 ## PC specs
 
@@ -152,7 +161,7 @@ One folder, copied anywhere, on any drive letter.
 
 ## Install data
 
-1. Every install and command adds one line to `stats\installs.csv`: what kind of PC, where the app went, how long it took against the estimate, and how it ended.
+1. Every install and command adds one line to `stats\installs.csv`: what kind of PC, where the app went, how long it took against the estimate, and how it ended. A command that opens a window of its own only counts until then.
 2. It's only ever copied between the main PC and the flash drive, by a sync, and holds no names of people or PCs, no serial numbers and no addresses.
 3. If the drive is gone when a run ends, the lines are written once it's back, as long as the app is still open.
 
@@ -210,7 +219,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 2. Without internet it carries on: no message, no wait.
 3. A new version is downloaded beside the exe and its SHA-256 is checked. It takes over when the app closes, or right away with Update now.
 4. Only the exe is ever replaced. Nothing is downloaded or replaced during an install.
-5. Apart from this, the app only goes online for the ready-made list, the download links, the icon of a website that's added to the shop's details, and to ask a time server on a PC it sets up.
+5. Apart from this, the app only goes online for the ready-made list, the download links, the icon of a website that's added to the shop's details, and to ask a time server on a PC it sets up. A command someone runs may go online by itself.
 
 ## Trying it out
 
@@ -219,7 +228,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 ## Any screen
 
 1. The window opens at a size that fits the screen, and stays in view when the resolution, the scaling, the screens or the taskbar change.
-2. Every page needs 760 x 560 points. A smaller window shows everything smaller instead of cutting it off. A larger one never goes beyond Windows' own scaling.
+2. Every page needs 760 x 560 points. A smaller window shows everything smaller instead of cutting it off. A larger one never goes beyond Windows' own scaling. Only the bar with a license number is smaller, at Windows' scaling.
 
 ## Look
 

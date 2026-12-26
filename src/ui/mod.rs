@@ -1,7 +1,9 @@
 //! App state, background work, and what each screen shows.
 
 mod bookmarks;
+mod commands;
 pub mod kit;
+mod license;
 mod links;
 mod pages;
 mod shop;
@@ -12,18 +14,19 @@ mod sync;
 mod work;
 
 use crate::{
-    book::{self, Book, Folders},
+    book::{self, Book, Folders, Runs},
     bookmarks::Bookmark,
     eta,
     folder::{self, Folder},
     guard, icons, installer, logs,
     pc::Pc,
     queue::{Item, Job, Queue, Setup, State},
+    shell,
     shop::{Card, Logo, Places, Shop},
     sites::Site,
     source::{self, Got, Offer, Step},
     specs::{self, Block},
-    starter::{self, Starter},
+    starter::{self, ReadyMade, Starter},
     stats,
     steps::{Extras, How, Session},
     taskbar,
@@ -35,6 +38,7 @@ use crate::{
 };
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
+use license::{Bar, Taken};
 use links::{Fetch, Updates};
 use shop::{Behind, SiteRow};
 use starters::Shelf;
@@ -65,6 +69,8 @@ pub enum View {
     Download,
     /// Every app with a download link.
     Updates,
+    /// The ready-made commands.
+    MoreCommands,
     EditCommand,
     EditShop,
     Wallpapers,
@@ -89,6 +95,8 @@ pub enum Ask {
 }
 
 enum Msg {
+    /// A PowerShell that waits for a command, if it could be started.
+    Ready(Option<shell::Ready>),
     Installed(Vec<String>),
     Icon(String, usize, Option<ColorImage>),
     Guard(guard::Status),
@@ -296,8 +304,15 @@ pub struct App {
     updates: Option<Updates>,
     /// The newest list of ready-made apps there is, and the page to pick from it.
     starters: Vec<Starter>,
+    /// All ready-made commands.
+    made: Vec<ReadyMade>,
     shelf: Option<Shelf>,
     edit_command: Option<EditCommand>,
+    /// The ready-made commands that are ticked, by name.
+    wanted: BTreeSet<String>,
+    ready: Option<shell::Ready>,
+    /// It's on its way, or couldn't be started.
+    readying: bool,
     edit_shop: Option<EditShop>,
     edit_walls: Option<EditWalls>,
     /// Someone knew the password. It isn't asked for again until the app closes.
@@ -311,8 +326,9 @@ pub struct App {
     below: Vec<View>,
     /// The row of a run that shows its details.
     opened_row: Option<usize>,
-    /// The row of a run that was last scrolled to, and whether the run was over then.
-    followed: Option<(bool, usize)>,
+    /// The row of a run that was last scrolled to, whether the run was over then, and whether it
+    /// showed what its command prints.
+    followed: Option<(bool, usize, bool)>,
     installed: Vec<String>,
     guard: Option<guard::Status>,
     guard_busy: bool,
@@ -356,6 +372,12 @@ pub struct App {
     closing: bool,
     pub asks: Vec<Ask>,
     pub quit: bool,
+    /// The window is a small bar with a license number while this is there.
+    bar: Option<Bar>,
+    /// Someone has started to move the bar.
+    pub drag: bool,
+    /// What was copied of each license number.
+    taken: HashMap<String, Taken>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -382,7 +404,11 @@ const LOGO: &str = "?logo";
 impl App {
     pub fn new(ctx: &Context, folders: Folders) -> App {
         kit::install(ctx);
-        let (book, trouble) = Book::load(&folders);
+        let (mut book, trouble) = Book::load(&folders);
+        // A folder that's still empty stays so until there's something to save.
+        if starter::stock(&mut book) && folders.root.join("apps.toml").exists() {
+            let _ = book.save(&folders);
+        }
         crate::sync::mend_all(&folders.root, &book);
         let (tx, rx) = channel();
         let mut app = App {
@@ -400,8 +426,12 @@ impl App {
             edit_app: None,
             updates: None,
             starters: starter::own(),
+            made: starter::commands(),
             shelf: None,
             edit_command: None,
+            wanted: BTreeSet::new(),
+            ready: None,
+            readying: false,
             edit_shop: None,
             edit_walls: None,
             unlocked: false,
@@ -441,6 +471,9 @@ impl App {
             closing: false,
             asks: Vec::new(),
             quit: false,
+            bar: None,
+            drag: false,
+            taken: HashMap::new(),
             tx,
             rx,
         };
@@ -590,6 +623,8 @@ impl App {
     /// Called once the window is gone. Puts a downloaded update in place, and opens it if the
     /// user asked for that.
     pub fn finish(&self) {
+        // One that was still on its way has to end too.
+        self.rx.try_iter().for_each(drop);
         #[cfg(feature = "dev")]
         if crate::demo::on() {
             return;
@@ -602,6 +637,30 @@ impl App {
         if let (true, Err(trouble)) = (self.relaunch, result) {
             rfd::MessageDialog::new().set_title("PM Installer").set_level(rfd::MessageLevel::Error).set_description(trouble.text()).show();
         }
+    }
+
+    /// Keeps a PowerShell waiting while a command could be started any moment, and no longer.
+    fn keep_ready(&mut self) {
+        let pages = matches!(self.view, View::Commands | View::MoreCommands | View::EditCommand);
+        if !pages || self.busy() || !self.book.commands.iter().any(|c| c.runs == Runs::PowerShell) {
+            self.readying = false;
+            if let Some(ready) = self.ready.take() {
+                // It takes a moment to end.
+                thread::spawn(move || drop(ready));
+            }
+            return;
+        }
+        if self.ready.is_some() || self.readying {
+            return;
+        }
+        // The page comes in first, which takes a slow PC long enough.
+        let wait = self.opened + 0.4 - self.ctx.input(|i| i.time);
+        if wait > 0.0 {
+            return self.ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        self.readying = true;
+        let work = self.folders.work.clone();
+        self.spawn(move |send| send(Msg::Ready(shell::Ready::new(&work).ok())));
     }
 
     fn save(&mut self) -> bool {
@@ -665,6 +724,7 @@ impl App {
         self.ending = false;
         self.wind_down();
         self.record();
+        self.ready = None;
         if !guard::temporary(&self.folders) {
             self.quit = true;
             return;
@@ -709,6 +769,11 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Installed(list) => self.installed = list,
+                Msg::Ready(ready) => {
+                    // One that failed isn't tried again before the next visit.
+                    self.readying = ready.is_none();
+                    self.ready = ready;
+                }
                 Msg::Icon(key, side, icon) if side == self.icon_side => {
                     let icon = icon.map(|i| self.ctx.load_texture(&key, i, TextureOptions::LINEAR));
                     self.icons.insert(key, icon);
@@ -941,7 +1006,7 @@ impl App {
         let mut times = Vec::new();
         for item in &run.items {
             if let State::Done { took, sure, .. } = item.state {
-                times.push((item.job.clone(), took));
+                times.push((item.job.clone(), took, item.facts.opened.is_some()));
                 if sure {
                     self.ticked.remove(&key(&item.job));
                 }
@@ -963,14 +1028,16 @@ impl App {
             self.book.settings.drive_speed = (copy_speed / 1e6).round().max(1.0) as u32;
         }
         if !learned.is_empty() || !times.is_empty() {
-            for (job, took) in times {
+            for (job, took, window) in times {
                 // How long a command takes hardly depends on the PC.
                 let (usual, slowness) = match &job {
                     Job::App(done) => (self.book.apps.iter_mut().find(|a| a.id == done.id).map(|a| &mut a.usual), self.pc.slowness()),
                     Job::Command(done) => (self.book.commands.iter_mut().find(|c| c.id == done.id).map(|c| &mut c.usual), 1.0),
                 };
                 if let Some(usual) = usual {
-                    *usual = eta::learn(*usual, took, slowness);
+                    // Until its window opens a command mostly waits for the internet, so the last
+                    // time says the most. Older ones went on until someone had closed the window.
+                    *usual = eta::learn(if window { 0 } else { *usual }, took, slowness);
                 }
             }
             for (id, name) in learned {
@@ -1042,6 +1109,7 @@ impl App {
             return;
         }
         let has_apps = jobs.iter().any(|j| matches!(j, Job::App(_)));
+        let shell = jobs.iter().any(|j| matches!(j, Job::Command(c) if c.runs == Runs::PowerShell));
         if has_apps && !self.guarded() {
             self.held = Some(jobs);
             return;
@@ -1062,7 +1130,9 @@ impl App {
             no_guard: self.no_guard.take(),
             session: self.session.clone(),
         };
-        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), places: Places::here(), extras };
+        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), places: Places::here(), extras, dhaka: !settings.no_time_zone, ready: Arc::new(Mutex::new(if shell && !has_apps { self.ready.take() } else { None })) };
+        // On this PC every number is still to be typed.
+        self.taken.clear();
         self.queue = Some(Queue::start(jobs, self.folders.clone(), setup, move || ctx.request_repaint()));
         self.settled = false;
         self.busy_flag.store(true, Ordering::Relaxed);
@@ -1282,10 +1352,17 @@ impl App {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.receive();
+        self.keep_ready();
         self.fit_icons();
         if self.dialog.is_some() {
             // The page behind a question stays where it is.
             ui.input_mut(|i| [Key::Home, Key::End, Key::PageUp, Key::PageDown].map(|key| i.consume_key(Modifiers::NONE, key)));
+        }
+        // Questions, errors and the end need the whole window.
+        if self.dialog.is_some() || !self.troubles.is_empty() || self.closing || self.ending {
+            self.bar = None;
+        } else if self.bar.is_some() {
+            return self.bar_page(ui);
         }
         let full = ui.ctx().viewport_rect();
         let mut area = Area { full, left: MARGIN, right: full.right() - MARGIN, foot: full.bottom() - MARGIN - kit::PILL_H };
@@ -1306,6 +1383,7 @@ impl App {
             View::Inside => self.inside_page(ui, area),
             View::Download => self.download_page(ui, area),
             View::Updates => self.updates_page(ui, area),
+            View::MoreCommands => self.more_commands_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
             View::EditShop => self.edit_shop_page(ui, area),
             View::Wallpapers => self.walls_page(ui, area),

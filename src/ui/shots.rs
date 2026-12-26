@@ -8,7 +8,8 @@ use super::{
     shop::{Behind, SiteRow},
 };
 use crate::{
-    Painter, book,
+    Painter,
+    book::{self, Runs},
     files::{Record, hash_text},
     bookmarks::Bookmark,
     guard,
@@ -45,7 +46,7 @@ fn sample(root: &book::Folders) -> book::Book {
         files: vec![Record { path: format!("{}-setup.exe", name.split(' ').next().unwrap()), size: mb << 20, sha256: String::new() }],
         ..book::App::default()
     };
-    let command = |name: &str, script: &str| book::Command { id: book::new_id(name, [].into_iter()), name: name.into(), script: script.into(), presets: vec![], sha256: hash_text(script), usual: 0 };
+    let command = |name: &str, script: &str| book::Command { id: book::new_id(name, [].into_iter()), name: name.into(), script: script.into(), sha256: hash_text(script), ..book::Command::default() };
     let _ = root;
     book::Book {
         apps: vec![
@@ -170,7 +171,8 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
         Some(((w, h), scale)) => (w, h, scale),
         None => ((size.0 as f32 * scale) as usize, (size.1 as f32 * scale) as usize, scale),
     };
-    let real = crate::screen::scale(w as u32, h as u32, scale);
+    // The small bar isn't a small page.
+    let real = if name.ends_with("-bar") { scale } else { crate::screen::scale(w as u32, h as u32, scale) };
     let ctx = Context::default();
     ctx.options_mut(|o| o.zoom_factor = real / scale);
     let mut app = App::new(&ctx, folders.clone());
@@ -191,6 +193,8 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
     // The edit page looks into the folder of its app.
     let root = std::mem::replace(&mut app.folders.root, app.folders.work.join("drive"));
     set(&mut app);
+    // No picture needs a real PowerShell behind it.
+    app.readying = true;
     if app.edit_app.is_none() {
         app.folders.root = root;
     } else if let Some(saved) = app.edit_app.as_ref().filter(|e| !e.new && !e.folder.differs()).and_then(|e| app.book.apps.iter().find(|a| a.id == e.app.id)) {
@@ -281,6 +285,55 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.edit_command = Some(EditCommand { command: a.book.commands[0].clone(), new: false, preset: String::new() });
         a.view = View::EditCommand;
     });
+    // What a command prints while it runs, alone and among others, and one with its own window.
+    const DISM: &str = "Deployment Image Servicing and Management tool\nVersion: 10.0.19041.3636\n\nImage Version: 10.0.19045.5011\n\n[==========================100.0%==========================]\nThe restore operation completed successfully.\nThe operation completed successfully.\n\nBeginning system scan.  This process will take some time.\n\nBeginning verification phase of system scan.\nVerification 43% complete.";
+    let printing = |a: &mut App, over: bool, names: &[&str]| {
+        let states = names.iter().map(|n| {
+            let one = crate::starter::commands().into_iter().find(|c| c.name == *n).unwrap().command("x".into());
+            let live = *n == "Repair Windows files";
+            (Job::Command(one), if over { done(412, "") } else if live { ago(131) } else { State::Queued }, if live { DISM } else { "" })
+        }).collect();
+        run(a, over, false, states);
+    };
+    let alone = |a: &mut App| printing(a, false, &["Repair Windows files"]);
+    let among = |a: &mut App| printing(a, false, &["Repair Windows files", "Clear the printer queue", "Sync the clock"]);
+    let window = |a: &mut App| {
+        let c = Job::Command(a.book.commands[0].clone());
+        run(a, false, false, vec![(c, ago(40), "")]);
+        a.queue.as_ref().unwrap().run.lock().unwrap().items[0].facts.opened = Some(Duration::from_millis(6240));
+    };
+    let more = |a: &mut App| {
+        a.open_more_commands();
+        a.wanted.extend(["Repair Windows files", "Sync the clock"].map(String::from));
+    };
+    let of_type = |a: &mut App, runs: Runs| {
+        let name = if runs == Runs::Clock { "Sync the clock" } else { "Reset the network" };
+        let command = crate::starter::commands().into_iter().find(|c| c.name == name).unwrap().command("x".into());
+        a.book.commands.push(command.clone());
+        a.edit_command = Some(EditCommand { command, new: false, preset: String::new() });
+        a.view = View::EditCommand;
+    };
+    shoot(dir, "G0-more-commands", normal, 1.0, Some(Pos2::new(200.0, 200.0)), f, more);
+    shoot(dir, "G1-smallest-more-commands", (760, 560), 1.0, None, f, more);
+    shoot(dir, "G2-tiny-more-commands", (456, 900), 1.0, None, f, more);
+    let stocked = |a: &mut App| {
+        crate::starter::stock(&mut a.book);
+        a.view = View::Commands;
+    };
+    shoot(dir, "G3-commands-stocked", normal, 1.0, Some(Pos2::new(500.0, 236.0)), f, stocked);
+    shoot(dir, "GF-tall-commands-stocked", (1000, 1000), 1.0, None, f, stocked);
+    shoot(dir, "GD-tiny-commands-stocked", (456, 900), 1.0, None, f, stocked);
+    shoot(dir, "GE-smallest-commands-stocked", (760, 560), 1.0, None, f, stocked);
+    shoot(dir, "G4-command-prints", normal, 1.0, None, f, alone);
+    shoot(dir, "G5-smallest-command-prints", (760, 560), 1.0, None, f, alone);
+    shoot(dir, "G6-command-prints-among-others", normal, 1.0, None, f, among);
+    shoot(dir, "G7-tiny-command-prints", (456, 900), 1.0, None, f, among);
+    shoot(dir, "G8-command-with-its-window", normal, 1.0, None, f, window);
+    shoot(dir, "G9-command-printed", normal, 1.0, None, f, |a| printing(a, true, &["Repair Windows files"]));
+    shoot(dir, "GA-edit-cmd", normal, 1.0, None, f, |a| of_type(a, Runs::Cmd));
+    shoot(dir, "GB-edit-clock", normal, 1.0, None, f, |a| of_type(a, Runs::Clock));
+    shoot(dir, "GC-tiny-edit-cmd", (456, 900), 1.0, None, f, |a| of_type(a, Runs::Cmd));
+
     shoot(dir, "07-files", normal, 1.0, None, f, |a| {
         a.guard.as_mut().unwrap().excluded = true;
         a.view = View::Maintenance;
@@ -749,6 +802,54 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         let states = vec![(j(1), done(6, ""), ""), (j(5), ago(12), ""), (j(6), State::Queued, "")];
         run(a, false, false, states);
     };
+    // The same one, copied in blocks.
+    let in_blocks = |a: &mut App| {
+        a.book.apps[5].license = "3627-73387-38383".into();
+        a.book.apps[5].license_blocks = true;
+    };
+    let copied = |a: &mut App, n: usize| {
+        let app = a.book.apps[5].clone();
+        (0..n).for_each(|_| a.copy_license(&app, None));
+        a.bar = None;
+    };
+    let blocks_page = |a: &mut App| {
+        in_blocks(a);
+        a.edit_app = Some(edit(a, 5));
+        a.view = View::EditApp;
+    };
+    let blocks_run = |a: &mut App| {
+        in_blocks(a);
+        copied(a, 1);
+        let j = |i: usize| Job::App(a.book.apps[i].clone());
+        let states = vec![(j(1), done(6, ""), ""), (j(5), ago(12), ""), (j(6), State::Queued, "")];
+        run(a, false, false, states);
+    };
+    let bar = |a: &mut App| {
+        blocks_run(a);
+        let app = a.book.apps[5].clone();
+        a.copy_license(&app, None);
+    };
+    shoot(dir, "H0-blocks-edit", normal, 1.0, None, f, blocks_page);
+    shoot(dir, "H1-blocks-run", normal, 1.0, None, f, blocks_run);
+    shoot(dir, "H2-tiny-blocks-edit", (456, 900), 1.0, None, f, blocks_page);
+    shoot(dir, "H3-tiny-blocks-run", (456, 900), 1.0, None, f, blocks_run);
+    shoot(dir, "H4-smallest-blocks-edit", (760, 560), 1.0, None, f, blocks_page);
+    shoot(dir, "H5-bar", (500, 56), 1.0, None, f, bar);
+    let long = |a: &mut App| {
+        in_blocks(a);
+        a.book.apps[5].license = "ABCDE-12345-FGHIJ-67890-KLMNO-24680-PQRST".into();
+        let app = a.book.apps[5].clone();
+        (0..3).for_each(|_| a.copy_license(&app, None));
+    };
+    shoot(dir, "H6-long-bar", (640, 96), 1.0, None, f, long);
+    shoot(dir, "H7-large-bar", (500, 56), 1.5, None, f, bar);
+    shoot(dir, "H8-tiny-long-blocks-run", (456, 900), 1.0, None, f, |a| {
+        long(a);
+        a.bar = None;
+        let app = Job::App(a.book.apps[5].clone());
+        run(a, false, false, vec![(app, ago(12), "")]);
+    });
+
     shoot(dir, "A0-license-edit", normal, 1.0, None, f, license_page);
     shoot(dir, "A1-license-run", normal, 1.0, None, f, license_run);
     shoot(dir, "A2-tiny-license-edit", (456, 900), 1.0, None, f, license_page);
@@ -1108,7 +1209,7 @@ mod tests {
         (first.silent, first.args, first.files[0].size) = (false, String::new(), 5);
         stock(&app.folders, first);
         // Its switch, its field and "Copy" above them.
-        let (switch, number, copy) = ((952.0, 458.0), (700.0, 458.0), (956.0, 424.0));
+        let (switch, number, copy) = ((470.0, 458.0), (200.0, 458.0), (474.0, 424.0));
         app.open_app(app.book.apps[0].clone(), false);
         looked(&mut app, &mut hand);
         hand.click(&mut app, switch.0, switch.1);
@@ -1136,6 +1237,124 @@ mod tests {
         hand.click(&mut app, switch.0, switch.1);
         hand.click(&mut app, 892.0, FOOT);
         assert_eq!((app.view, app.book.apps[0].license.as_str()), (View::Apps, ""));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_license_number_is_copied_in_blocks_from_a_small_bar() {
+        let (mut app, mut hand, base) = long_app("license blocks");
+        app.book.apps.truncate(1);
+        let first = &mut app.book.apps[0];
+        (first.silent, first.args, first.license, first.files[0].size) = (false, String::new(), "3627-73387-38383".into(), 5);
+        stock(&app.folders, first);
+        let state = |app: &App| app.taken.get("3627-73387-38383").map(|t| t.state());
+
+        // The switch is beside the number.
+        app.open_app(app.book.apps[0].clone(), false);
+        looked(&mut app, &mut hand);
+        hand.click(&mut app, 952.0, 458.0);
+        hand.click(&mut app, 892.0, FOOT);
+        assert!(app.view == View::Apps && app.book.apps[0].license_blocks);
+        assert!(book::Book::load(&app.folders).0.apps[0].license_blocks);
+
+        // "Copy next" in its row, which turns the window into the bar.
+        let run = |app: &mut App| {
+            let item = Item { state: State::Running(Instant::now()), ..Item::new(Job::App(app.book.apps[0].clone())) };
+            app.queue = Some(Queue::pretend(Run { items: vec![item], started: Some(Instant::now()), ..Run::default() }));
+            (app.settled, app.view) = (true, View::Run);
+        };
+        run(&mut app);
+        hand.wait(&mut app);
+        hand.click(&mut app, 326.0, 166.0);
+        assert_eq!((state(&app), app.is_bar()), (Some((vec![0], 1)), true));
+        assert!(!app.toasts.shows("Copied"), "the block says it itself");
+
+        // The bar is only as large as it has to be, and gets another line where there's no room.
+        let [wide, high] = app.bar_size(1900.0);
+        assert!((450.0..620.0).contains(&wide) && high == 56.0, "{wide} x {high}");
+        let [narrow, higher] = app.bar_size(440.0);
+        assert!(narrow <= 443.0 && higher > high, "{narrow} x {higher}");
+
+        // Its own buttons are at the right, here in the middle of a window that hasn't shrunk.
+        hand.wait(&mut app);
+        let (next, back) = ((934.0, 340.0), (814.0, 340.0));
+        hand.click(&mut app, next.0, next.1);
+        assert_eq!(state(&app), Some((vec![0, 1], 2)));
+        hand.click(&mut app, 80.0, 28.0);
+        assert_eq!(state(&app), Some((vec![0, 1], 1)), "a block that's clicked is copied again");
+        hand.click(&mut app, back.0, back.1);
+        assert!(!app.is_bar() && app.view == View::Run);
+
+        // A question needs the whole window.
+        hand.click(&mut app, 326.0, 166.0);
+        assert!(app.is_bar());
+        app.dialog = Some(Dialog::Restart);
+        hand.wait(&mut app);
+        assert!(!app.is_bar() && app.dialog.is_some());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn ready_made_commands_are_ticked_and_added() {
+        let (mut app, mut hand, base) = long_app("ready-made commands");
+        app.readying = true;
+        app.book.commands.clear();
+        app.go(View::Commands);
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!(app.view, View::MoreCommands);
+        // Nothing ticked, nothing to add.
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!(app.view, View::MoreCommands);
+        for x in [200.0, 500.0, 500.0, 820.0] {
+            hand.click(&mut app, x, 122.0);
+        }
+        hand.click(&mut app, 892.0, FOOT);
+        let all = crate::starter::commands();
+        assert_eq!((app.view, app.book.commands.len()), (View::Commands, 2));
+        assert!(all[0].is(&app.book.commands[0]) && all[2].is(&app.book.commands[1]));
+        assert!(app.book.commands.iter().all(|c| c.intact()), "they can be run right away");
+        assert_eq!(book::Book::load(&app.folders).0.commands, app.book.commands);
+
+        // The ones on the list aren't offered again.
+        app.open_more_commands();
+        hand.wait(&mut app);
+        hand.click(&mut app, 200.0, 122.0);
+        assert!(app.wanted.len() == 1 && app.wanted.contains(&all[1].name), "{:?}", app.wanted);
+        // What there is to know about one is on the list too, until it's rewritten.
+        let mut one = all[0].clone().command("x".into());
+        assert_eq!(app.about_command(&one), "Takes 10 minutes or more");
+        one.script.push_str(" /quiet");
+        assert_eq!(app.about_command(&one), "");
+
+        // One of your own, for cmd.
+        hand.click(&mut app, 108.0, FOOT);
+        assert_eq!(app.view, View::EditCommand);
+        hand.click(&mut app, 160.0, 188.0);
+        assert_eq!(app.edit_command.as_ref().unwrap().command.runs, Runs::Cmd);
+        hand.click(&mut app, 200.0, 134.0);
+        hand.frame(&mut app, Event::Text("Say hello".into()));
+        hand.click(&mut app, 300.0, 300.0);
+        hand.frame(&mut app, Event::Text("echo hello".into()));
+        hand.click(&mut app, 892.0, FOOT);
+        let last = app.book.commands.last().unwrap().clone();
+        assert_eq!((app.view, last.name.as_str(), last.script.as_str(), last.runs), (View::Commands, "Say hello", "echo hello", Runs::Cmd));
+
+        // With all of them on the list there's nothing to pick from.
+        assert!(crate::starter::stock(&mut app.book) && app.save());
+        app.open_more_commands();
+        assert_eq!(app.view, View::EditCommand);
+
+        // The app does that by itself with a list from before, and only once.
+        let mut old = book::Book::load(&app.folders).0;
+        old.settings.ready_made = false;
+        old.commands.truncate(1);
+        old.save(&app.folders).unwrap();
+        let mut app = App::new(&Context::default(), app.folders.clone());
+        assert_eq!(app.book.commands.len(), all.len());
+        app.book.commands.pop();
+        assert!(app.save());
+        assert_eq!(App::new(&Context::default(), app.folders.clone()).book.commands.len(), all.len() - 1);
         let _ = std::fs::remove_dir_all(base);
     }
 

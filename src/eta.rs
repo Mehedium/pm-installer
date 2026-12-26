@@ -45,7 +45,8 @@ pub fn left(run: &Run, limit: usize, slowness: f32) -> f32 {
     // Finished ones tell whether this PC is quicker or slower than the times on record.
     let (mut real, mut thought) = (20.0, 20.0);
     for item in &run.items {
-        if let State::Done { took, .. } = item.state {
+        // A command says nothing about how fast this PC installs.
+        if let (State::Done { took, .. }, Job::App(_)) = (&item.state, &item.job) {
             real += took.as_secs_f32();
             thought += usual(&item.job, slowness);
         }
@@ -58,6 +59,10 @@ pub fn left(run: &Run, limit: usize, slowness: f32) -> f32 {
     let mut queue: Vec<(&Item, f32)> = Vec::new();
     let mut commands = 0.0;
     for item in &run.items {
+        // What's left of a command with a window of its own is up to whoever sits in front of it.
+        if item.facts.opened.is_some() {
+            continue;
+        }
         let expected = usual(&item.job, slowness) * pace;
         let running = match item.state {
             // One that takes longer than usual still has some way to go.
@@ -99,6 +104,12 @@ pub fn left(run: &Run, limit: usize, slowness: f32) -> f32 {
         }
     }
     end + commands
+}
+
+/// Whether there's anything to go by. Nobody knows how long a command takes that never ran before,
+/// or one that has opened a window of its own.
+pub fn known(run: &Run) -> bool {
+    !run.items.iter().any(|i| matches!((&i.job, &i.state), (Job::Command(c), State::Running(_)) if c.usual == 0 || i.facts.opened.is_some()))
 }
 
 /// `about 3 min`. Rounded, since it's only ever an estimate.
@@ -148,6 +159,21 @@ mod tests {
         // A PC that turns out to be slow makes the rest take longer.
         let slow = State::Done { took: Duration::from_secs(60), sure: true, restart: false };
         assert!(left(&run(vec![item(Kind::Nsis, 10, slow), item(Kind::Nsis, 10, State::Queued)]), 1, 1.0) > 20.0);
+    }
+
+    #[test]
+    fn a_command_is_only_timed_until_its_window_opens() {
+        use crate::book::Command;
+        let command = |usual: u32, state: State| Item { state, ..Item::new(Job::Command(Command { usual, ..Command::default() })) };
+        let going = || State::Running(Instant::now() - Duration::from_secs(4));
+        let run = |items: Vec<Item>| Run { items, ..Run::default() };
+        let one = run(vec![command(10, going()), command(5, State::Queued)]);
+        assert!(known(&one) && (left(&one, 1, 1.0) - 11.0).abs() < 1.0);
+        assert!(!known(&run(vec![command(0, going())])) && known(&run(vec![command(0, State::Queued)])));
+        let mut open = command(10, going());
+        open.facts.opened = Some(Duration::from_secs(3));
+        let one = run(vec![open, command(5, State::Queued)]);
+        assert!(!known(&one) && left(&one, 1, 1.0) == 5.0);
     }
 
     #[test]

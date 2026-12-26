@@ -4,10 +4,12 @@ mod bookmarks;
 mod cleanup;
 mod commands;
 mod drivers;
+mod hands;
 pub mod kit;
 mod license;
 mod links;
 mod pages;
+mod parts;
 mod shop;
 #[cfg(feature = "dev")]
 pub mod shots;
@@ -18,10 +20,12 @@ mod work;
 use crate::{
     book::{self, Book, Folders, Runs},
     bookmarks::Bookmark,
+    check,
     eta,
     folder::{self, Folder},
     guard, icons, installer, logs,
     pc::Pc,
+    power,
     queue::{Item, Job, Queue, Setup, State},
     shell,
     shop::{Card, Logo, Places, Shop},
@@ -41,9 +45,10 @@ use crate::{
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
 use cleanup::Cleanup;
-use drivers::{Doing, Drivers};
+use drivers::Drivers;
 use license::{Bar, Taken};
 use links::{Fetch, Updates};
+use parts::Checkup;
 use shop::{Behind, SiteRow};
 use starters::Shelf;
 use sync::Sync;
@@ -77,10 +82,12 @@ pub enum View {
     MoreCommands,
     EditCommand,
     EditShop,
-    Wallpapers,
     Bookmarks,
     Specs,
-    Drivers,
+    /// Troubleshooting, with every part of the PC.
+    Parts,
+    /// One of them.
+    Part,
     Cleanup,
     Logs,
     Log,
@@ -98,8 +105,6 @@ pub enum Ask {
     Wallpaper(usize, usize),
     Bookmarks,
     MainFolder,
-    /// A zip with drivers in it, or the .inf of one.
-    Drivers,
 }
 
 enum Msg {
@@ -148,13 +153,23 @@ enum Msg {
     /// What a sync is at, and how much is done.
     Syncing(String, f32),
     Synced(Box<crate::sync::Outcome>),
-    /// What doesn't work on this PC, and the drivers on the drive.
-    Devices(Box<crate::drivers::Found>, Arc<drivers::Read>),
+    /// What doesn't work on this PC.
+    Devices(Box<crate::drivers::Found>),
     /// There's a network now.
     Connected,
     /// What's going on with the drivers, and how much is done.
     Driving(String, Option<f32>),
-    Driven(Box<drivers::Done>),
+    Driven(Box<Result<crate::drivers::Came, Trouble>>),
+    /// What a test or a step of a fix is at, and how much is done.
+    Testing(String, Option<f32>),
+    Tested(check::Part, Box<check::Outcome>),
+    /// Which step of the fix of a part that was, and how it went.
+    Stepped(check::Part, usize, Box<Result<check::fix::Did, Trouble>>),
+    /// From a test that needs someone. The number tells which visit to its page it's from.
+    Hands(u32, hands::News),
+    /// What the batteries do right now.
+    Batteries(Vec<Block>),
+    Wrong(Box<Trouble>),
     /// What can be removed from this PC.
     Bloat(Vec<crate::bloat::Bloat>, Option<Trouble>),
     /// What's being removed, and how much is done.
@@ -181,11 +196,15 @@ enum Update {
 enum Dialog {
     DeleteApp(String),
     DeleteCommand(String),
-    DeleteDrivers(String),
     /// The ones that are ticked.
     RemoveApps,
     CloseWhileBusy,
     Restart,
+    /// A step of a fix that costs something.
+    Step(check::Part, usize),
+    StartupOptions,
+    /// This much is in the battery, and there's no charger.
+    LowBattery(u32, Vec<Job>),
     CancelOne(usize),
     CancelAll,
     CantClear(Trouble),
@@ -282,6 +301,8 @@ struct EditShop {
     /// Something was put on this PC or changed on it already.
     here: bool,
     busy: bool,
+    /// Shows the wallpapers.
+    pictures: bool,
 }
 
 #[derive(Default)]
@@ -289,6 +310,8 @@ struct EditWalls {
     pairs: Vec<Pair>,
     /// Small versions of the pictures. None for one that can't be read.
     thumbs: HashMap<PathBuf, Option<TextureHandle>>,
+    /// Those of the ones on the drive are read, or on their way.
+    read: bool,
     /// They're on their way to the drive.
     busy: bool,
 }
@@ -389,6 +412,9 @@ pub struct App {
     estimate: Option<(BTreeSet<String>, f32)>,
     sync: Sync,
     drivers: Drivers,
+    checkup: Checkup,
+    /// When the batteries were last asked, while their card is shown.
+    asked_batteries: Option<Instant>,
     cleanup: Cleanup,
     update: Update,
     /// The user is waiting for the answer, so a failure has to be shown.
@@ -435,7 +461,8 @@ impl App {
         kit::install(ctx);
         let (mut book, trouble) = Book::load(&folders);
         // A folder that's still empty stays so until there's something to save.
-        if starter::stock(&mut book) && folders.root.join("apps.toml").exists() {
+        let retired = starter::retire(&mut book);
+        if (starter::stock(&mut book) || retired) && folders.root.join("apps.toml").exists() {
             let _ = book.save(&folders);
         }
         crate::sync::mend_all(&folders.root, &book);
@@ -494,6 +521,8 @@ impl App {
             estimate: None,
             sync: Sync::default(),
             drivers: Drivers::default(),
+            checkup: Checkup::default(),
+            asked_batteries: None,
             cleanup: Cleanup::default(),
             update: Update::Never,
             update_asked: false,
@@ -555,8 +584,8 @@ impl App {
         if view == View::Maintenance {
             self.look_for_drive();
         }
-        if view == View::Drivers {
-            self.look_at_drivers();
+        if view != View::Part {
+            self.checkup.hands.stop();
         }
         if view == View::Cleanup {
             self.look_at_bloat();
@@ -798,8 +827,8 @@ impl App {
 
     fn read_specs(&mut self) {
         if !std::mem::replace(&mut self.reading_specs, true) {
-            let work = self.folders.work.clone();
-            self.spawn(move |send| send(Msg::Specs(specs::read(&work))));
+            let (here, work) = (self.checkup.here.clone(), self.folders.work.clone());
+            self.spawn(move |send| send(Msg::Specs(specs::read(&here, &work))));
         }
     }
 
@@ -832,7 +861,7 @@ impl App {
                     self.guard = Some(status);
                     self.guard_busy = false;
                     if let Some(jobs) = self.held.take() {
-                        self.install(jobs);
+                        self.install_for_sure(jobs);
                     }
                 }
                 Msg::GuardChanged(result) => {
@@ -999,10 +1028,16 @@ impl App {
                 Msg::Syncing(name, share) => self.sync_step(name, share),
                 Msg::Synced(out) => self.synced(*out),
                 Msg::Taken(result) => self.taken(result),
-                Msg::Devices(found, read) => self.devices_seen(*found, read),
+                Msg::Devices(found) => self.devices_seen(*found),
                 Msg::Connected => self.look_at_drivers(),
                 Msg::Driving(said, share) => self.driving(said, share),
-                Msg::Driven(done) => self.driven(*done),
+                Msg::Driven(came) => self.driven(*came),
+                Msg::Testing(said, share) => self.testing_on(said, share),
+                Msg::Tested(part, outcome) => self.tested(part, *outcome),
+                Msg::Stepped(part, index, result) => self.stepped(part, index, *result),
+                Msg::Hands(visit, news) => self.hands_heard(visit, news),
+                Msg::Batteries(now) => specs::put_batteries(&mut self.specs, now),
+                Msg::Wrong(why) => self.complain(*why),
                 Msg::Bloat(list, trouble) => self.bloat_seen(list, trouble),
                 Msg::Removing(said, share) => self.removing(said, share),
                 Msg::Removed(gone) => self.removed(*gone),
@@ -1151,6 +1186,21 @@ impl App {
 
     /// Starts a run, with the installer folders excluded from Windows Defender if they should be.
     fn install(&mut self, jobs: Vec<Job>) {
+        /// Less than this may not last until the last app is in.
+        const LOW: u32 = 30;
+        if jobs.is_empty() || self.wait_to_install() {
+            return;
+        }
+        if jobs.iter().any(|j| matches!(j, Job::App(_)))
+            && let (false, Some(percent @ ..LOW)) = power::line(&self.checkup.here)
+        {
+            self.dialog = Some(Dialog::LowBattery(percent, jobs));
+            return;
+        }
+        self.install_for_sure(jobs);
+    }
+
+    fn install_for_sure(&mut self, jobs: Vec<Job>) {
         if jobs.is_empty() || self.wait_to_install() {
             return;
         }
@@ -1169,14 +1219,14 @@ impl App {
             bookmarks: if whole && !settings.no_bookmarks { self.book.bookmarks.clone() } else { Vec::new() },
             card: (whole && !shop.paused && !shop.is_empty()).then(|| Card::new(shop, &self.folders)),
             sites: if whole && !shop.paused { self.book.websites.iter().map(|w| Site::load(w, &self.folders)).collect() } else { Vec::new() },
-            clock: whole && !settings.no_time_zone,
-            icons: whole && !settings.no_desktop_icons,
+            clock: whole,
+            icons: whole,
             wall: if whole && settings.wallpapers { Wall::any(&self.book.wallpapers, &self.folders) } else { None },
             order: if whole { self.book.apps.iter().map(|a| a.id.clone()).collect() } else { Vec::new() },
             no_guard: self.no_guard.take(),
             session: self.session.clone(),
         };
-        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), places: Places::here(), extras, dhaka: !settings.no_time_zone, ready: Arc::new(Mutex::new(if shell && !has_apps { self.ready.take() } else { None })) };
+        let setup = Setup { pc: self.pc.clone(), copy_speed: self.drive_speed(), places: Places::here(), extras, ready: Arc::new(Mutex::new(if shell && !has_apps { self.ready.take() } else { None })) };
         // On this PC every number is still to be typed.
         self.taken.clear();
         self.queue = Some(Queue::start(jobs, self.folders.clone(), setup, move || ctx.request_repaint()));
@@ -1367,7 +1417,6 @@ impl App {
             }
             Ask::Wallpaper(pair, place) => self.wall_picked(pair, place, path),
             Ask::Bookmarks => self.import_bookmarks(&path),
-            Ask::Drivers => self.drive(Doing::Add(path)),
             Ask::MainFolder => {
                 let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Copying) else { return };
                 self.book.settings.main_folder = path.to_string_lossy().into_owned();
@@ -1405,6 +1454,11 @@ impl App {
             // The page behind a question stays where it is.
             ui.input_mut(|i| [Key::Home, Key::End, Key::PageUp, Key::PageDown].map(|key| i.consume_key(Modifiers::NONE, key)));
         }
+        if self.dialog.is_some() || !self.troubles.is_empty() {
+            self.checkup.hands.full = None;
+        } else if self.fills_screen() {
+            return self.full_page(ui);
+        }
         // Questions, errors and the end need the whole window.
         if self.dialog.is_some() || !self.troubles.is_empty() || self.closing || self.ending {
             self.bar = None;
@@ -1433,10 +1487,10 @@ impl App {
             View::MoreCommands => self.more_commands_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
             View::EditShop => self.edit_shop_page(ui, area),
-            View::Wallpapers => self.walls_page(ui, area),
             View::Bookmarks => self.bookmarks_page(ui, area),
             View::Specs => self.specs_page(ui, area),
-            View::Drivers => self.drivers_page(ui, area),
+            View::Parts => self.parts_page(ui, area),
+            View::Part => self.part_page(ui, area),
             View::Cleanup => self.cleanup_page(ui, area),
             View::Logs => self.logs_page(ui, area),
             View::Log => self.log_page(ui, area),
@@ -1461,13 +1515,8 @@ impl App {
         let (title, body, other, yes, look) = match dialog {
             Dialog::DeleteApp(id) => (format!("Delete {}?", name(id)), "Its files are deleted from the drive too.".into(), "Cancel", "Delete", Look::Danger),
             Dialog::DeleteCommand(id) => (format!("Delete {}?", name(id)), String::new(), "Cancel", "Delete", Look::Danger),
-            Dialog::DeleteDrivers(id) => {
-                let saved = self.book.drivers.iter().find(|s| s.id == *id);
-                let of_a_pc = saved.is_some_and(|s| !s.model.is_empty());
-                (format!("Delete the drivers of {}?", saved.map_or("", |s| s.name.as_str())), if of_a_pc { "If that PC was wiped since, they can't be saved again.".into() } else { String::new() }, "Cancel", "Delete", Look::Danger)
-            }
-            Dialog::CloseWhileBusy if matches!(self.drivers.job, Some((Doing::PutBack | Doing::Online, ..))) => ("Close while drivers are being installed?".into(), "The ones that are in already stay. The one it's at may not work until it's installed again.".into(), "Keep going", "Close", Look::Danger),
-            Dialog::CloseWhileBusy if matches!(self.drivers.job, Some((Doing::Save, ..))) => ("Close while the drivers are being saved?".into(), "They won't be on the drive.".into(), "Keep going", "Close", Look::Danger),
+            Dialog::CloseWhileBusy if self.drivers.job.is_some() => ("Close while drivers are being installed?".into(), "The ones that are in already stay. The one it's at may not work until it's installed again.".into(), "Keep going", "Close", Look::Danger),
+            Dialog::CloseWhileBusy if self.checkup.job.as_ref().is_some_and(|j| j.step.is_some()) => ("Close in the middle of a fix?".into(), "What it's at may be left halfway.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if self.cleanup.job.is_some() => ("Close while apps are being removed?".into(), "What's gone already stays gone. The one it's at may leave parts behind.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if self.syncing() => ("Close while it's still syncing?".into(), "What was copied already stays. The next sync goes on from there.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if !self.busy() => ("Close while it's still working?".into(), "What isn't finished is thrown away. Installers that were there before stay.".into(), "Keep going", "Close", Look::Danger),
@@ -1477,6 +1526,12 @@ impl App {
                 (title, body, "Cancel", "Remove", Look::Danger)
             }
             Dialog::Restart => ("Restart this PC now?".into(), String::new(), "Later", "Restart", Look::Primary),
+            Dialog::Step(part, index) => {
+                let step = &check::fix::steps(*part)[*index];
+                (format!("{}?", step.name), step.ask.into(), "Not now", "Go ahead", Look::Danger)
+            }
+            Dialog::StartupOptions => ("Show the startup options?".into(), check::fix::OPTIONS.ask.into(), "Not now", "Restart", Look::Primary),
+            Dialog::LowBattery(percent, _) => (format!("Only {percent}% left in the battery"), "If it runs out halfway, apps may be left broken. Plug in the charger first.".into(), "Cancel", "Install anyway", Look::Danger),
             Dialog::CancelOne(_) => ("Stop Windows Installer halfway?".into(), "It's changing this PC right now. Parts of the app may be left behind, and the PC should be restarted before you try again.".into(), "Keep going", "Stop it", Look::Danger),
             Dialog::CancelAll => ("Cancel everything that isn't finished?".into(), "Apps that are halfway may leave parts behind. Finished ones stay.".into(), "Keep going", "Cancel all", Look::Danger),
             Dialog::DeleteLogs(which, before) => {
@@ -1565,7 +1620,10 @@ impl App {
                 self.save();
                 self.go(View::Commands);
             }
-            (Dialog::DeleteDrivers(id), true) => self.delete_drivers(&id),
+            (Dialog::Step(part, index), true) => self.start_step(part, index),
+            (Dialog::Step(..), false) => self.refuse_step(),
+            (Dialog::StartupOptions, true) => self.startup_options(),
+            (Dialog::LowBattery(_, jobs), true) => self.install_for_sure(jobs),
             (Dialog::RemoveApps, true) => self.remove_bloat(),
             (Dialog::CloseWhileBusy, true) => self.end(),
             (Dialog::CloseWhileBusy, false) => self.relaunch = false,
@@ -1573,9 +1631,8 @@ impl App {
             (Dialog::CancelAll, true) => _ = self.queue.as_ref().map(|q| q.cancel_all()),
             (Dialog::Restart, true) => {
                 #[cfg(feature = "dev")]
-                if crate::demo::on() {
-                    return self.say("The real app would restart the PC now");
-                }
+                return self.say("The real app would restart the PC now");
+                #[cfg(not(feature = "dev"))]
                 match std::process::Command::new("shutdown.exe").args(["/r", "/t", "5"]).spawn() {
                     Ok(_) => self.leave(),
                     Err(e) => self.complain(Trouble::io("The restart didn't start", &e)),

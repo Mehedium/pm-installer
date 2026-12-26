@@ -1,10 +1,10 @@
-//! The shop's own pages: its details with the websites it puts on the desktop, and the wallpapers.
-//! A password can keep both closed, and the switches that belong to them.
+//! The shop's own page: its details with the websites it puts on the desktop, and the wallpapers. A
+//! password can keep it closed, and the switches that belong to it.
 
 use super::{
     App, Area, Ask, Dialog, EditShop, EditWalls, LOGO, Msg, View,
     kit::{self, DIM, Look, TEXT, body, line},
-    pages::{BLOCK, LAST, PAD, Part, TOP, grid, heading, plural, row, scroll, small},
+    pages::{BLOCK, HEAD, LAST, PAD, Part, TOP, grid, heading, plural, row, scroll, small},
 };
 use crate::{
     book::new_id,
@@ -27,7 +27,6 @@ const ABOVE: f32 = kit::SMALL_H + 10.0;
 pub(super) enum Behind {
     Shop,
     ShopSwitch,
-    Walls,
     WallsSwitch,
 }
 
@@ -53,7 +52,7 @@ fn site_key(address: &str) -> String {
     format!("?site {address}")
 }
 
-/// Nobody gets to see these pages without the password, if there's one.
+/// Nobody gets to see this page without the password, if there's one. It's asked for once.
 impl App {
     pub(super) fn locked(&self) -> bool {
         !self.unlocked && !self.book.settings.password.is_empty()
@@ -67,7 +66,6 @@ impl App {
         }
         match what {
             Behind::Shop => self.open_shop(),
-            Behind::Walls => self.open_walls(),
             Behind::ShopSwitch => {
                 self.book.shop.paused ^= true;
                 self.save();
@@ -80,29 +78,35 @@ impl App {
     }
 }
 
-// ───────────────────────────────────────────────────────────── the shop's details
+// ───────────────────────────────────────────────────────────── both of them
 
 impl App {
     pub(super) fn shop_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
-        let (shop, sites) = (&self.book.shop, self.book.websites.len());
+        let (shop, sites, walls) = (&self.book.shop, self.book.websites.len(), self.book.wallpapers.len());
         let mut known: Vec<String> = [&shop.name, &shop.phone, &shop.website].into_iter().filter(|t| !t.is_empty()).cloned().collect();
-        if sites > 0 {
-            known.push(plural(sites, "desktop website"));
+        let details = !shop.is_empty() || sites > 0;
+        for (n, what) in [(sites, "desktop website"), (walls, "pair of wallpapers")] {
+            if n > 0 {
+                known.push(if walls > 1 && n == walls && what.starts_with("pair") { format!("{n} pairs of wallpapers") } else { plural(n, what) });
+            }
         }
-        let empty = shop.is_empty() && sites == 0;
+        let empty = !details && walls == 0;
         let text = if empty { "Not filled in".to_owned() } else { known.join(", ") };
-        let mut part = Part::new(ui, area, drop, "Shop details", &text, None, Part::room(!empty as usize), 1);
+        let mut part = Part::new(ui, area, drop, "Shop details", &text, None, Part::room(details as usize + (walls > 0) as usize), 1);
         if part.button(ui, if empty { "Fill in" } else { "Edit" }, Look::Glass, true) {
             self.enter(Behind::Shop);
         }
-        if !empty && part.switch(ui, "Leave them on each PC after an install", !self.book.shop.paused) {
+        if details && part.switch(ui, "Leave the details on each PC", !self.book.shop.paused) {
             self.enter(Behind::ShopSwitch);
+        }
+        if walls > 0 && part.switch(ui, "Give each PC a wallpaper", self.book.settings.wallpapers) {
+            self.enter(Behind::WallsSwitch);
         }
     }
 
     pub(super) fn open_shop(&mut self) {
-        // One that was left for another page still has what was typed.
-        if self.unsaved_shop() {
+        // One that was left for another page still has what was typed and picked.
+        if self.unsaved_shop() || self.edit_walls.as_ref().is_some_and(|e| e.busy) {
             return self.go(View::EditShop);
         }
         let logo = shop::logo_file(&self.folders);
@@ -122,11 +126,73 @@ impl App {
             SiteRow { site: site.clone(), ico: None, asked: if has { site.address.clone() } else { String::new() } }
         });
         self.edit_shop = Some(EditShop { shop: self.book.shop.clone(), sites: sites.collect(), password: self.book.settings.password.clone(), here: Places::here().used(), ..EditShop::default() });
+        self.edit_walls = Some(EditWalls { pairs: self.book.wallpapers.iter().map(|w| w.pair(&self.folders)).collect(), ..EditWalls::default() });
         self.read_icons(wanted);
         self.go(View::EditShop);
     }
 
+    /// Something on the page would be lost without it.
     pub(super) fn unsaved_shop(&self) -> bool {
+        self.unsaved_details() || self.unsaved_walls()
+    }
+
+    pub(super) fn close_shop(&mut self) {
+        // What's being copied goes on, and closes the page itself.
+        if !self.edit_walls.as_ref().is_some_and(|e| e.busy) {
+            (self.edit_shop, self.edit_walls) = (None, None);
+        }
+        self.go(View::Maintenance);
+    }
+
+    pub(super) fn edit_shop_page(&mut self, ui: &mut Ui, area: Area) {
+        let (Some(edit), Some(walls)) = (&self.edit_shop, &self.edit_walls) else { return self.go(View::Maintenance) };
+        let (pictures, saving) = (edit.pictures, walls.busy);
+        let (changed, ready) = (self.unsaved_shop(), !edit.shop.nameless() && !edit.busy && !saving);
+        let back = heading(ui, area, "Shop details") || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape)));
+        let rect = Rect::from_min_size(pos2(area.right - 200.0, HEAD - 18.0), vec2(200.0, 36.0));
+        if kit::choice(ui, rect, "shop view", &["Details", "Wallpapers"], pictures as usize).is_some() {
+            self.edit_shop.as_mut().unwrap().pictures ^= true;
+            self.opened = super::ctx_time(&self.ctx);
+            ui.memory_mut(|m| m.stop_text_input());
+        }
+        let first = if pictures { ("Add", !saving) } else { self.edit_details(ui, area) };
+        if pictures {
+            self.edit_pictures(ui, area);
+        }
+        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[(first.0, Look::Glass, first.1), ("Cancel", Look::Glass, !saving), (if saving { "Saving" } else { "Save" }, Look::Primary, ready && changed)]);
+        if clicked[2] {
+            self.save_shop();
+        } else if clicked[0] && pictures {
+            self.edit_walls.as_mut().unwrap().pairs.push(Pair::default());
+        } else if clicked[0] {
+            if !(self.busy() && self.wait()) {
+                let here = self.edit_shop.as_ref().is_some_and(|e| e.here);
+                self.try_shop(!here);
+            }
+        } else if back || clicked[1] {
+            self.close_shop();
+        }
+    }
+
+    /// Saves both. The details are there at once. Pictures take a moment, and the page stays until
+    /// they're on the drive.
+    fn save_shop(&mut self) {
+        if self.unsaved_details() && !self.save_details() {
+            if let Some(edit) = &mut self.edit_shop {
+                edit.pictures = false;
+            }
+        } else if self.unsaved_walls() {
+            self.save_walls();
+        } else {
+            self.close_shop();
+        }
+    }
+}
+
+// ───────────────────────────────────────────────────────────── the details
+
+impl App {
+    fn unsaved_details(&self) -> bool {
         let Some(edit) = &self.edit_shop else { return false };
         // The switch for all of it isn't on that page. A row nobody has typed in yet is nothing to save.
         let shop = Shop { paused: self.book.shop.paused, ..edit.shop.clone() } != self.book.shop;
@@ -156,7 +222,7 @@ impl App {
     }
 
     /// Saves what was typed. False if the drive refused, or if something has to be corrected.
-    pub(super) fn save_shop(&mut self) -> bool {
+    pub(super) fn save_details(&mut self) -> bool {
         let Some(sites) = self.typed_sites() else { return false };
         let Some(edit) = &mut self.edit_shop else { return false };
         if let Some(Err(why)) = edit.logo.as_ref().map(|logo| logo.save(&self.folders)) {
@@ -188,6 +254,11 @@ impl App {
         // Whoever sets a password knows it.
         self.unlocked = true;
         sites::tidy(&self.book.websites, &self.folders);
+        // The page may stay open for the wallpapers, and everything on this side of it is saved.
+        if let Some(edit) = &mut self.edit_shop {
+            (edit.shop, edit.logo, edit.password) = (self.book.shop.clone(), None, self.book.settings.password.clone());
+            edit.sites = self.book.websites.iter().map(|site| SiteRow { site: site.clone(), ico: None, asked: site.address.clone() }).collect();
+        }
         true
     }
 
@@ -250,11 +321,10 @@ impl App {
         }
     }
 
-    pub(super) fn edit_shop_page(&mut self, ui: &mut Ui, area: Area) {
-        let changed = self.unsaved_shop();
-        let Some(edit) = &mut self.edit_shop else { return self.go(View::Maintenance) };
-        let back = heading(ui, area, "Shop details");
+    /// Everything but the pictures. Returns what else can be done with it, and whether it can now.
+    fn edit_details(&mut self, ui: &mut Ui, area: Area) -> (&'static str, bool) {
         let opened = self.opened;
+        let Some(edit) = &mut self.edit_shop else { return ("", false) };
         let (l, r) = (area.left, area.right);
         let half = (r - l - 20.0) / 2.0;
         let (icons, picture) = (&self.icons, self.icons.get(LOGO));
@@ -318,7 +388,7 @@ impl App {
                     }
                 }
                 let space = row(ui, area, 10.0 + BLOCK - LAST).translate(vec2(0.0, drop + 10.0));
-                kit::label(ui, space.min, "Password to open this page and the wallpapers");
+                kit::label(ui, space.min, "Password");
                 kit::field(ui, Rect::from_min_size(space.min + vec2(0.0, 22.0), vec2(half, kit::FIELD_H)), "password", &mut edit.password, "None", body(15.0));
             });
         });
@@ -331,27 +401,13 @@ impl App {
             ui.memory_mut(|m| m.stop_text_input());
             edit.sites.remove(i);
         }
-        let ready = !edit.shop.nameless() && !edit.busy;
         let some = !edit.shop.is_empty() || edit.sites.iter().any(|r| !r.site.blank());
-        let here = edit.here;
-        let clicked = kit::spread(ui, l, r, area.foot, &[(if here { "Remove from this PC" } else { "Try on this PC" }, Look::Glass, if here { !edit.busy } else { ready && some }), ("Cancel", Look::Glass, true), ("Save", Look::Primary, ready && changed)]);
+        let next = if edit.here { ("Remove from this PC", !edit.busy) } else { ("Try on this PC", !edit.shop.nameless() && !edit.busy && some) };
         if pick {
             self.asks.push(Ask::Logo);
         }
         self.fetch_site_icons(typing);
-        if clicked[2] {
-            if self.save_shop() {
-                self.edit_shop = None;
-                self.go(View::Maintenance);
-            }
-        } else if clicked[0] {
-            if !(self.busy() && self.wait()) {
-                self.try_shop(!here);
-            }
-        } else if back || clicked[1] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
-            self.edit_shop = None;
-            self.go(View::Maintenance);
-        }
+        next
     }
 }
 
@@ -364,48 +420,10 @@ pub(super) fn remove(ui: &Ui, centre: egui::Pos2, id: (&str, usize)) -> bool {
     r.clicked()
 }
 
-// ───────────────────────────────────────────────────────────── what's put right about Windows
-
-impl App {
-    pub(super) fn windows_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
-        let mut part = Part::new(ui, area, drop, "Windows setup", "On each PC after an install", None, Part::room(2), 0);
-        if part.switch(ui, "Set the time zone to Dhaka and check the clock", !self.book.settings.no_time_zone) {
-            self.book.settings.no_time_zone ^= true;
-            self.save();
-        }
-        if part.switch(ui, "Show This PC and Recycle Bin on the desktop", !self.book.settings.no_desktop_icons) {
-            self.book.settings.no_desktop_icons ^= true;
-            self.save();
-        }
-    }
-}
-
 // ───────────────────────────────────────────────────────────── wallpapers
 
 impl App {
-    pub(super) fn walls_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
-        let n = self.book.wallpapers.len();
-        let mut part = Part::new(ui, area, drop, "Wallpapers", &if n == 0 { "None yet".to_owned() } else { plural(n, "pair") }, None, Part::room((n > 0) as usize), 1);
-        if part.button(ui, "Edit", Look::Glass, true) {
-            self.enter(Behind::Walls);
-        }
-        if n > 0 && part.switch(ui, "Give each PC one after an install", self.book.settings.wallpapers) {
-            self.enter(Behind::WallsSwitch);
-        }
-    }
-
-    pub(super) fn open_walls(&mut self) {
-        // One that was left for another page still has what was picked.
-        if !self.unsaved_walls() && !self.edit_walls.as_ref().is_some_and(|e| e.busy) {
-            let pairs: Vec<Pair> = self.book.wallpapers.iter().map(|w| w.pair(&self.folders)).collect();
-            let files = pairs.iter().flat_map(|p| p.pictures.iter().flatten().cloned()).collect();
-            self.edit_walls = Some(EditWalls { pairs, ..EditWalls::default() });
-            self.read_thumbs(files);
-        }
-        self.go(View::Wallpapers);
-    }
-
-    pub(super) fn unsaved_walls(&self) -> bool {
+    fn unsaved_walls(&self) -> bool {
         self.edit_walls.as_ref().is_some_and(|e| !e.pairs.iter().filter(|p| !p.blank()).cloned().eq(self.book.wallpapers.iter().map(|w| w.pair(&self.folders))))
     }
 
@@ -456,13 +474,16 @@ impl App {
             Err(why) => self.complain(why),
             Ok(new) => {
                 let was = std::mem::replace(&mut self.book.wallpapers, new);
-                if self.save() {
-                    self.edit_walls = None;
-                    if self.view == View::Wallpapers {
+                if !self.save() {
+                    self.book.wallpapers = was;
+                } else if self.unsaved_details() {
+                    // Someone went on typing in the meantime.
+                    self.edit_walls = Some(EditWalls { pairs: self.book.wallpapers.iter().map(|w| w.pair(&self.folders)).collect(), ..EditWalls::default() });
+                } else {
+                    (self.edit_shop, self.edit_walls) = (None, None);
+                    if self.view == View::EditShop {
                         self.go(View::Maintenance);
                     }
-                } else {
-                    self.book.wallpapers = was;
                 }
             }
         }
@@ -470,12 +491,16 @@ impl App {
         self.spawn(move |_| walls::tidy(&list, &folders));
     }
 
-    pub(super) fn walls_page(&mut self, ui: &mut Ui, area: Area) {
+    /// The pictures, in pairs.
+    fn edit_pictures(&mut self, ui: &mut Ui, area: Area) {
         const IN: f32 = 12.0;
         const FOOT: f32 = 34.0;
-        let changed = self.unsaved_walls();
-        let Some(edit) = &mut self.edit_walls else { return self.go(View::Maintenance) };
-        let back = heading(ui, area, "Wallpapers");
+        if let Some(edit) = self.edit_walls.as_mut().filter(|e| !e.read) {
+            edit.read = true;
+            let files = edit.pairs.iter().flat_map(|p| p.pictures.iter().flatten().cloned()).collect();
+            self.read_thumbs(files);
+        }
+        let Some(edit) = &mut self.edit_walls else { return };
         let (mut pick, mut gone) = (None, None);
         if edit.pairs.is_empty() {
             line(ui, area.full.center(), Align2::CENTER_CENTER, "No wallpapers yet", body(15.0), DIM, 400.0);
@@ -520,21 +545,8 @@ impl App {
         if let Some(i) = gone {
             edit.pairs.remove(i);
         }
-        let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("Add", Look::Glass, !busy), ("Cancel", Look::Glass, !busy), (if busy { "Saving" } else { "Save" }, Look::Primary, changed && !busy)]);
-        if clicked[0] {
-            edit.pairs.push(Pair::default());
-        }
         if let Some((i, place)) = pick {
             self.asks.push(Ask::Wallpaper(i, place));
-        }
-        if clicked[2] {
-            self.save_walls();
-        } else if back || clicked[1] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
-            // What's being copied goes on, and closes the page itself.
-            if !busy {
-                self.edit_walls = None;
-            }
-            self.go(View::Maintenance);
         }
     }
 }

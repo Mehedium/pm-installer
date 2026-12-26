@@ -302,14 +302,15 @@ impl App {
 
     /// Something is being downloaded or put on a drive.
     pub(super) fn fetching(&self) -> bool {
-        self.syncing() || self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy) || self.shelf.as_ref().is_some_and(Shelf::busy) || self.drivers.job.is_some() || self.cleanup.job.is_some()
+        self.syncing() || self.edit_app.as_ref().is_some_and(|e| e.step.is_some()) || self.updates.as_ref().is_some_and(Updates::busy) || self.shelf.as_ref().is_some_and(Shelf::busy) || self.drivers.job.is_some() || self.cleanup.job.is_some() || self.checkup.job.as_ref().is_some_and(|j| j.step.is_some())
     }
 
     /// Before the app closes: an installer that's being swapped in right now has to end up in the
     /// list as well, and a download has to take its files with it.
     pub(super) fn wind_down(&mut self) {
-        let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop), self.shelf.as_ref().map(|s| &s.stop), Some(&self.drivers.stop), Some(&self.cleanup.stop)];
+        let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop), self.shelf.as_ref().map(|s| &s.stop), Some(&self.drivers.stop), Some(&self.cleanup.stop), self.checkup.job.as_ref().map(|j| &j.stop)];
         stops.into_iter().flatten().for_each(|stop| stop.store(true, Ordering::Relaxed));
+        self.checkup.hands.stop();
         self.stop_sync();
         let begun = Instant::now();
         while (self.fetching() || self.switching()) && begun.elapsed() < Duration::from_secs(3) {
@@ -480,6 +481,16 @@ impl App {
 
 /// A tile's name, and what there is to say about it.
 pub(super) fn two_lines(ui: &Ui, tile: Rect, left: f32, right: f32, name: &str, about: &str, ink: egui::Color32) {
+    let wide = |text: &str, size: f32| kit::galley(ui.painter(), text, body(size), ink).size().x;
+    // A short name leaves room for a second line below it.
+    if tile.height() >= 60.0 && wide(about, 13.0) > right - left && wide(name, 14.0) <= right - left {
+        let size = if wide(name, 15.0) <= right - left { 15.0 } else { 14.0 };
+        // A unit stays with its number.
+        let kept = about.rsplit_once(' ').filter(|(_, last)| last.len() < 3).map(|(rest, last)| format!("{rest}\u{a0}{last}"));
+        line(ui, pos2(left, tile.center().y - 17.0), Align2::LEFT_CENTER, name, body(size), TEXT, right - left);
+        kit::lines(ui, pos2(left, tile.center().y + 9.0), Align2::LEFT_CENTER, kept.as_deref().unwrap_or(about), body(13.0), ink, right - left, 2);
+        return;
+    }
     let y = named(ui, pos2(left, tile.center().y), right - left, name, !about.is_empty());
     line(ui, pos2(left, y), Align2::LEFT_CENTER, about, body(13.0), ink, right - left);
 }

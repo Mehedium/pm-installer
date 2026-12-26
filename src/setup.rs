@@ -115,25 +115,8 @@ fn long(seconds: f64) -> String {
 
 /// Sets the time zone, and puts the clock right if a time server can be reached.
 pub fn clock(to: &Places) -> Result<Came, Trouble> {
-    put_right(to, true).map(|(said, _)| Came::done(said))
-}
-
-/// The same for someone who asked for it, so without a time server it has failed. The time zone is
-/// only set along with it if every PC gets that.
-pub fn sync(to: &Places, dhaka: bool) -> Result<String, Trouble> {
-    let (said, checked) = put_right(to, dhaka)?;
-    if checked {
-        return Ok(said);
-    }
-    Err(Trouble::new("The clock couldn't be checked", "No time server answered. This PC is probably offline.", "Connect it to the internet and try again.").fact("How it is now", said))
-}
-
-/// What there is to say about both, and whether a time server answered.
-fn put_right(to: &Places, dhaka: bool) -> Result<(String, bool), Trouble> {
     let was = zone(to);
-    let first = if !dhaka {
-        String::new()
-    } else if was == DHAKA {
+    let first = if was == DHAKA {
         "It was Dhaka already. ".to_owned()
     } else {
         // What it was before the first time counts.
@@ -151,7 +134,7 @@ fn put_right(to: &Places, dhaka: bool) -> Result<(String, bool), Trouble> {
         Some(_) => ", which is right".into(),
         None => ". It wasn't checked, since no time server answered".into(),
     };
-    Ok((format!("{first}The clock shows {}{checked}", when::both(&date, &time)), behind.is_some()))
+    Ok(Came::done(format!("{first}The clock shows {}{checked}", when::both(&date, &time))))
 }
 
 // ───────────────────────────────────────────────────────────── icons on the desktop
@@ -229,20 +212,11 @@ mod tests {
         // Offline, with the time zone Windows comes with.
         let said = clock(&to).unwrap().said;
         assert!(said.starts_with("Set to Dhaka, it was Pacific Standard Time. The clock shows ") && said.ends_with("M. It wasn't checked, since no time server answered"), "{said}");
-        let why = sync(&to, true).unwrap_err();
-        assert!(why.what == "The clock couldn't be checked" && why.detail.contains("It was Dhaka already. The clock shows "), "{why:?}");
         for (seconds, ending) in [("50400", "M. It was 14 hours behind and was set online"), ("0", "M, which is right"), ("-1.5", "M, which is right"), ("-86400", "M. It was 1 day ahead and was set online")] {
             fs::write(pc.join("clock.txt"), seconds).unwrap();
             let said = clock(&to).unwrap().said;
             assert!(said.starts_with("It was Dhaka already. The clock shows ") && said.ends_with(ending), "{said}");
         }
-
-        // Someone elsewhere has a time zone of their own.
-        fs::write(pc.join("clock.txt"), "50400").unwrap();
-        set_zone(&to, "India Standard Time").unwrap();
-        let said = sync(&to, false).unwrap();
-        assert!(said.starts_with("The clock shows ") && said.ends_with("M. It was 14 hours behind and was set online") && zone(&to) == "India Standard Time", "{said}");
-        assert!(sync(&to, true).unwrap().starts_with("Set to Dhaka, it was India Standard Time. The clock shows "));
 
         let first = icons(&to).unwrap();
         assert!(first.done && first.said == "This PC and Recycle Bin are on the desktop");

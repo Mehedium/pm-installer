@@ -175,6 +175,51 @@ pub fn stock(book: &mut Book) -> bool {
     true
 }
 
+/// Ready-made commands that aren't any more, by name, with the SHA-256 of what they did: what runs
+/// them, then their lines. Most are part of Diagnostics now.
+const RETIRED: [(&str, &str); 24] = [
+    ("Repair Windows files", "9c7c344dc4b2ec97a00368b9f340c0b97247ea8d8d1655099bf95a794e26630f"),
+    ("Check the disk", "c0246c2065b597b83508dd3874cb219757abbf1031e7c0d520b4b8d72dfe82fe"),
+    ("Reset Windows Update", "f9de76300ed5f0767c055e8a6d16760c66a3e4a941da5b0e782808879c2d15a3"),
+    ("Reset the network", "80e9cb4d9298a447236468a4584b444c8408f6c9b8e86b52c387e42135ad1e88"),
+    ("Reset the firewall", "ba5527f08336ca8af49cfb881e51aeb5b59287be3aaaf5a6db6990601428f095"),
+    ("Clear the printer queue", "92f3dbcf58fc3ee838ea079adf49a9f82c017b92ec5202852216dd0f7a37940e"),
+    ("Restart the sound", "20c37a973cd172a74865fbc7ca10427e514ff2dd0c46614426b5997dba43cc8c"),
+    ("Restart the taskbar", "fc4bf4db57a79f61d865cfb89c78ffe0e0c02f90511baeb016fc732c34224ee0"),
+    ("Rebuild the search index", "02d5a6c8b50adf9865d8e2bdc25551065e4040a1d71d1f8dc9f8864b4a3151ca"),
+    ("Quick virus scan", "6a257e2dd9b640f23467d185aa9715131ddc4fdb8768474daf83e8c8b23d1bea"),
+    ("Internet check", "127dc65b7294bbd4775a0ad9b7d85a929edeb758f832af922e8bf807af104222"),
+    ("BitLocker status", "4f5bdf7e9e4f6103ff3d64f3e6758f580f33800d7045b8e560336dc50a049060"),
+    ("Windows key in the BIOS", "1f1456c45cb5e12021e3be6525353acbfb53a6598426ebec6a431cf39b351c6e"),
+    ("Recent blue screens", "8a04a0011a524268eb263e5f3e38c635248ea095a36f3c3762f135d8563dd3ea"),
+    ("Sudden shutdowns", "abcac06292c5a71a3143224f70955b1b149f6dbe1445f405227d5f30b35df45d"),
+    ("Disk errors", "d8d55b83918d7273c693e611918347e79721ac550ac9638d2d7fae0dc8a45a07"),
+    ("Recent app crashes", "17157b812607d4817fc85617b518602a692602e06f0dc91a76c9e77c7539519f"),
+    ("Recent updates", "73d58626b966182327277f4febbfd8e040f96ee22938ae60e667eb106665da30"),
+    ("Startup apps", "28ea4912bf9291d82bccd7a4308e1a50fcdd57894b628c55ab5e891a6d07f8df"),
+    ("Busiest programs", "49849d9871d5275d75e5e815efabe373f0f0846ad6e62c5acd71e1eb7b5da5d8"),
+    ("Turn off fast startup", "772bfa36a4854c31ffa33fdd904357a22c1a3dd03eeb71f955e62f178a3b59c5"),
+    ("Test the memory", "4366bc40c39c4799ff2d864a34783aee36382637bde88b5e013a27217a0aa7dc"),
+    ("Startup options", "927e2419f9b49e73e98f2802f210cc4e34cf2dda9f9049aaf16cd003e9590508"),
+    ("Restart into the BIOS", "8d56f6b8d58ebefb5812c9f312de32552563b7cd3992be89f7339ab602254006"),
+];
+
+/// Takes them off the list, unless someone has rewritten one. That one is theirs. Says if it did.
+pub fn retire(book: &mut Book) -> bool {
+    let before = book.commands.len();
+    book.commands.retain(|c| {
+        // The one for the clock had no script, and nothing else has none.
+        if c.script.trim().is_empty() {
+            return false;
+        }
+        let Some((_, was)) = RETIRED.iter().find(|(name, _)| c.name.trim().eq_ignore_ascii_case(name)) else { return true };
+        let runs = if c.runs == Runs::Cmd { "cmd" } else { "powershell" };
+        let lines: Vec<&str> = c.script.trim().lines().map(str::trim_end).collect();
+        files::hash_text(&format!("{runs}\n{}", lines.join("\n"))) != *was
+    });
+    book.commands.len() != before
+}
+
 /// All ready-made commands.
 pub fn commands() -> Vec<ReadyMade> {
     #[derive(Deserialize)]
@@ -200,67 +245,50 @@ mod tests {
     fn the_ready_made_commands_are_complete() {
         let all = commands();
         let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "Repair Windows files",
-                "Check the disk",
-                "Reset Windows Update",
-                "Reset the network",
-                "Reset the firewall",
-                "Clear the printer queue",
-                "Restart the sound",
-                "Restart the taskbar",
-                "Rebuild the search index",
-                "Quick virus scan",
-                "Internet check",
-                "BitLocker status",
-                "Windows key in the BIOS",
-                "Recent blue screens",
-                "Sudden shutdowns",
-                "Disk errors",
-                "Recent app crashes",
-                "Recent updates",
-                "Startup apps",
-                "Busiest programs",
-                "What fills the disk",
-                "Free up space",
-                "Sync the clock",
-                "Turn off fast startup",
-                "Test the memory",
-                "Startup options",
-                "Restart into the BIOS",
-            ]
-        );
+        assert_eq!(names, ["What fills the disk", "Free up space"]);
         for one in &all {
-            assert!(one.usual > 0 && one.script.is_empty() == (one.runs == Runs::Clock), "{one:?}");
+            assert!(one.usual > 0 && !one.script.is_empty() && !one.about.is_empty(), "{one:?}");
             let command = one.clone().command("x".into());
             assert!(command.intact() && one.is(&command));
             assert_eq!(all.iter().filter(|other| other.is(&command)).count(), 1, "{}", one.name);
         }
-        let named = Command { name: " sync the CLOCK".into(), ..Command::default() };
-        assert!(all[22].is(&named) && !all[0].is(&named));
-        // Several run in this order, and nothing comes after a restart.
-        let restarts = |c: &ReadyMade| c.script.contains("shutdown.exe");
-        assert_eq!(all.iter().position(restarts), Some(all.len() - 2));
-        assert!(all[25..].iter().all(restarts));
+        let named = Command { name: " free UP space".into(), ..Command::default() };
+        assert!(all[1].is(&named) && !all[0].is(&named));
         // Saved with other line ends and under another name it's still the same.
-        let copy = Command { name: "sfc".into(), script: all[0].script.replace('\n', "\r\n") + "\r\n", runs: Runs::Cmd, ..Command::default() };
-        assert!(all[0].is(&copy) && !all[0].is(&Command { runs: Runs::PowerShell, ..copy }));
+        let copy = Command { name: "sizes".into(), script: all[0].script.replace('\n', "\r\n") + "\r\n", ..Command::default() };
+        assert!(all[0].is(&copy) && !all[0].is(&Command { runs: Runs::Cmd, ..copy }));
     }
 
     #[test]
     fn they_go_on_the_list_once() {
-        let mut book = Book { commands: vec![Command { id: "startup-apps".into(), name: "startup apps".into(), script: "mine".into(), ..Command::default() }], ..Book::default() };
+        let mut book = Book { commands: vec![Command { id: "free-up-space".into(), name: "free up space".into(), script: "mine".into(), ..Command::default() }], ..Book::default() };
         assert!(stock(&mut book));
         let all = commands();
         assert!(book.commands.len() == all.len() && book.commands[0].script == "mine", "the user's own one stays");
         let ids: std::collections::BTreeSet<&str> = book.commands.iter().map(|c| c.id.as_str()).collect();
         assert!(ids.len() == all.len() && book.commands[1..].iter().all(Command::intact));
         // Deleted ones don't come back, also after the list was read again.
-        book.commands.truncate(3);
+        book.commands.truncate(1);
         let mut again = Book::parse(&toml::to_string_pretty(&book).unwrap()).unwrap();
-        assert!(!stock(&mut again) && again.commands.len() == 3);
+        assert!(!stock(&mut again) && again.commands.len() == 1);
+    }
+
+    #[test]
+    fn the_old_ones_go_unless_they_were_rewritten() {
+        let old = |name: &str, runs: &str, script: &str| format!("[[command]]\nid = '{name}'\nname = '{name}'\nruns = '{runs}'\nscript = '''\n{script}'''\nsha256 = ''\n");
+        let text = [
+            old("Startup options", "cmd", "shutdown.exe /r /o /t 5\r\n"),
+            old("Sync the clock", "clock", ""),
+            old("Reset the firewall", "cmd", "netsh.exe advfirewall reset  \n\n"),
+            // Changed, called something else, and someone's own.
+            old("reset the FIREWALL", "cmd", "netsh.exe advfirewall reset\necho done"),
+            old("Safe mode", "cmd", "shutdown.exe /r /o /t 5"),
+            old("Mine", "powershell", "'hi'"),
+        ];
+        let mut book = Book::parse(&text.concat()).unwrap();
+        assert!(retire(&mut book) && !retire(&mut book));
+        assert_eq!(book.commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["reset the FIREWALL", "Safe mode", "Mine"]);
+        assert!(!stock(&mut Book { settings: crate::book::Settings { ready_made: true, ..Default::default() }, ..Book::default() }));
     }
 
     /// PowerShell only reads them here. Running them on this PC is out of the question.
@@ -276,7 +304,7 @@ mod tests {
         let look = format!("foreach ($f in {}) {{ $e = $null; [void][Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$e); $e | % {{ \"$f $_\" }} }}; 'read'", list.join(", "));
         let out = crate::shell::run_within(&look, &dir, std::time::Duration::from_secs(60)).unwrap();
         let _ = fs::remove_dir_all(&dir);
-        assert!(list.len() == 18 && out.text == "read", "{}", out.text);
+        assert!(list.len() == 2 && out.text == "read", "{}", out.text);
     }
 
     #[test]

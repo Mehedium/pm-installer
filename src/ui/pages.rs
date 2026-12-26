@@ -1,7 +1,7 @@
 //! The screens. Everything spans the whole window, and the button that does it is on the right.
 
 use super::{
-    App, Area, Ask, Check, Dialog, EditApp, EditCommand, MARGIN, PICKED, Update, View, key,
+    App, Area, Ask, Check, Dialog, EditApp, EditCommand, MARGIN, Msg, PICKED, Update, View, key,
     kit::{self, ACCENT, DANGER, DIM, FAINT, Look, TEXT, body, line, mono, semi},
     license::{self, Taken, in_blocks},
     links::{named, progress_row, two_lines, words},
@@ -149,13 +149,15 @@ fn extra_lines(ui: &Ui, left: f32, right: f32, presets: &[String]) -> f32 {
 impl App {
     // ───────────────────────────────────────────────────────── menu
 
-    fn tabs(&mut self, ui: &Ui, area: Area) {
-        const ALL: [View; 3] = [View::Apps, View::Commands, View::Maintenance];
+    pub(super) fn tabs(&mut self, ui: &Ui, area: Area) {
+        const ALL: [View; 4] = [View::Apps, View::Commands, View::Parts, View::Maintenance];
         let picked = ALL.iter().position(|v| *v == self.view).unwrap_or(0);
-        if let Some(i) = kit::tabs(ui, pos2(area.full.center().x, HEAD), &["Apps", "Commands", "Maintenance"], picked) {
+        let ready = matches!(self.update, Update::Ready(_)) && self.view != View::Maintenance;
+        let room = Rect::from_x_y_ranges(area.left..=area.right - if ready { SMALL.x + 12.0 } else { 0.0 }, HEAD..=HEAD);
+        if let Some(i) = kit::tabs(ui, area.full.center().x, room, &["Apps", "Commands", "Troubleshooting", "Maintenance"], picked) {
             self.go(ALL[i]);
         }
-        if matches!(self.update, Update::Ready(_)) && self.view != View::Maintenance && small(ui, pos2(area.right, HEAD), "Update ready", Look::Glass, true).clicked() {
+        if ready && small(ui, pos2(area.right, HEAD), "Update ready", Look::Glass, true).clicked() {
             self.go(View::Maintenance);
         }
     }
@@ -248,12 +250,13 @@ impl App {
                 kit::checkbox(ui, id, pos2(rect.right() - PAD - 10.0, mid), on);
                 let (x, right) = (rect.left() + 62.0, rect.right() - PAD - 32.0);
                 let here = installer::is_installed(&self.installed, &app.name, &app.listed_as);
-                // Edit is on the second line, so the name has all of the first.
-                let y = named(ui, pos2(x, mid), right - x, &app.name, true);
-                let (edit, edge) = kit::link(ui, pos2(right + 6.0, y), id.with("edit"), "Edit", if hovered(ui, rect) { 1.0 } else { 0.0 });
+                let over = hovered(ui, rect);
+                let (edit, edge) = kit::link(ui, pos2(right + 6.0, mid), id.with("edit"), "Edit", if over { 1.0 } else { 0.0 });
+                // The name always leaves room for Edit, so it doesn't change under the mouse.
+                let y = named(ui, pos2(x, mid), edge - x, &app.name, true);
                 let after = kit::origin(ui, pos2(x, y), !app.link.is_empty(), DIM);
                 let about = size_text(app.size()) + if here { ", installed" } else { "" };
-                line(ui, pos2(after, y), Align2::LEFT_CENTER, &about, body(13.0), DIM, edge - after);
+                line(ui, pos2(after, y), Align2::LEFT_CENTER, &about, body(13.0), DIM, if over { edge } else { right } - after);
                 if edit.clicked() {
                     open = Some(app.clone());
                 } else if r.clicked() && !self.ticked.remove(&tick) {
@@ -658,7 +661,7 @@ impl App {
         let opened = self.opened;
         scroll(ui, area, "commands", top, area.foot - 12.0, |ui| {
             // These are built in, and have a page of their own instead of an output.
-            const BUILT_IN: [(&str, View); 3] = [("PC specs", View::Specs), ("Drivers", View::Drivers), ("Clean up", View::Cleanup)];
+            const BUILT_IN: [(&str, View); 2] = [("PC specs", View::Specs), ("Clean up", View::Cleanup)];
             grid(ui, area, BUILT_IN.len() + self.book.commands.len(), 60.0, opened, |ui, i, rect| {
                 let Some(command) = i.checked_sub(BUILT_IN.len()).map(|i| &self.book.commands[i]) else {
                     let (name, page) = BUILT_IN[i];
@@ -696,7 +699,6 @@ impl App {
             });
         });
         match built_in {
-            Some(View::Drivers) => return self.open_drivers(),
             Some(View::Cleanup) => return self.open_cleanup(),
             Some(page) => {
                 if self.specs.is_empty() {
@@ -743,18 +745,14 @@ impl App {
         kit::label(ui, pos2(r - half, TOP), "Presets");
         preset_picker(ui, r - half, r, TOP + 22.0, &presets, &mut edit.command.presets, &mut edit.preset);
         let y = TOP + BLOCK + extra_lines(ui, r - half, r, &presets);
-        // The clock's has nothing to write.
-        let written = edit.command.runs != Runs::Clock;
-        if written {
-            const WITH: [Runs; 2] = [Runs::PowerShell, Runs::Cmd];
-            let with = Rect::from_min_size(pos2(l, y), vec2(180.0, kit::SMALL_H));
-            if let Some(i) = kit::choice(ui, with, "runs", &["PowerShell", "cmd"], WITH.iter().position(|w| *w == edit.command.runs).unwrap_or_default()) {
-                edit.command.runs = WITH[i];
-            }
-            kit::text_box(ui, Rect::from_min_max(pos2(l, y + kit::SMALL_H + 10.0), pos2(r, area.foot - 20.0)), "script", &mut edit.command.script, true);
+        const WITH: [Runs; 2] = [Runs::PowerShell, Runs::Cmd];
+        let with = Rect::from_min_size(pos2(l, y), vec2(180.0, kit::SMALL_H));
+        if let Some(i) = kit::choice(ui, with, "runs", &["PowerShell", "cmd"], WITH.iter().position(|w| *w == edit.command.runs).unwrap_or_default()) {
+            edit.command.runs = WITH[i];
         }
+        kit::text_box(ui, Rect::from_min_max(pos2(l, y + kit::SMALL_H + 10.0), pos2(r, area.foot - 20.0)), "script", &mut edit.command.script, true);
 
-        let ready = changed && !edit.command.name.trim().is_empty() && !(written && edit.command.script.trim().is_empty());
+        let ready = changed && !edit.command.name.trim().is_empty() && !edit.command.script.trim().is_empty();
         let (cancel, save) = (("Cancel", Look::Glass, true), ("Save", Look::Primary, ready));
         let id = edit.command.id.clone();
         let [delete, back, keep] = if edit.new {
@@ -790,9 +788,30 @@ impl App {
 
     // ───────────────────────────────────────────────────────── PC specs
 
+    /// What the batteries do changes while someone looks, and with every plug.
+    fn watch_batteries(&mut self) {
+        const PAUSE: Duration = Duration::from_secs(2);
+        if self.reading_specs || cfg!(test) || !self.specs.iter().any(|b| b.glyph == Glyph::Battery) {
+            return;
+        }
+        self.ctx.request_repaint_after(PAUSE);
+        if self.asked_batteries.is_none_or(|at| at.elapsed() >= PAUSE) {
+            self.asked_batteries = Some(Instant::now());
+            let here = self.checkup.here.clone();
+            self.spawn(move |send| {
+                let now = specs::batteries(&here);
+                // One that doesn't answer right now keeps its card.
+                if !now.is_empty() {
+                    send(Msg::Batteries(now));
+                }
+            });
+        }
+    }
+
     pub(super) fn specs_page(&mut self, ui: &mut Ui, area: Area) {
         let back = heading(ui, area, "PC specs");
         let known = !self.specs.is_empty();
+        self.watch_batteries();
         if !known {
             kit::wave(ui, area.full.center() - vec2(99.0, 0.0), 198.0, 0);
         }
@@ -842,7 +861,7 @@ impl App {
         self.tabs(ui, area);
         let opened = self.opened;
         scroll(ui, area, "maintenance", TOP, area.foot + kit::PILL_H, |ui| {
-            for part in 0..11 {
+            for part in 0..9 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
                     match part {
@@ -851,11 +870,9 @@ impl App {
                         2 => self.integrity_part(ui, area, drop),
                         3 => self.updates_part(ui, area, drop),
                         4 => self.shop_part(ui, area, drop),
-                        5 => self.walls_part(ui, area, drop),
-                        6 => self.windows_part(ui, area, drop),
-                        7 => self.bookmarks_part(ui, area, drop),
-                        8 => self.logs_part(ui, area, drop),
-                        9 => self.records_part(ui, area, drop),
+                        5 => self.bookmarks_part(ui, area, drop),
+                        6 => self.logs_part(ui, area, drop),
+                        7 => self.records_part(ui, area, drop),
                         _ => self.update_part(ui, area, drop),
                     }
                 });
@@ -982,11 +999,11 @@ impl App {
     }
 
     fn logs_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
-        let runs = self.logs.iter().filter(|e| !e.crash()).count();
-        let text = match self.logs.first() {
-            None => "No runs yet".to_owned(),
-            Some(last) if runs == 0 => format!("Only a crash, {}", last.when),
-            Some(last) => format!("{}, the last on {}", plural(runs, "run"), last.when.split(' ').next().unwrap_or_default()),
+        let runs = self.logs.iter().filter(|e| e.run()).count();
+        let text = match (self.logs.iter().find(|e| e.run()), self.logs.first()) {
+            (None, None) => "No runs yet".to_owned(),
+            (None, Some(last)) => format!("{}, {}", if last.crash() { "Only a crash" } else { "Only troubleshooting" }, last.when),
+            (Some(last), _) => format!("{}, the last on {}", plural(runs, "run"), last.when.split(' ').next().unwrap_or_default()),
         };
         let some = !self.logs.is_empty();
         let mut part = Part::new(ui, area, drop, "Logs", &text, None, 0.0, some as usize);
@@ -1012,7 +1029,7 @@ impl App {
                     Some(n) if n.failed > 0 => (format!("{} failed", n.failed), DANGER),
                     Some(n) if n.unsure > 0 => (format!("{} not confirmed", n.unsure), DIM),
                     Some(n) if n.ok > 0 => (format!("{} ok", n.ok), DIM),
-                    Some(_) if !entry.crash() => ("Cancelled".to_owned(), DIM),
+                    Some(_) if entry.run() => ("Cancelled".to_owned(), DIM),
                     _ => (String::new(), DIM),
                 };
                 let said = line(ui, pos2(rect.right() - PAD, mid), Align2::RIGHT_CENTER, &ended, body(13.0), ink, 130.0);

@@ -104,7 +104,6 @@ fn picture(item: &Item) -> Picture {
         (_, "bookmark") => Picture::Drawn(Glyph::Bookmark),
         (_, "website") => Picture::Drawn(Glyph::Globe),
         (_, "wallpaper") => Picture::Drawn(Glyph::Picture),
-        (_, "driver") => Picture::Drawn(Glyph::Processor),
         (_, "settings") => Picture::Drawn(Glyph::Sliders),
         _ => Picture::Drawn(Glyph::Folder),
     }
@@ -233,8 +232,6 @@ impl App {
             "the shop details".to_owned()
         } else if self.unsaved_bookmarks() {
             "the bookmarks".to_owned()
-        } else if self.unsaved_walls() {
-            "the wallpapers".to_owned()
         } else {
             return false;
         };

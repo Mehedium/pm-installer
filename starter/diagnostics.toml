@@ -1,0 +1,483 @@
+# What Diagnostics runs as a script: some of its tests, and most of its fixes.
+#
+# This list is only inside the app, and nothing here can be changed from outside.
+#
+# name    what src/check asks for it by
+# runs    "powershell" or "cmd"
+# script  exit code 0 means done, and 3010 done but the PC has to restart
+
+[[script]]
+name = "Repair Windows files"
+runs = "cmd"
+script = '''
+DISM.exe /Online /Cleanup-Image /RestoreHealth
+set repaired=%errorlevel%
+sfc.exe /scannow
+if %errorlevel% neq 0 exit /b %errorlevel%
+if %repaired% equ 0 exit /b 0
+echo.
+echo Windows couldn't get the files it repairs itself with. That needs the internet.
+exit /b %repaired%
+'''
+
+[[script]]
+name = "Check the disk"
+runs = "cmd"
+script = '''
+rem 0 is a disk without errors, and 1 one that could be repaired right away.
+chkdsk.exe %SystemDrive% /scan
+if %errorlevel% leq 1 exit /b 0
+fsutil.exe dirty set %SystemDrive% || exit /b 1
+echo.
+echo The rest is repaired when this PC restarts.
+exit /b 3010
+'''
+
+[[script]]
+name = "Reset Windows Update"
+script = '''
+$services = 'UsoSvc', 'wuauserv', 'bits', 'cryptsvc'
+$folders = "$env:windir\SoftwareDistribution", "$env:windir\System32\catroot2"
+try {
+    for ($try = 1; ; $try++) {
+        try {
+            Stop-Service $services -Force -WarningAction SilentlyContinue
+            foreach ($folder in $folders) {
+                if (Test-Path $folder) {
+                    if (Test-Path "$folder.old") { Remove-Item "$folder.old" -Recurse -Force }
+                    Rename-Item $folder ((Split-Path $folder -Leaf) + '.old')
+                }
+            }
+            break
+        } catch {
+            # Windows may have started one of them again in the meantime.
+            if ($try -ge 5) { throw }
+            Start-Sleep 2
+        }
+    }
+} finally {
+    Start-Service $services -WarningAction SilentlyContinue
+}
+'Windows Update starts from scratch the next time it looks for updates.'
+'''
+
+[[script]]
+name = "Reset the network"
+runs = "cmd"
+script = '''
+ipconfig.exe /flushdns
+netsh.exe winhttp reset proxy
+netsh.exe winsock reset || exit /b 1
+rem This one often says that access is denied for a single entry, and has worked all the same.
+netsh.exe int ip reset
+exit /b 3010
+'''
+
+[[script]]
+name = "Reset the firewall"
+runs = "cmd"
+script = '''
+netsh.exe advfirewall reset
+'''
+
+[[script]]
+name = "Restart the sound"
+script = '''
+Stop-Service Audiosrv, AudioEndpointBuilder -Force -WarningAction SilentlyContinue
+Start-Service AudioEndpointBuilder, Audiosrv
+$devices = @(Get-CimInstance Win32_SoundDevice)
+if (-not $devices) { 'Windows sees no sound device. Its driver may be missing.' }
+foreach ($one in $devices) {
+    $state = if ($one.ConfigManagerErrorCode) { "problem code $($one.ConfigManagerErrorCode)" } else { 'works' }
+    "$($one.Name): $state"
+}
+'''
+
+[[script]]
+name = "Restart the taskbar"
+script = '''
+$session = (Get-Process -Id $PID).SessionId
+$mine = { $_.SessionId -eq $session }
+Get-Process StartMenuExperienceHost, ShellExperienceHost, SearchApp, SearchHost -ErrorAction SilentlyContinue | Where-Object $mine | Stop-Process -Force -ErrorAction SilentlyContinue
+$old = @(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object $mine)
+$old | Stop-Process -Force
+# Windows starts it again by itself, unless that was turned off.
+for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 500
+    if (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object $mine | Where-Object Id -notin $old.Id) { return 'The taskbar is back' }
+}
+Start-Process "$env:windir\explorer.exe"
+'The taskbar had to be started by hand'
+'''
+
+[[script]]
+name = "Quick virus scan"
+script = '''
+$state = try { Get-MpComputerStatus } catch { }
+if (-not $state.AntivirusEnabled) {
+    'Windows Defender is off. If another antivirus is on, scan with that one.'
+    exit 1
+}
+'Getting the newest definitions'
+try { Update-MpSignature } catch { "That didn't work, so it uses the ones from $($state.AntivirusSignatureLastUpdated.ToString('dd-MM-yyyy'))" }
+'Scanning'
+$before = Get-Date
+Start-MpScan -ScanType QuickScan
+$found = @(Get-MpThreatDetection | Where-Object InitialDetectionTime -ge $before)
+if (-not $found) { 'Nothing found' }
+foreach ($id in $found.ThreatID | Sort-Object -Unique) { "Found $((Get-MpThreat -ThreatID $id).ThreatName)" }
+'''
+
+[[script]]
+name = "Internet check"
+script = '''
+function Get-Answer([string]$address) {
+    foreach ($i in 1..3) {
+        try {
+            $reply = (New-Object Net.NetworkInformation.Ping).Send($address, 2000)
+            if ($reply.Status -eq 'Success') { return "answers in $($reply.RoundtripTime) ms" }
+        } catch { }
+    }
+    "doesn't answer"
+}
+$card = $null
+foreach ($one in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+    if ($one.OperationalStatus -ne 'Up' -or $one.NetworkInterfaceType -eq 'Loopback') { continue }
+    $gateway = $one.GetIPProperties().GatewayAddresses.Address | Where-Object { "$_" -notin '0.0.0.0', '::' } | Sort-Object AddressFamily | Select-Object -First 1
+    if ($gateway) { $card = $one; break }
+}
+if (-not $card) {
+    'Not connected: no cable or Wi-Fi, or the router gave this PC no address'
+    return
+}
+$dns = @($card.GetIPProperties().DnsAddresses)
+"Connection  $($card.Name), $($card.Description)"
+"Router      $gateway $(Get-Answer $gateway)"
+$out = Get-Answer '1.1.1.1'
+"Internet    1.1.1.1 $out"
+$named = try { [void][Net.Dns]::GetHostAddresses('www.msftconnecttest.com'); $true } catch { $false }
+"DNS         $($dns -join ', ') $(if ($named) { 'finds websites' } else { "doesn't find websites" })"
+$proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+if ($proxy.ProxyEnable) { "Proxy       $($proxy.ProxyServer)" }
+$page = try { (Invoke-WebRequest 'http://www.msftconnecttest.com/connecttest.txt' -UseBasicParsing -TimeoutSec 8).Content } catch { }
+''
+if ($page -eq 'Microsoft Connect Test') {
+    'The internet works'
+} elseif ($page) {
+    'Another page comes up instead. This network may want a sign-in in the browser first.'
+} elseif ($proxy.ProxyEnable) {
+    "Websites don't open. The proxy may be the reason: Settings, Network, Proxy."
+} elseif ($out -notlike 'answers*') {
+    "The internet can't be reached. Look at the router and its line."
+} elseif (-not $named) {
+    "There's a connection, but websites aren't found. Try other DNS servers, such as 1.1.1.1."
+} else {
+    "There's a connection, but websites don't open. A firewall or antivirus may block them."
+}
+'''
+
+[[script]]
+name = "Recent blue screens"
+script = '''
+$names = @{
+    '0x0000000a' = 'IRQL_NOT_LESS_OR_EQUAL'
+    '0x0000001a' = 'MEMORY_MANAGEMENT'
+    '0x0000001e' = 'KMODE_EXCEPTION_NOT_HANDLED'
+    '0x00000024' = 'NTFS_FILE_SYSTEM'
+    '0x0000003b' = 'SYSTEM_SERVICE_EXCEPTION'
+    '0x00000050' = 'PAGE_FAULT_IN_NONPAGED_AREA'
+    '0x0000007a' = 'KERNEL_DATA_INPAGE_ERROR'
+    '0x0000007b' = 'INACCESSIBLE_BOOT_DEVICE'
+    '0x0000007e' = 'SYSTEM_THREAD_EXCEPTION_NOT_HANDLED'
+    '0x0000009f' = 'DRIVER_POWER_STATE_FAILURE'
+    '0x000000c2' = 'BAD_POOL_CALLER'
+    '0x000000d1' = 'DRIVER_IRQL_NOT_LESS_OR_EQUAL'
+    '0x000000ef' = 'CRITICAL_PROCESS_DIED'
+    '0x000000f4' = 'CRITICAL_OBJECT_TERMINATION'
+    '0x000000f7' = 'DRIVER_OVERRAN_STACK_BUFFER'
+    '0x00000101' = 'CLOCK_WATCHDOG_TIMEOUT'
+    '0x00000109' = 'CRITICAL_STRUCTURE_CORRUPTION'
+    '0x00000116' = 'VIDEO_TDR_FAILURE'
+    '0x00000119' = 'VIDEO_SCHEDULER_INTERNAL_ERROR'
+    '0x00000124' = 'WHEA_UNCORRECTABLE_ERROR'
+    '0x00000133' = 'DPC_WATCHDOG_VIOLATION'
+    '0x00000139' = 'KERNEL_SECURITY_CHECK_FAILURE'
+    '0x00000154' = 'UNEXPECTED_STORE_EXCEPTION'
+}
+$which = @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001 }
+$found = @(Get-WinEvent -FilterHashtable $which -MaxEvents 10 -ErrorAction SilentlyContinue)
+if (-not $found) { 'No blue screens on record' }
+foreach ($one in $found) {
+    $code = if ("$($one.Properties[0].Value) $($one.Message)" -match '0x[0-9a-fA-F]{8}\b') { $Matches[0].ToLower() } else { 'unknown code' }
+    $when = $one.TimeCreated.ToString('dd-MM-yyyy h:mm tt', [cultureinfo]::InvariantCulture)
+    "$when  $code  $($names[$code])".TrimEnd()
+}
+'''
+
+[[script]]
+name = "Sudden shutdowns"
+script = '''
+$which = @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41 }
+$found = @(Get-WinEvent -FilterHashtable $which -MaxEvents 10 -ErrorAction SilentlyContinue)
+if (-not $found) { 'No sudden shutdowns on record' } else { 'When it was started again after that:' }
+foreach ($one in $found) {
+    $data = @{}
+    foreach ($part in ([xml]$one.ToXml()).Event.EventData.Data) { $data[$part.Name] = $part.'#text' }
+    $why = if ("$($data.BugcheckCode)" -notin '', '0') { 'blue screen' }
+        elseif ("$($data.PowerButtonTimestamp)" -notin '', '0') { 'power button held down' }
+        else { 'power lost, or it froze' }
+    "$($one.TimeCreated.ToString('dd-MM-yyyy h:mm tt', [cultureinfo]::InvariantCulture))  $why"
+}
+'''
+
+[[script]]
+name = "Disk errors"
+script = '''
+$kinds = @{
+    'disk 7' = 'bad sector'
+    'disk 11' = 'controller error'
+    'disk 51' = 'read or write error'
+    'disk 52' = 'the disk expects to fail soon'
+    'disk 153' = 'had to try again'
+    'disk 154' = 'read or write error'
+    'Ntfs 55' = 'damaged file system'
+    'Microsoft-Windows-Ntfs 55' = 'damaged file system'
+    'storahci 129' = 'stopped answering'
+    'stornvme 11' = 'controller error'
+    'stornvme 129' = 'stopped answering'
+    'iaStorA 129' = 'stopped answering'
+    'iaStorAC 129' = 'stopped answering'
+}
+$found = foreach ($group in $kinds.Keys | Group-Object { $_ -replace ' \d+$' }) {
+    $which = @{ LogName = 'System'; ProviderName = $group.Name; Id = [int[]]($group.Group -replace '^.* ') }
+    try { Get-WinEvent -FilterHashtable $which -MaxEvents 500 } catch { }
+}
+if (-not $found) { 'No disk errors on record' }
+$models = @{}
+foreach ($disk in Get-CimInstance Win32_DiskDrive) { $models["$($disk.Index)"] = $disk.Model }
+# The number after "DR" goes up each time a disk is plugged in, so which one that was is unknown.
+$all = foreach ($one in $found) {
+    $where = "$($one.Properties[0].Value)" -replace '^\\Device\\', ''
+    if ($where -match '^Harddisk(\d+)\\DR(\d+)$') {
+        $where = if ($Matches[1] -eq $Matches[2] -and $models[$Matches[1]]) { $models[$Matches[1]] } else { 'a disk that was plugged in later, such as a USB drive' }
+    }
+    [pscustomobject]@{ What = "$($kinds["$($one.ProviderName) $($one.Id)"]), $where"; When = $one.TimeCreated }
+}
+foreach ($same in $all | Group-Object What | Sort-Object Count -Descending) {
+    $last = ($same.Group.When | Measure-Object -Maximum).Maximum.ToString('dd-MM-yyyy h:mm tt', [cultureinfo]::InvariantCulture)
+    "{0,4} x  {1}, last on {2}" -f $same.Count, $same.Name, $last
+}
+'''
+
+[[script]]
+name = "Recent app crashes"
+script = '''
+$kinds = @{ 1000 = 'crashed'; 1002 = 'stopped answering' }
+$found = foreach ($which in @{ ProviderName = 'Application Error'; Id = 1000 }, @{ ProviderName = 'Application Hang'; Id = 1002 }) {
+    Get-WinEvent -FilterHashtable (@{ LogName = 'Application'; StartTime = (Get-Date).AddDays(-30) } + $which) -MaxEvents 500 -ErrorAction SilentlyContinue
+}
+if (-not $found) { 'No app crashed in the last 30 days' }
+foreach ($same in $found | Group-Object { "$($_.Id) $($_.Properties[0].Value)" } | Sort-Object Count -Descending | Select-Object -First 15) {
+    $last = $same.Group | Sort-Object TimeCreated | Select-Object -Last 1
+    $in = if ($last.Id -eq 1000 -and $last.Properties[3].Value -notin '', 'unknown', $last.Properties[0].Value) { " in $($last.Properties[3].Value)" }
+    $when = $last.TimeCreated.ToString('dd-MM-yyyy h:mm tt', [cultureinfo]::InvariantCulture)
+    '{0,4} x  {1} {2}{3}, last on {4}' -f $same.Count, $last.Properties[0].Value, $kinds[$last.Id], $in, $when
+}
+'''
+
+[[script]]
+name = "Recent updates"
+script = '''
+$search = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+$all = $search.GetTotalHistoryCount()
+# Defender's definitions come every day and would fill the list.
+$found = @(if ($all) { $search.QueryHistory(0, [Math]::Min($all, 200)) | Where-Object { $_.Title -and $_.Title -notmatch 'KB2267602|KB4052623|KB5007651' } | Select-Object -First 15 })
+if (-not $found) { 'No updates on record' }
+foreach ($one in $found) {
+    $state = switch ($one.ResultCode) { 2 { 'OK    ' } 3 { 'Partly' } default { 'Failed' } }
+    $code = if ($one.ResultCode -ne 2) { ', code 0x{0:X8}' -f $one.HResult }
+    "$state  $($one.Date.ToLocalTime().ToString('dd-MM-yyyy'))  $($one.Title)$code"
+}
+'''
+
+[[script]]
+name = "Change the brightness"
+script = '''
+$now = (Get-CimInstance WmiMonitorBrightness -Namespace root\wmi | Select-Object -First 1).CurrentBrightness
+$set = Get-CimInstance WmiMonitorBrightnessMethods -Namespace root\wmi | Select-Object -First 1
+$to = { [void](Invoke-CimMethod $set WmiSetBrightness @{ Timeout = [uint32]1; Brightness = [byte]$args[0] }) }
+try {
+    foreach ($share in 10, 40, 70, 100) { & $to $share; Start-Sleep -Milliseconds 700 }
+} finally { & $to $now }
+'''
+
+[[script]]
+name = "Look for updates"
+script = '''
+if (-not [Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { return }
+$found = $null
+try {
+    $search = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+    $found = $search.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+} catch {
+    $e = $_.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    $code = '0x{0:X8}' -f $e.HResult
+    # These only say that it couldn't be reached.
+    if ($code -notin '0x8024402C', '0x80072EE7', '0x80072EFD', '0x80072EE2', '0x80240438', '0x8024401C') { "error $code" }
+}
+if ($found) { "left $($found.Updates.Count)" }
+'''
+
+[[script]]
+name = "Turn on Wi-Fi"
+script = '''
+Set-Service WlanSvc -StartupType Automatic
+Start-Service WlanSvc -WarningAction SilentlyContinue
+foreach ($one in Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Disabled' -and $_.PhysicalMediaType -like '*802.11*' }) {
+    $one | Enable-NetAdapter -Confirm:$false
+    "$($one.InterfaceDescription) was disabled"
+}
+RADIO
+'''
+
+[[script]]
+name = "Turn on Bluetooth"
+script = '''
+RADIO
+'''
+
+[[script]]
+name = "Restart the Bluetooth service"
+script = '''
+Set-Service bthserv -StartupType Manual
+Restart-Service bthserv -Force -WarningAction SilentlyContinue
+"It's $((Get-Service bthserv).Status.ToString().ToLower())"
+'''
+
+[[script]]
+name = "Get a new address"
+runs = "cmd"
+script = '''
+ipconfig.exe /release >nul
+ipconfig.exe /renew >nul
+ipconfig.exe | findstr.exe /i "ipv4 gateway"
+exit /b 0
+'''
+
+[[script]]
+name = "Clear the DNS cache"
+runs = "cmd"
+script = '''
+ipconfig.exe /flushdns
+'''
+
+[[script]]
+name = "Turn off the proxy"
+script = '''
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$now = Get-ItemProperty $key
+if ($now.ProxyEnable) {
+    Set-ItemProperty $key ProxyEnable 0 -Type DWord
+    "It was on: $($now.ProxyServer)"
+} else { 'There was none' }
+netsh.exe winhttp reset proxy | Out-Null
+'''
+
+[[script]]
+name = "Turn on the touchpad"
+script = '''
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad\Status'
+if (-not (Test-Path $key)) { "Windows has no switch for this one. Many laptops have a key for it, with Fn."; return }
+Set-ItemProperty $key Enabled 1 -Type DWord
+$tool = "$env:windir\System32\SystemSettingsAdminFlows.exe"
+if (Test-Path $tool) { Start-Process $tool -ArgumentList 'EnableTouchPad 1' -Wait -WindowStyle Hidden }
+"It's on. Many laptops also have a key for it, with Fn."
+'''
+
+[[script]]
+name = "Turn off power saving for USB"
+script = '''
+foreach ($how in '/setacvalueindex', '/setdcvalueindex') {
+    powercfg.exe $how SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
+}
+powercfg.exe /setactive SCHEME_CURRENT
+$changed = 0
+foreach ($one in Get-CimInstance MSPower_DeviceEnable -Namespace root\wmi -ErrorAction SilentlyContinue | Where-Object { $_.Enable -and $_.InstanceName -like 'USB\*' }) {
+    try { $one | Set-CimInstance -Property @{ Enable = $false }; $changed++ } catch { }
+}
+"Windows doesn't turn off USB ports any more, and let go of $changed devices"
+'''
+
+[[script]]
+name = "Restart the services of Windows Update"
+script = '''
+foreach ($name in 'cryptsvc', 'bits', 'wuauserv', 'UsoSvc') {
+    $one = Get-Service $name -ErrorAction SilentlyContinue
+    if (-not $one) { "$name is missing"; continue }
+    if ($one.StartType -eq 'Disabled') { Set-Service $name -StartupType Manual; "$name was turned off" }
+    Restart-Service $name -Force -WarningAction SilentlyContinue
+}
+'They run again'
+'''
+
+[[script]]
+name = "Allow it"
+script = '''
+$what = 'WHAT'
+$places = foreach ($root in 'HKLM:', 'HKCU:') {
+    $key = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$what"
+    $key
+    if ($root -eq 'HKCU:') { "$key\NonPackaged" }
+}
+$was = 0
+foreach ($key in $places) {
+    if (-not (Test-Path $key)) { continue }
+    if ((Get-ItemProperty $key).Value -ne 'Allow') { $was++; Set-ItemProperty $key Value Allow }
+}
+if ($was) { 'Apps were not allowed to use it. Now they are.' } else { 'Apps were allowed to use it already' }
+'''
+
+[[script]]
+name = "Busiest programs"
+script = '''
+$before = @{}
+foreach ($one in Get-Process) { $before[$one.Id] = $one.CPU }
+$watch = [Diagnostics.Stopwatch]::StartNew()
+Start-Sleep 4
+$now = Get-Process | Where-Object Id -notin 0, $PID
+$time = $watch.Elapsed.TotalSeconds * [Environment]::ProcessorCount
+$apps = foreach ($same in $now | Group-Object Name) {
+    $busy = 0
+    foreach ($one in $same.Group) { if ($before.ContainsKey($one.Id)) { $busy += $one.CPU - $before[$one.Id] } }
+    [pscustomobject]@{ Name = $same.Name; Busy = 100 * $busy / $time; Memory = ($same.Group | Measure-Object PrivateMemorySize64 -Sum).Sum }
+}
+$windows = Get-CimInstance Win32_OperatingSystem
+'Processor'
+$apps | Sort-Object Busy -Descending | Select-Object -First 8 | ForEach-Object { '{0,8:N1} %   {1}' -f $_.Busy, $_.Name }
+''
+'Memory, {0:N1} of {1:N1} GB in use' -f (($windows.TotalVisibleMemorySize - $windows.FreePhysicalMemory) / 1MB), ($windows.TotalVisibleMemorySize / 1MB)
+$apps | Sort-Object Memory -Descending | Select-Object -First 8 | ForEach-Object { '{0,8:N0} MB  {1}' -f ($_.Memory / 1MB), $_.Name }
+'''
+
+[[script]]
+name = "Turn off fast startup"
+script = '''
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' HiberbootEnabled 0 -Type DWord
+'From now on, shutting down ends Windows completely'
+'''
+
+[[script]]
+name = "Test the memory"
+runs = "cmd"
+script = '''
+bcdedit.exe /bootsequence {memdiag} || exit /b 1
+exit /b 3010
+'''
+
+[[script]]
+name = "Startup options"
+runs = "cmd"
+script = '''
+shutdown.exe /r /o /t 5
+'''

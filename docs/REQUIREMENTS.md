@@ -16,11 +16,10 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
     apps.toml      the list of apps, commands, bookmarks and settings
     bookmarks.html the bookmarks, for browsers that only take them by hand
     apps\          one folder per app
-    logs\          one file per run, plus a backup of apps.toml
+    logs\          one file per run and per report of the tests, plus a backup of apps.toml
     shop\          the shop's logo
     websites\      the icon of each website that goes on the desktop
     wallpapers\    one folder per pair of pictures
-    drivers\       one folder per PC model, with its drivers in a zip
     stats\         installs.csv, one line per install
     sync.toml      how both sides were at the last sync
 
@@ -88,7 +87,7 @@ One folder, copied anywhere, on any drive letter.
 
 ## One click
 
-1. Install does everything without a question: apps, commands, bookmarks, shop details, desktop websites, Windows setup, wallpaper, then taskbar pins.
+1. Install does everything without a question: apps, commands, bookmarks, shop details, desktop websites, Windows setup, wallpaper, then taskbar pins. The one exception: on battery with less than 30% left it asks first, because apps may be left broken if it runs out.
 2. Pins have a row that ends as done, skipped or failed, with the reason and what to do. Everything else on that list only gets a row if it fails. While they're at work, the run says it's almost done. One that could end differently can be tried again alone.
 3. All of it is in the log. None of it changes how an install is counted.
 4. A run with only commands and a test install do none of it.
@@ -147,9 +146,9 @@ One folder, copied anywhere, on any drive letter.
 3. The time from the click until its own window opens is as short as possible, and the only time that counts. How long that window stays open appears nowhere: not in the row, the estimate, the log or the install data.
    - One PowerShell is kept ready while the Commands page is open. It uses no processor time and ends when the page is left. Commands for cmd don't need PowerShell at all.
    - The log says how much of that time PowerShell needed to start.
-4. Ready-made ones for repairs, checks and a few other jobs are put on the list the first time the app opens. One that's deleted doesn't come back by itself. Add command offers those that aren't on the list, with writing one by hand a button away, and opens that directly if there are none.
-   - What to know before running one, such as that it restarts the PC, is under its name until its script is changed.
-   - Several run in the order of the list, so those that restart the PC are at its end.
+4. Two ready-made ones, What fills the disk and Free up space, are put on the list the first time the app opens. One that's deleted doesn't come back by itself. Add command offers those that aren't on the list, with writing one by hand a button away, and opens that directly if there are none.
+   - What to know before running one is under its name until its script is changed.
+   - Earlier versions had more of them. Those that are still as they came are taken off the list, since they're tests and steps under Troubleshooting now. One that the user rewrote is theirs and stays.
    - They come with the app and are never fetched, because they run with administrator rights.
    - Tests and the demo never run the real ones.
 
@@ -172,28 +171,44 @@ One folder, copied anywhere, on any drive letter.
    - A warning from Windows or from the disk itself counts for more than good numbers.
    - What an SSD has left is only taken from where its maker is known to put it, never guessed.
 6. Copy takes all details as text, in the same order, whichever view is open.
+7. The detailed view also says which drives BitLocker locks, and shows the Windows key that's stored in the BIOS.
+8. The battery's card follows what goes in and out while the page is open:
+   - charging with so many watts; full and running on the charger; plugged in and not charging; plugged in while the battery still drains, which means that the charger is too weak; on battery, with what it uses.
+   - The speed is only judged below 80%, by what a full battery holds: a quarter of that per hour or more is normal, less is slow, under a tenth very slow. For 40 Wh that's 10 W and 4 W. If a battery reports no watts, it goes by how fast the charge rises.
+   - Not charging at 55 to 63% or 77 to 86% is probably a limit set by the maker, and is called that.
 
-## Drivers
+## Troubleshooting
 
-1. The second entry on the Commands page lists the devices of this PC that don't work, by name and maker, and says why. Before it has a driver, a device is named by its numbers. A name that isn't certain is left out.
-2. Nothing depends on a brand or a model. Each device tells its own numbers, each driver says which numbers it's for, and Windows makes the final choice. The app reads a driver's list the way Windows does: only the part for 64-bit PCs and for the build of this Windows.
-3. Save drivers copies the drivers in use, and those for any device this PC has or had, straight from Windows' own store to the drive. Only drivers that came with Windows are left out, since a fresh one brings those again.
-   - There's one zip per model, or per motherboard for a PC that was put together by hand. The zip is read once more before it counts, because the original may be gone soon.
-   - Saving the same model again never loses anything. An older driver only goes when a newer one is for all the same devices.
-4. Put back works offline and installs what fits this PC.
-   - From the same model that's everything that isn't there yet.
-   - From any other model, only the best driver for a device that has none, and only by the device's own number. What works is left alone.
-   - It looks again after each round, because new devices can show up. One that fails doesn't stop the rest.
-5. Find online asks Windows Update for the devices that don't work, and only for those. Drivers with terms to agree to are left to the user.
-6. While the PC is offline and has no working Wi-Fi, the page says how to use an Android phone with a USB cable.
-7. When neither the drive nor Windows Update has a driver, the page says so, with the number to look for. It also tells apart a device that's turned off, needs a restart, waits for another device, or may be broken.
-8. Add drivers takes a zip or an .inf that someone downloaded. It has to be signed and for 64-bit Windows. Those serve any PC with that part.
-9. The app comes without drivers. The makers of network adapters don't allow others to hand theirs out, or don't say.
-10. Tests, the demo and any development build never change the drivers of the PC they run on.
+1. One tab lists the parts of a PC, each with a test and a fix. A part ends as Works, Problem or Not tested. One without its driver says "No driver", never that it's broken.
+2. Nothing of it runs or is loaded when the app opens. What a test needs from Windows is loaded when the test starts. If this Windows doesn't have it, only that test says so.
+3. These run by themselves: drivers, disks with their health and reading speed, memory, battery and charging, Wi-Fi networks, Bluetooth, network cable, internet, crashes, Windows Update, sudden shutdowns, and two minutes of load to see whether the PC slows down.
+4. These need someone: keyboard, touchpad, mouse, screen, sound, microphone, camera, USB, HDMI, headphone jack and card reader.
+   - The keyboard test takes every key for itself, also Escape. Held down, Escape goes back. It marks keys that are stuck or type twice.
+   - An older touchpad doesn't tell where fingers are, so it has no test for dead spots, and the page says so.
+   - The camera and the microphone are only used while their page is open. Nothing of them is kept.
+5. Test everything goes through the second list one by one, while the first one runs in the background. Any of them can be skipped.
+6. The report has every part with what was found, and the step that fixed it. It's saved beside the logs and can be copied.
+7. Fix goes from the gentlest step to the strongest, tests after each and stops as soon as the part works. Where only a person can tell, it asks. A step that had nothing to change doesn't lead to a question. If nothing helps, it says what's probably the reason.
+   - Any step can be run by itself.
+   - It asks before anything that restarts the PC or deletes something, such as fixed network addresses or rules of the firewall.
+   - A disk that's failing is never repaired. The app says to copy the files first.
+   - The USB controller that PM Installer's own drive or Windows' disk is on is never restarted. If it can't tell which one that is, none is.
+8. Charging has two tests: one watches for two minutes whether the charge really rises, the other counts how often the power goes while someone moves the plug.
+9. Windows 11 hides Wi-Fi networks until Location is on. The page says so and opens the setting. It's never switched on silently.
+10. The temperature of the processor and the speed of the fan aren't shown, because Windows only gives them to a driver.
+11. Tests, the demo and any development build change nothing on the PC they run on. They have a pretend PC with pretend faults.
+
+### Drivers
+
+1. This part lists the devices of this PC that don't work, by name and maker, and says why. Before it has a driver, a device is named by its numbers. A name that isn't certain is left out.
+2. Nothing depends on a brand or a model. Each device tells its own numbers, and Windows makes the final choice.
+3. Find online asks Windows Update for the devices that don't work, and only for those. Drivers with terms to agree to are left to the user. Nothing else is a source of drivers, and none are kept on the drive.
+4. While the PC is offline and has no working Wi-Fi, the page says how to use an Android phone with a USB cable.
+5. When Windows Update has none, the page says so, with the number to look for. It also tells apart a device that's turned off, needs a restart, waits for another device, or may be broken.
 
 ## Clean up
 
-1. The third entry on the Commands page removes what came with the PC and has the switches for speed. Nothing on it is ticked or switched by itself, and a run does none of it.
+1. The second entry on the Commands page removes what came with the PC and has the switches for speed. Nothing on it is ticked or switched by itself, and a run does none of it.
 2. Only apps on a list inside the program can be removed. The Store, Get Help, Windows Defender, drivers with their panels, the parts of Xbox that games sign in with, and small tools such as Photos and Calculator are never on it. A new app has to be added to that list by its exact package name.
 3. A preinstalled app goes for the account that's signed in and for new ones, new ones first. One that Windows won't remove stays, with the reason, and doesn't stop the rest.
 4. An antivirus only goes through its own uninstaller, whose window the user follows. It counts as removed when it's gone from Windows' list of apps. "Select all" leaves these out.
@@ -230,7 +245,7 @@ One folder, copied anywhere, on any drive letter.
 ## Shop details
 
 1. The shop's name, phone, website, email, address, hours and logo are filled in once and kept on the drive.
-2. After a run that installed an app, or that was cancelled, the PC gets a contact card that works offline, with a shortcut on the desktop and in the Start menu, and the support lines under Settings, System, About. One switch turns this off.
+2. After a run that installed an app, or that was cancelled, the PC gets a contact card that works offline, with a shortcut on the desktop and in the Start menu, and the support lines under Settings, System, About. One switch turns this off. The card in Maintenance has a second one for the wallpapers, and one page edits both, with one Save.
 3. Support lines filled in by the PC's maker are never replaced.
 4. Websites on the same page, each with a name and an address, get a shortcut on the desktop that opens them in the default browser. A site's own icon is fetched when it's added and kept on the drive. Without one the shortcut has a plain icon. The switch for the shop's details counts for these too.
 5. A password can keep the shop's details, the websites and the wallpapers closed, with the switches that belong to them. It's typed once and unlocks them until the app closes. Empty means none. It's kept as plain text on the drive and never in the program, because it only has to stop a curious hand.
@@ -240,7 +255,7 @@ One folder, copied anywhere, on any drive letter.
 
 1. The time zone is set to Dhaka. The clock is compared with a time server and put right if the PC is online, however far off it is. The log says what the zone was, what the clock shows, and whether it could be checked.
 2. This PC and Recycle Bin are shown on the desktop. One that someone hid again after an earlier visit stays hidden.
-3. Each has a switch, and both start on.
+3. Both always happen, without a switch. A test install does neither.
 4. If the PC is used by another account than the administrator's, its desktop is left alone.
 
 ## Wallpapers
@@ -268,7 +283,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 2. Without internet it carries on: no message, no wait.
 3. A new version is downloaded beside the exe and its SHA-256 is checked. It takes over when the app closes, or right away with Update now.
 4. Only the exe is ever replaced. Nothing is downloaded or replaced during an install.
-5. Apart from this, the app only goes online for the ready-made list, the download links, the icon of a website that's added to the shop's details, to ask a time server on a PC it sets up, and to ask Windows Update for drivers when someone presses Find online. A command someone runs may go online by itself.
+5. Apart from this, the app only goes online for the ready-made list, the download links, the icon of a website that's added to the shop's details, to ask a time server on a PC it sets up, to ask Windows Update for drivers when someone presses Find online, and for the tests of the internet and Windows Update. A command someone runs may go online by itself.
 
 ## Trying it out
 
@@ -286,7 +301,7 @@ One dark theme on every screen, built on the Rust APP Playbook.
 - Content uses the whole width of the window. Lists have three columns at the usual size, two in a small window, and more in a wide one.
 - The still halftone artwork lies behind it, the same on the left and right, and dim in the middle.
 - Buttons are translucent glass. In a row they're all the same width, and the one that goes ahead is always on the right. Cancel is directly left of it, and Delete is at the far left.
-- Every page behind the three main ones has a round arrow at the top left that goes back. Escape does the same.
+- Every page behind the four main ones has a round arrow at the top left that goes back. Escape does the same.
 - Nothing is said twice on one screen.
 - Accent `#47C6FF`, text `#E8F6FC`, controls are white at low opacity, font Inter.
 - Running installs show a moving row of halftone dots.

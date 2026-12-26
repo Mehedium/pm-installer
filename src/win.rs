@@ -16,7 +16,7 @@ use windows_sys::Win32::{
     Security::{EqualSid, GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser},
     Storage::FileSystem::*,
     System::{
-        Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
         Diagnostics::{
             Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode},
             ToolHelp::*,
@@ -36,10 +36,11 @@ use windows_sys::Win32::{
         TpmBaseServices::{TPM_DEVICE_INFO, Tbsi_GetDeviceInfo},
     },
     UI::{
+        Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput},
         Shell::{DefSubclassProc, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify, SetWindowSubclass},
         WindowsAndMessaging::{
-            ANIMATIONINFO, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible, SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_GETDESKWALLPAPER,
-            SPI_SETANIMATION, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SetWindowLongPtrW, SystemParametersInfoW, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
+            ANIMATIONINFO, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetMessageTime, GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible, SM_MAXIMUMTOUCHES, SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_GETDESKWALLPAPER,
+            SPI_SETANIMATION, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SetWindowLongPtrW, SystemParametersInfoW, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_INPUT, WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -450,26 +451,73 @@ pub struct Cell {
 
 /// The batteries this PC runs on. One that only bridges a power cut isn't among them.
 pub fn batteries() -> Vec<Cell> {
-    let mut list = Vec::new();
+    interfaces(&GUID_DEVICE_BATTERY).iter().filter_map(|name| unsafe { cell(Device::open(name, GENERIC_READ)?.0) }).collect()
+}
+
+/// What to open every device of this kind by, each with the zero that ends it.
+pub fn interfaces(kind: &GUID) -> Vec<Vec<u16>> {
     unsafe {
         let mut len = 0;
-        if CM_Get_Device_Interface_List_SizeW(&mut len, &GUID_DEVICE_BATTERY, ptr::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 || len == 0 {
-            return list;
+        if CM_Get_Device_Interface_List_SizeW(&mut len, kind, ptr::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 || len == 0 {
+            return Vec::new();
         }
         let mut names = vec![0u16; len as usize];
-        if CM_Get_Device_Interface_ListW(&GUID_DEVICE_BATTERY, ptr::null(), names.as_mut_ptr(), len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 {
-            return list;
+        if CM_Get_Device_Interface_ListW(kind, ptr::null(), names.as_mut_ptr(), len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != 0 {
+            return Vec::new();
         }
-        for name in names.split(|c| *c == 0).filter(|n| !n.is_empty()) {
-            let name: Vec<u16> = name.iter().copied().chain([0]).collect();
-            let device = CreateFileW(name.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut());
-            if device != INVALID_HANDLE_VALUE {
-                list.extend(cell(device));
-                CloseHandle(device);
+        names.split(|c| *c == 0).filter(|n| !n.is_empty()).map(|n| n.iter().copied().chain([0]).collect()).collect()
+    }
+}
+
+/// A device to ask things.
+pub struct Device(HANDLE);
+
+impl Device {
+    /// `rights` can be 0, which is enough for many questions.
+    pub fn open(name: &[u16], rights: u32) -> Option<Device> {
+        let device = unsafe { CreateFileW(name.as_ptr(), rights, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
+        (device != INVALID_HANDLE_VALUE).then_some(Device(device))
+    }
+
+    /// `Q` and `A` have to be the plain data it's asked and answers with.
+    pub unsafe fn ask<Q, A>(&self, code: u32, question: &Q) -> Option<A> {
+        unsafe { ask_device(self.0, code, question) }.map(|(answer, _)| answer)
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A drive with something in it that can be taken out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    /// Such as `E:`.
+    pub drive: String,
+    pub bytes: u64,
+    /// It sits in a slot for memory cards, not in a USB port.
+    pub slot: bool,
+}
+
+pub fn cards() -> Vec<Card> {
+    let mut all = Vec::new();
+    for drive in plugged_drives().iter().filter_map(|d| drive_of(d)) {
+        let mut bytes = 0;
+        unsafe {
+            if GetDiskFreeSpaceExW(wide(format!("{drive}\\")).as_ptr(), ptr::null_mut(), &mut bytes, ptr::null_mut()) == 0 {
+                continue;
             }
+            let about: Option<STORAGE_DEVICE_DESCRIPTOR> = open_disk(&drive).and_then(|disk| {
+                let about = ask_disk(disk, StorageDeviceProperty);
+                CloseHandle(disk);
+                about
+            });
+            all.push(Card { drive, bytes, slot: about.is_some_and(|a| [BusTypeMmc, BusTypeSd].contains(&a.BusType)) });
         }
     }
-    list
+    all
 }
 
 unsafe fn cell(device: HANDLE) -> Option<Cell> {
@@ -553,6 +601,11 @@ pub mod com {
     impl Use {
         pub fn start() -> Use {
             Use(unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
+        }
+
+        /// For objects that work on threads of their own.
+        pub fn many() -> Use {
+            Use(unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) } >= 0)
         }
     }
 
@@ -719,17 +772,13 @@ pub fn sqlite(file: &Path, question: &str) -> io::Result<Vec<String>> {
     const DONE: i32 = 101;
     let (path, question) = (CString::new(file.to_string_lossy().as_bytes())?, CString::new(question)?);
     unsafe {
-        let library = LoadLibraryExW(wide("winsqlite3.dll").as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if library.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let find = |name: &CStr| GetProcAddress(library, name.as_ptr().cast()).ok_or_else(io::Error::last_os_error);
-        let open: Open = mem::transmute(find(c"sqlite3_open_v2")?);
-        let prepare: Prepare = mem::transmute(find(c"sqlite3_prepare_v2")?);
-        let text: Text = mem::transmute(find(c"sqlite3_column_text")?);
-        let step: Simple = mem::transmute(find(c"sqlite3_step")?);
-        let finish: Simple = mem::transmute(find(c"sqlite3_finalize")?);
-        let close: Simple = mem::transmute(find(c"sqlite3_close")?);
+        let library = Library::open("winsqlite3.dll")?;
+        let open: Open = library.get(c"sqlite3_open_v2")?;
+        let prepare: Prepare = library.get(c"sqlite3_prepare_v2")?;
+        let text: Text = library.get(c"sqlite3_column_text")?;
+        let step: Simple = library.get(c"sqlite3_step")?;
+        let finish: Simple = library.get(c"sqlite3_finalize")?;
+        let close: Simple = library.get(c"sqlite3_close")?;
 
         let (mut database, mut asked, mut all) = (ptr::null_mut(), ptr::null_mut(), Vec::new());
         let mut code = open(path.as_ptr(), &mut database, READ_WRITE_CREATE, ptr::null());
@@ -749,6 +798,63 @@ pub fn sqlite(file: &Path, question: &str) -> io::Result<Vec<String>> {
         finish(asked);
         close(database);
         if code == DONE { Ok(all) } else { Err(io::Error::other(format!("SQLite error {code}"))) }
+    }
+}
+
+/// One of Windows' libraries that not every PC has, or that only a single page needs. It's loaded
+/// when it's asked for, so the app starts without it.
+#[derive(Clone, Copy)]
+pub struct Library(HMODULE);
+
+unsafe impl Send for Library {}
+
+impl Library {
+    /// It stays loaded from then on.
+    pub fn open(name: &str) -> io::Result<Library> {
+        let library = unsafe { LoadLibraryExW(wide(name).as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if library.is_null() { Err(io::Error::last_os_error()) } else { Ok(Library(library)) }
+    }
+
+    /// `F` has to be the type of the function with this name.
+    pub unsafe fn get<F: Copy>(&self, name: &CStr) -> io::Result<F> {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        let found = unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }.ok_or_else(io::Error::last_os_error)?;
+        Ok(unsafe { mem::transmute_copy(&found) })
+    }
+}
+
+/// Whether Windows itself calls the charger too weak. None if it doesn't say.
+pub fn weak_charger() -> Option<bool> {
+    const POWER: GUID = GUID::from_u128(0x1394825d_62ce_4364_98d5_aa28c7fbd15b);
+    const INADEQUATE: i32 = 1;
+    type Make = unsafe extern "system" fn(*const u16, u32, *mut *mut c_void) -> i32;
+    type Drop = unsafe extern "system" fn(*mut c_void) -> i32;
+    type Find = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    type Get = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+    let _com = com::Use::start();
+    let library = Library::open("combase.dll").ok()?;
+    let name = wide("Windows.System.Power.PowerManager");
+    unsafe {
+        let (make, find, drop): (Make, Find, Drop) = (library.get(c"WindowsCreateString").ok()?, library.get(c"RoGetActivationFactory").ok()?, library.get(c"WindowsDeleteString").ok()?);
+        let (mut text, mut made, mut state) = (ptr::null_mut(), ptr::null_mut(), 0);
+        com::ok(make(name.as_ptr(), name.len() as u32 - 1, &mut text)).ok()?;
+        let found = find(text, &POWER, &mut made);
+        drop(text);
+        com::ok(found).ok()?;
+        let power = com::Object(made);
+        com::ok(power.at::<Get>(12)(power.0, &mut state)).ok()?;
+        Some(state == INADEQUATE)
+    }
+}
+
+/// Whether the PC runs on its charger, and how full its battery is in percent if it has one.
+pub fn power() -> (bool, Option<u32>) {
+    unsafe {
+        let mut now: SYSTEM_POWER_STATUS = mem::zeroed();
+        GetSystemPowerStatus(&mut now);
+        // 128 stands for no battery, and 255 for not knowing.
+        let battery = now.BatteryFlag & 128 == 0 && now.BatteryLifePercent <= 100;
+        (now.ACLineStatus != 0, battery.then_some(now.BatteryLifePercent.into()))
     }
 }
 
@@ -797,6 +903,31 @@ pub enum Changed {
 }
 
 static CHANGED: OnceLock<Box<dyn Fn(Changed) + Send + Sync>> = OnceLock::new();
+static WINDOW: OnceLock<isize> = OnceLock::new();
+
+/// When what the window is hearing about right now happened, in milliseconds.
+pub fn message_time() -> u32 {
+    unsafe { GetMessageTime() as u32 }
+}
+
+/// Whether the screen feels fingers.
+pub fn touch_screen() -> bool {
+    unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0 }
+}
+
+/// Keeps the Start menu from opening when the Windows key is let go: it only does that when nothing
+/// else was pressed in between, and no keyboard has this key.
+pub fn only_a_key() {
+    const NONE: u16 = 0xe8;
+    let key = |up: u32| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: NONE, wScan: 0, dwFlags: up, time: 0, dwExtraInfo: 0 } } };
+    let both = [key(0), key(KEYEVENTF_KEYUP)];
+    unsafe { SendInput(2, both.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
+/// PM Installer's own window, once it's there.
+pub fn own_window() -> Option<isize> {
+    WINDOW.get().copied()
+}
 
 /// Calls `tell` whenever that happens.
 pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
@@ -809,6 +940,10 @@ pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
             WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => Some(Changed::Screen),
             WM_DEVICECHANGE if [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE].contains(&w) => Some(Changed::Drives),
             WM_DEVICECHANGE if w == DBT_DEVNODES_CHANGED => Some(Changed::Devices),
+            WM_INPUT => {
+                crate::check::pad::heard(l);
+                None
+            }
             _ => None,
         };
         if let (Some(changed), Some(tell)) = (changed, CHANGED.get()) {
@@ -817,6 +952,7 @@ pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
         unsafe { DefSubclassProc(window, message, w, l) }
     }
     let _ = CHANGED.set(Box::new(tell));
+    let _ = WINDOW.set(window);
     unsafe { SetWindowSubclass(window as HWND, Some(look), 1, 0) };
 }
 

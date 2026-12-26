@@ -6,10 +6,7 @@ use super::{
     links::two_lines,
     pages::{PAD, TOP, grid, heading, plural, scroll},
 };
-use crate::{
-    book::{self, Runs},
-    starter::ReadyMade,
-};
+use crate::{book, starter::ReadyMade};
 use egui::{Id, Key, Ui, pos2};
 
 impl App {
@@ -21,14 +18,10 @@ impl App {
         self.go(View::MoreCommands);
     }
 
-    /// What to know before running a ready-made one, if there's anything.
-    fn about<'a>(&self, one: &'a ReadyMade) -> &'a str {
-        if one.runs == Runs::Clock && !self.book.settings.no_time_zone { "Sets the Dhaka time zone too" } else { &one.about }
-    }
-
-    /// The same for a command on the list. Nothing, once someone has rewritten it.
+    /// What to know before running a ready-made one, if there's anything. Nothing, once someone has
+    /// rewritten it.
     pub(super) fn about_command(&self, command: &book::Command) -> &str {
-        self.made.iter().find(|r| r.does(command)).map_or("", |r| self.about(r))
+        self.made.iter().find(|r| r.does(command)).map_or("", |r| &r.about)
     }
 
     /// The ones that aren't on the list yet.
@@ -49,7 +42,7 @@ impl App {
                 kit::tile(ui, rect, h);
                 let right = rect.right() - PAD;
                 kit::checkbox(ui, id, pos2(right - 10.0, rect.center().y), self.wanted.contains(name));
-                two_lines(ui, rect, rect.left() + PAD, right - 32.0, name, self.about(&left[i]), DIM);
+                two_lines(ui, rect, rect.left() + PAD, right - 32.0, name, &left[i].about, DIM);
                 if r.clicked() {
                     turned = Some(name.clone());
                 }

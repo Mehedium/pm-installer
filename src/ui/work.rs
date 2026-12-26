@@ -5,13 +5,13 @@
 
 use super::{
     App, Check, MARGIN, View,
-    drivers::Doing,
     kit::{self, TEXT, body, line},
     links::{Row, share_of, words},
     pages::{PAD, plural},
 };
 use crate::{
     bookmarks::Bookmark,
+    check::Part,
     eta,
     queue::{Job, State},
     steps::How,
@@ -64,7 +64,7 @@ impl App {
         let shelf = self.shelf.as_ref().and_then(|s| round(s.apps.iter().map(|(a, r)| (a.name.as_str(), r)), s.round, ("Adding", "added"), View::Starters));
         let name = |id: &str| self.book.apps.iter().find(|a| a.id == id).map_or("", |a| a.name.as_str());
         let updates = self.updates.as_ref().and_then(|u| round(u.rows.iter().map(|(id, r)| (name(id), r)), u.round, ("Updating", "updated"), View::Updates));
-        let mut all: Vec<Work> = [self.run_work(), shelf, updates, self.edit_work(), self.check_work(), self.sync_work(), self.driver_work(), self.removing_work()].into_iter().flatten().chain(self.typed()).collect();
+        let mut all: Vec<Work> = [self.run_work(), shelf, updates, self.edit_work(), self.check_work(), self.sync_work(), self.driver_work(), self.part_work(), self.removing_work()].into_iter().flatten().chain(self.typed()).collect();
         all.sort_by_key(|w| w.wait.is_none());
         all
     }
@@ -154,13 +154,18 @@ impl App {
     }
 
     fn driver_work(&self) -> Option<Work> {
-        let (doing, said, share) = self.drivers.job.as_ref()?;
-        let wait = match doing {
-            Doing::Save => "Wait until the drivers are saved",
-            Doing::Add(_) => "Wait until the drivers are added",
-            Doing::PutBack | Doing::Online => "Wait until the drivers are installed",
-        };
-        Some(Work { said: format!("{said}{}", percent(*share)), share: *share, page: View::Drivers, wait: Some(wait.into()) })
+        let (said, share) = self.drivers.job.as_ref()?;
+        let page = if self.checkup.open == Part::Drivers { View::Part } else { View::Parts };
+        Some(Work { said: format!("{said}{}", percent(*share)), share: *share, page, wait: Some("Wait until the drivers are installed".into()) })
+    }
+
+    /// A test that runs by itself, or a step of a fix.
+    fn part_work(&self) -> Option<Work> {
+        let job = self.checkup.job.as_ref()?;
+        let said = if job.said == "Testing" { format!("Testing: {}", job.part.name()) } else { format!("{}: {}", job.part.name(), job.said) };
+        let page = if self.checkup.open == job.part { View::Part } else { View::Parts };
+        let wait = if job.step.is_some() { "Wait until the fix is over" } else { "Wait until the test is over" };
+        Some(Work { said: format!("{said}{}", percent(job.share)), share: job.share, page, wait: Some(wait.into()) })
     }
 
     fn removing_work(&self) -> Option<Work> {
@@ -173,8 +178,7 @@ impl App {
         let command = self.unsaved_command().map(|name| (format!("{} isn't saved yet", if name.is_empty() { "The command" } else { name }), View::EditCommand));
         let shop = self.unsaved_shop().then(|| ("The shop details aren't saved yet".to_owned(), View::EditShop));
         let bookmarks = self.unsaved_bookmarks().then(|| ("The bookmarks aren't saved yet".to_owned(), View::Bookmarks));
-        let walls = self.unsaved_walls().then(|| ("The wallpapers aren't saved yet".to_owned(), View::Wallpapers));
-        [command, shop, bookmarks, walls].into_iter().flatten().map(|(said, page)| Work { said, share: None, page, wait: None })
+        [command, shop, bookmarks].into_iter().flatten().map(|(said, page)| Work { said, share: None, page, wait: None })
     }
 
     /// The name of the command that would be lost without its page. It may not have one yet.
@@ -257,7 +261,8 @@ impl App {
 
     /// The line at the bottom of every other page. Returns how much room it takes.
     pub(super) fn strip(&mut self, ui: &mut Ui, full: Rect) -> f32 {
-        let here = |page: View| self.view == page || self.editing() && matches!(page, View::EditApp | View::Download);
+        // The list of parts says on its own which of them is being tested.
+        let here = |page: View| self.view == page || self.view == View::Parts && page == View::Part || self.editing() && matches!(page, View::EditApp | View::Download);
         // Nobody leaves the page of a sync, since that changes what the others show.
         let work = self.works().into_iter().find(|w| !here(w.page)).filter(|_| !self.syncing());
         let tall = ui.ctx().animate_value_with_time(Id::unique("strip"), if work.is_some() { TALL } else { 0.0 }, 0.15);

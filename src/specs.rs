@@ -1,11 +1,12 @@
 //! What's inside this PC, in words. Windows answers through one PowerShell script that only
 //! reads, and works without internet.
 
-use crate::{files::size_text, health, shell, trouble::Trouble, when, win};
+use crate::{drivers::Here, files::size_text, health, power::{self, Cell}, shell, trouble::Trouble, when, win};
 use std::{
     collections::HashMap,
+    io,
     path::Path,
-    sync::mpsc,
+    sync::{atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -14,7 +15,24 @@ use std::{
 pub enum Glyph {
     Processor,
     Memory,
+    HardDisk,
+    Ssd,
+    /// A disk that doesn't say which of the two it is, or a drive on several.
     Storage,
+    Wifi,
+    Bluetooth,
+    Update,
+    Power,
+    Keyboard,
+    Touchpad,
+    Mouse,
+    Speaker,
+    Microphone,
+    Camera,
+    Usb,
+    Hdmi,
+    Headphones,
+    MemoryCard,
     /// A drive that's only plugged in for now, so it stands out from what belongs to the PC.
     Stick,
     Graphics,
@@ -82,12 +100,78 @@ pub struct Block {
     pub rows: Vec<Row>,
 }
 
-pub fn read(work: &Path) -> Result<Vec<Block>, Trouble> {
+/// Only the batteries, which are quick to ask and change all the time.
+pub fn batteries(here: &Here) -> Vec<Block> {
+    let mut all = blocks(&health::batteries(here));
+    all.retain(|b| b.glyph == Glyph::Battery);
+    all
+}
+
+/// How good each battery still is.
+pub fn battery_health(here: &Here) -> Vec<(Zone, String)> {
+    let all = batteries(here);
+    all.iter().flat_map(|b| &b.rows).filter_map(|r| if let Row::Health { zone, said, .. } = r { Some((*zone, said.clone())) } else { None }).collect()
+}
+
+/// A disk, as far as Diagnostics needs to know it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Disk {
+    pub number: u32,
+    pub name: String,
+    pub bytes: u64,
+    /// One that spins.
+    pub hard: bool,
+    pub emmc: bool,
+    pub usb: bool,
+    /// Empty if it doesn't tell.
+    pub health: String,
+    /// Its files should be copied before anything else.
+    pub failing: bool,
+}
+
+/// Only the disks, with their health.
+pub fn disks(work: &Path, stop: &AtomicBool) -> io::Result<Vec<Disk>> {
+    let all = include_str!("specs.ps1");
+    let part = |name: &str| all.split_once(&format!("#region {name}")).and_then(|(_, rest)| rest.split_once("#endregion")).map_or("", |(part, _)| part);
+    let out = shell::run(&[part("Asking"), part("Disks")].concat(), work, stop)?;
+    let own: String = (0..16).map(health::disk).collect();
+    Ok(told_disks(&(own + &out.text)))
+}
+
+fn told_disks(raw: &str) -> Vec<Disk> {
+    let found = sections(raw);
+    let nothing = Found(HashMap::new());
+    let mut all: Vec<Disk> = found.iter().filter(|(s, _)| *s == "disk").map(|(_, disk)| {
+        let own = found.iter().find(|(s, f)| *s == "smart" && f.0.get("id") == disk.0.get("id")).map_or(&nothing, |(_, f)| f);
+        let rows = disk_health(disk, own);
+        Disk {
+            number: disk.number("id") as u32,
+            name: disk.text("name"),
+            bytes: disk.number("bytes"),
+            hard: disk.number("media") == 3,
+            emmc: [12, 13].contains(&disk.number("bus")),
+            usb: disk.number("bus") == 7,
+            health: rows.iter().find_map(|r| if let Row::Health { said, .. } = r { Some(said.clone()) } else { None }).unwrap_or_default(),
+            failing: rows.iter().any(|r| matches!(r, Row::Warning(_))),
+        }
+    }).collect();
+    all.sort_by_key(|d| d.number);
+    all
+}
+
+/// Puts what the batteries say now where they are among the others.
+pub fn put_batteries(all: &mut Vec<Block>, now: Vec<Block>) {
+    let place = all.iter().position(|b| b.glyph == Glyph::Battery).or_else(|| all.iter().position(|b| b.glyph == Glyph::Network)).unwrap_or(all.len());
+    all.retain(|b| b.glyph != Glyph::Battery);
+    all.splice(place..place, now);
+}
+
+pub fn read(here: &Here, work: &Path) -> Result<Vec<Block>, Trouble> {
     // Each is asked on its own, so one that hangs costs neither the others nor much time.
     let (tell, told) = mpsc::channel();
     for n in 0..=16 {
-        let tell = tell.clone();
-        thread::spawn(move || tell.send(if n < 16 { health::disk(n) } else { health::batteries() }));
+        let (tell, here) = (tell.clone(), here.clone());
+        thread::spawn(move || tell.send(if n < 16 { health::disk(n) } else { health::batteries(&here) }));
     }
     drop(tell);
     let out = shell::run_within(include_str!("specs.ps1"), work, Duration::from_secs(60)).map_err(|e| Trouble::io("PowerShell didn't start", &e))?;
@@ -194,7 +278,7 @@ fn whole_gb(bytes: u64) -> String {
     format!("{:.0} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-fn link_speed(bits: u64) -> String {
+pub fn link_speed(bits: u64) -> String {
     match bits {
         0 => String::new(),
         b if b >= 1_000_000_000 => format!("{} Gbit/s", (b as f64 / 1e8).round() / 10.0),
@@ -319,8 +403,28 @@ fn chemistry(code: &str) -> String {
     .to_owned()
 }
 
+/// Which drives BitLocker has locked.
+fn locked(drives: &[&Found]) -> String {
+    // One that someone else locked says it doesn't know, since only its key opens it.
+    let how = |d: &Found| match (d.number("on"), d.number("state")) {
+        (1, _) => "On",
+        (2, _) => "Locked",
+        (_, 0) => "Off",
+        (_, 2) => "Encrypting",
+        (_, 3) => "Decrypting",
+        // Encrypted, with the key lying beside it.
+        _ => "Paused",
+    };
+    let Some(first) = drives.first().map(|d| how(d)) else { return String::new() };
+    if drives.iter().all(|d| how(d) == first) {
+        return first.to_owned();
+    }
+    list(drives.iter().map(|d| format!("{} {}", d.text("letter"), how(d).to_lowercase())))
+}
+
 /// Always in this order, the same on every PC.
-fn blocks(raw: &str) -> Vec<Block> {
+/// What the script printed, one thing after the other.
+fn sections(raw: &str) -> Vec<(&str, Found<'_>)> {
     let mut found: Vec<(&str, Found)> = Vec::new();
     for line in raw.lines() {
         if let Some(section) = line.strip_prefix('#') {
@@ -329,6 +433,11 @@ fn blocks(raw: &str) -> Vec<Block> {
             last.0.insert(name, value.trim());
         }
     }
+    found
+}
+
+fn blocks(raw: &str) -> Vec<Block> {
+    let found = sections(raw);
     let all = |section: &str| found.iter().filter(|(s, _)| *s == section).map(|(_, f)| f).collect::<Vec<_>>();
     let nothing = Found(HashMap::new());
     let one = |section: &str| found.iter().find(|(s, _)| *s == section).map_or(&nothing, |(_, f)| f);
@@ -421,13 +530,13 @@ fn blocks(raw: &str) -> Vec<Block> {
         (rank, d.number("id"))
     });
     for disk in &disks {
-        let kind = match (disk.number("media"), disk.number("bus")) {
-            (_, 17) => "NVMe SSD",
-            (_, 7) => "USB drive",
-            (_, 12 | 13) => "eMMC",
-            (4, _) => "SSD",
-            (3, _) => "hard disk",
-            _ => "disk",
+        let (glyph, kind) = match (disk.number("media"), disk.number("bus")) {
+            (_, 17) => (Glyph::Ssd, "NVMe SSD"),
+            (_, 7) => (Glyph::Stick, "USB drive"),
+            (_, 12 | 13) => (Glyph::Ssd, "eMMC"),
+            (4, _) => (Glyph::Ssd, "SSD"),
+            (3, _) => (Glyph::HardDisk, "hard disk"),
+            _ => (Glyph::Storage, "disk"),
         };
         let own = smart.iter().find(|s| id(s) == id(disk)).copied().unwrap_or(&nothing);
         // What the disk says itself, or else what Windows knows.
@@ -449,7 +558,7 @@ fn blocks(raw: &str) -> Vec<Block> {
                 room(sum("free"), sum("bytes"))
             }
         };
-        add(if disk.number("bus") == 7 { Glyph::Stick } else { Glyph::Storage }, "Disk", format!("{} {kind}", label_size(disk.number("bytes"))), (brief, tight.is_some()), rows);
+        add(glyph, "Disk", format!("{} {kind}", label_size(disk.number("bytes"))), (brief, tight.is_some()), rows);
     }
     // Drives whose disk isn't known, such as ones spread over several.
     for d in drives.iter().filter(|d| !disks.iter().any(|k| d.0.get("disk") == Some(&id(k).as_str()))) {
@@ -501,6 +610,8 @@ fn blocks(raw: &str) -> Vec<Block> {
             Row::Fact("Started", w.date("started")),
             Row::Fact("Secure Boot", on(w.has("secure"), w.number("secure") == 1)),
             Row::Fact("TPM", if tpm.has("version") { tpm.0["version"].to_owned() } else { String::new() }),
+            Row::Fact("BitLocker", locked(&all("lock"))),
+            Row::Fact("Windows key", if one("key").has("key") { one("key").0["key"].to_owned() } else if one("key").has("asked") { "None in the BIOS".into() } else { String::new() }),
         ]);
         add(Glyph::Windows, "System", w.text("name").replace("Microsoft ", ""), (list([w.text("version"), if active { "activated".into() } else { String::new() }]), false), rows);
     }
@@ -533,10 +644,17 @@ fn blocks(raw: &str) -> Vec<Block> {
         let sized = b.number("relative") == 0;
         rows.push(Row::Fact("Capacity", if sized && new > 0 && now > 0 { format!("{}, {} when new", thousandths(now, "Wh"), thousandths(new, "Wh")) } else { String::new() }));
         rows.push(Row::Fact("Charge cycles", some(b.number("cycles"), "")));
-        let (plugged, rate) = (b.number("state") != 1, if sized { b.number("rate") } else { 0 });
-        let power = if plugged { "Plugged in" } else { "On battery" };
-        let flow = if b.number("charging") == 1 { "charging with" } else { "using" };
-        rows.push(Row::Fact("Power", list([power.to_owned(), if rate > 0 { format!("{flow} {}", thousandths(rate, "W")) } else { String::new() }])));
+        let small = |name: &str| b.number(name).min(u32::MAX.into()) as u32;
+        let is = |name: &str| b.number(name) == 1;
+        let cell = Cell { plugged: b.number("state") != 1, charging: is("charging"), draining: is("draining"), relative: !sized, full: small("full"), holds: if b.has("holds") { small("holds") } else { (b.number("charge") * b.number("full") / 100) as u32 }, rate: small("rate"), weak: is("weak"), ..Cell::default() };
+        let plugged = cell.plugged;
+        let power = power::now(std::slice::from_ref(&cell)).unwrap();
+        // What Windows' own list says about one that doesn't answer is only whether it's plugged in.
+        let (said, wrong) = if b.has("charge") && now == 0 { (if plugged { "Plugged in" } else { "On battery" }.to_owned(), false) } else { (power.text(), power.bad()) };
+        rows.push(Row::Fact("Power", said.clone()));
+        if !power.note().is_empty() && now > 0 {
+            rows.push(Row::Note(power.note()));
+        }
         rows.push(Row::Fact("Voltage", thousandths(b.number("millivolts"), "V")));
         let left = match b.number("minutes") {
             1..=5999 if !plugged => match (b.number("minutes") / 60, b.number("minutes") % 60) {
@@ -549,8 +667,8 @@ fn blocks(raw: &str) -> Vec<Block> {
         rows.push(Row::Fact("Maker", b.text("maker")));
         rows.push(Row::Fact("Type", chemistry(&b.text("chemistry"))));
         rows.push(Row::Fact("Made on", b.date("made")));
-        let brief = if left.is_empty() { power.to_owned() } else { left + " left" };
-        add(Glyph::Battery, "Battery", format!("{}% charged", b.number("charge").min(100)), (brief, false), rows);
+        let brief = if left.is_empty() { said } else { left + " left" };
+        add(Glyph::Battery, "Battery", format!("{}% charged", b.number("charge").min(100)), (brief, wrong), rows);
     }
 
     let mut adapters = all("network");
@@ -606,7 +724,7 @@ const SAMPLE: &str = "#ram\ntotal\t8421453824\nfree\t3521453824\n#tpm\nversion\t
 #drive\nletter\tD:\nname\tData\nbytes\t1000202043392\nfree\t612406419456\ndisk\t0\n\
 #drive\nletter\tE:\nname\tInstaller\nbytes\t30937186304\nfree\t20937186304\ndisk\t2\n\
 #windows\nname\tMicrosoft Windows 11 Home\nversion\t24H2\nbuild\t26100.2605\nbits\t64-bit\ninstalled\t2026-12-20\nstarted\t2026-12-22 21:23\nsecure\t1\n\
-#license\nstatus\t5\n\
+#license\nstatus\t5\n#key\nasked\t1\nkey\tEXAMP-LEKEY-12345-67890-ABCDE\n#lock\nletter\tC:\non\t1\nstate\t1\n#lock\nletter\tD:\non\t0\nstate\t0\n\
 #pc\nmaker\tHP\nmodel\tHP Pavilion Laptop 15-cs0xxx\nname\tDESKTOP-EXAMPLE\n#bios\nserial\t5CD0000XYZ\nversion\tF.34\ndate\t2023-10-02\n\
 #board\nmaker\tHP\nmodel\t8485\n\
 #battery\ncharge\t84\nstate\t2\nnew\t41040\nfull\t29140\ncycles\t412\nrate\t23400\ncharging\t1\nmillivolts\t12380\nmaker\tSMP\nchemistry\tLION\nmade\t2019-03-14\n\
@@ -641,8 +759,8 @@ mod tests {
         // The one with Windows first, though it has the higher number, and the flash drive last.
         let [ssd, hard, stick] = &b[2..5] else { panic!() };
         assert_eq!([ssd, hard, stick].map(|d| (d.glyph, d.name.as_str(), d.brief.as_str(), d.tight)), [
-            (Glyph::Storage, "256 GB NVMe SSD", "17.5 GB free of 237.9 GB", true),
-            (Glyph::Storage, "1 TB hard disk", "570.3 GB free of 931.5 GB", false),
+            (Glyph::Ssd, "256 GB NVMe SSD", "17.5 GB free of 237.9 GB", true),
+            (Glyph::HardDisk, "1 TB hard disk", "570.3 GB free of 931.5 GB", false),
             (Glyph::Stick, "31 GB USB drive", "19.5 GB free of 28.8 GB", false),
         ]);
         assert_eq!((worn(ssd), worn(hard), worn(stick)), (Some((Zone::Good, "Good, 89%")), Some((Zone::Caution, "Caution, 24 bad sectors")), None));
@@ -654,17 +772,28 @@ mod tests {
         assert_eq!(b.iter().filter(|b| b.title == "Graphics").nth(1).unwrap().rows[0], Row::Warning("Its driver isn't installed".into()));
         assert_eq!(find(&b, "Screen").brief, "1920 × 1080, 60 Hz");
         assert_eq!((find(&b, "System").brief.as_str(), &find(&b, "System").rows[0]), ("24H2", &Row::Warning("Not activated".into())));
+        assert_eq!((fact(find(&b, "System"), "BitLocker").unwrap(), fact(find(&b, "System"), "Windows key").unwrap()), ("C: on, D: off".into(), "EXAMP-LEKEY-12345-67890-ABCDE".into()));
         assert_eq!((find(&b, "PC").name.as_str(), find(&b, "PC").brief.as_str()), ("HP Pavilion Laptop 15-cs0xxx", "Serial number 5CD0000XYZ"));
         let battery = find(&b, "Battery");
-        assert_eq!((battery.name.as_str(), battery.brief.as_str(), worn(battery)), ("84% charged", "Plugged in", Some((Zone::Caution, "Caution, 71%"))));
+        assert_eq!((battery.name.as_str(), battery.brief.as_str(), worn(battery)), ("84% charged", "Charging with 23.4 W", Some((Zone::Caution, "Caution, 71%"))));
         let facts: Vec<String> = battery.rows.iter().filter_map(|r| if let Row::Fact(n, v) = r { Some(format!("{n}: {v}")) } else { None }).collect();
-        assert_eq!(facts, ["Capacity: 29.1 Wh, 41 Wh when new", "Charge cycles: 412", "Power: Plugged in, charging with 23.4 W", "Voltage: 12.4 V", "Maker: SMP", "Type: Lithium-ion", "Made on: 14-03-2019"]);
+        assert_eq!(facts, ["Capacity: 29.1 Wh, 41 Wh when new", "Charge cycles: 412", "Power: Charging with 23.4 W", "Voltage: 12.4 V", "Maker: SMP", "Type: Lithium-ion", "Made on: 14-03-2019"]);
         let network = find(&b, "Network");
         assert_eq!((network.name.as_str(), network.brief.as_str(), &network.rows[0]), ("Online", "Wi-Fi, 433 Mbit/s", &Row::Name("Intel Dual Band Wireless-AC 7265".into())));
         assert!(network.rows.contains(&Row::Fact("MAC address", "0A-1B-2C-3D-4E-5F".into())));
         let text = text(&b);
         assert!(text.starts_with("Processor: Intel Core i5-8250U\r\n  Cores: 4, 8 threads\r\n"), "{text}");
         assert!(text.contains("\r\n\r\nDisk: 256 GB NVMe SSD\r\n  Model: SAMSUNG MZVLW256HEHP\r\n  Health: Good, 89%\r\n") && text.contains("\r\n  C: Windows: 17.5 GB free of 237.9 GB\r\n"), "{text}");
+    }
+
+    #[test]
+    fn says_what_is_locked() {
+        let of = |more: &str| fact(find(&blocks(&format!("#windows\nname\tMicrosoft Windows 11 Home\n{more}")), "System"), "BitLocker");
+        let drive = |on: u32, state: u32| format!("#lock\nletter\tC:\non\t{on}\nstate\t{state}\n");
+        assert_eq!([(0, 0), (1, 1), (0, 1), (0, 2), (2, 5)].map(|(on, state)| of(&drive(on, state)).unwrap()), ["Off", "On", "Paused", "Encrypting", "Locked"]);
+        assert_eq!((of(""), of(&(drive(0, 0) + &drive(0, 0)))), (None, Some("Off".into())));
+        let key = |more: &str| fact(find(&blocks(&format!("#windows\nname\tX\n{more}")), "System"), "Windows key");
+        assert_eq!((key(""), key("#key\nasked\t1\n")), (None, Some("None in the BIOS".into())));
     }
 
     #[test]
@@ -723,22 +852,36 @@ mod tests {
     #[test]
     fn a_battery_says_what_it_knows() {
         let one = |raw: &str| find(&blocks(raw), "Battery").clone();
-        let away = one("#battery\ncharge\t50\nstate\t1\nnew\t50000\nfull\t24000\nrate\t8200\nminutes\t107\nchemistry\tLiP\n#cell\ncharge\t51\nstate\t1\n");
+        let away = one("#battery\ncharge\t50\nstate\t1\ndraining\t1\nnew\t50000\nfull\t24000\nrate\t8200\nminutes\t107\nchemistry\tLiP\n#cell\ncharge\t51\nstate\t1\n");
         assert_eq!((away.name.as_str(), away.brief.as_str(), worn(&away)), ("50% charged", "1 h 47 min left", Some((Zone::Bad, "Bad, 48%"))));
         assert_eq!((fact(&away, "Power").unwrap(), fact(&away, "Time left").unwrap(), fact(&away, "Type").unwrap()), ("On battery, using 8.2 W".into(), "1 h 47 min".into(), "Lithium polymer".into()));
         // One that only counts in shares of itself, and one Windows knows little about.
         let shares = one("#battery\ncharge\t40\nstate\t2\ncharging\t1\nrelative\t1\nnew\t100\nfull\t90\nrate\t12\n");
-        assert_eq!((worn(&shares), fact(&shares, "Capacity"), fact(&shares, "Power").unwrap()), (Some((Zone::Good, "Good, 90%")), None, "Plugged in".into()));
+        assert_eq!((worn(&shares), fact(&shares, "Capacity"), fact(&shares, "Power").unwrap()), (Some((Zone::Good, "Good, 90%")), None, "Charging".into()));
         let plain = one("#cell\ncharge\t51\nstate\t1\nminutes\t71582788\n");
         assert_eq!((plain.brief.as_str(), &plain.rows[..]), ("On battery", &[Row::Note("Doesn't report its health"), Row::Fact("Power", "On battery".into())][..]));
+        let stuck = one("#battery\ncharge\t40\nstate\t2\nnew\t41000\nfull\t40000\nholds\t16000\n");
+        assert_eq!((stuck.brief.as_str(), stuck.tight, away.tight), ("Plugged in, not charging", true, false));
+        let limited = one("#battery\ncharge\t80\nstate\t2\nnew\t41000\nfull\t40000\nholds\t32000\n");
+        assert!(!limited.tight && limited.rows.iter().any(|r| matches!(r, Row::Note(n) if n.contains("maker"))));
+        // The newest answer goes where the last one was.
+        let mut all = sample();
+        put_batteries(&mut all, vec![stuck.clone(), limited]);
+        let titles: Vec<&str> = all.iter().map(|b| b.title).collect();
+        assert_eq!(titles[titles.len() - 4..], ["PC", "Battery", "Battery", "Network"]);
+        put_batteries(&mut all, Vec::new());
+        put_batteries(&mut all, vec![stuck]);
+        assert_eq!(all[all.len() - 2].title, "Battery");
         assert_eq!(["LION", "Li-I", "LiP", "NiMH", "Zn"].map(chemistry), ["Lithium-ion", "Lithium-ion", "Lithium polymer", "Nickel metal hydride", "Zn"]);
     }
 
     #[test]
     fn disks_have_a_card_each() {
         let b = blocks("#disk\nid\t1\nname\tKingston DataTraveler\nbytes\t31000000000\nbus\t7\nhealth\t0\n#disk\nid\t0\nname\tBig\nbytes\t2000398934016\nmedia\t3\nbus\t11\nhealth\t0\n#disk\nid\t3\nname\tFast\nbytes\t500107862016\nmedia\t4\nbus\t17\nhealth\t0\n#disk\nid\t2\nname\tCT240\nbytes\t240057409536\nmedia\t4\nbus\t11\nhealth\t0\n#drive\nletter\tC:\nbytes\t99000000000\nfree\t20000000000\ndisk\t2\n#drive\nletter\tD:\nbytes\t139000000000\nfree\t1000000000\ndisk\t2\n#drive\nletter\tX:\nname\tPool\nbytes\t100000000000\nfree\t50000000000\n");
-        let names: Vec<(&str, &str)> = b.iter().filter(|b| [Glyph::Storage, Glyph::Stick].contains(&b.glyph)).map(|b| (b.title, b.name.as_str())).collect();
-        assert_eq!(names, [("Disk", "240 GB SSD"), ("Disk", "500 GB NVMe SSD"), ("Disk", "2 TB hard disk"), ("Disk", "31 GB USB drive"), ("Drive", "X: Pool")]);
+        let names: Vec<(Glyph, &str, &str)> = b.iter().filter(|b| ["Disk", "Drive"].contains(&b.title)).map(|b| (b.glyph, b.title, b.name.as_str())).collect();
+        use Glyph::*;
+        assert_eq!(names, [(Ssd, "Disk", "240 GB SSD"), (Ssd, "Disk", "500 GB NVMe SSD"), (HardDisk, "Disk", "2 TB hard disk"), (Stick, "Disk", "31 GB USB drive"), (Storage, "Drive", "X: Pool")]);
+        assert_eq!(find(&blocks("#disk\nid\t0\nbytes\t2000398934016\nmedia\t0\nbus\t8\n"), "Disk").glyph, Storage, "behind some controllers nobody knows");
         let first = find(&b, "Disk");
         assert_eq!((first.brief.as_str(), first.tight), ("D: 954 MB free of 129.5 GB", true), "the full one matters more than the sum");
         assert_eq!(first.rows.iter().filter(|r| matches!(r, Row::Bar { .. })).count(), 2);
@@ -757,7 +900,7 @@ mod tests {
 
     #[test]
     fn reads_this_pc() {
-        let blocks = read(&std::env::temp_dir().join("pm installer specs-test")).unwrap();
+        let blocks = read(&Here(None), &std::env::temp_dir().join("pm installer specs-test")).unwrap();
         println!("{}", text(&blocks));
         for title in ["Processor", "Memory", "Disk", "System"] {
             assert!(!find(&blocks, title).name.is_empty(), "{title}");

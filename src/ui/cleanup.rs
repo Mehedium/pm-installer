@@ -306,7 +306,7 @@ impl App {
                 grid(ui, area, 1, 60.0, opened, |ui, _, rect| {
                     let rect = Rect::from_min_size(rect.min, vec2(wide, 60.0));
                     kit::tile(ui, rect, 0.0);
-                    kit::part_icon(ui, pos2(rect.left() + PAD + 16.0, rect.center().y), if self.pc.disk == Disk::Hdd { Glyph::Storage } else { Glyph::Memory });
+                    kit::part_icon(ui, pos2(rect.left() + PAD + 16.0, rect.center().y), if self.pc.disk == Disk::Hdd { Glyph::HardDisk } else { Glyph::Memory });
                     two_lines(ui, rect, rect.left() + 62.0, rect.right() - PAD, what, &why, DIM);
                 });
             }

@@ -9,8 +9,9 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 | 3 | Shop and PC setup | Done on 26-12-2026, not released yet |
 | 4 | Commands and license copying | Done on 26-12-2026, not released yet |
 | 5 | PC specs and battery | Done on 26-12-2026, not released yet |
-| 6 | Drivers | Done on 26-12-2026, not released yet |
+| 6 | Drivers | Done on 26-12-2026. Saving and putting back was taken out again in phase 8 |
 | 7 | Bloat remover and speed | Done on 26-12-2026, not released yet |
+| 8 | What the user changed after trying it, and Troubleshooting | Done on 26-12-2026, not released yet |
 
 ## Rules for every chat
 
@@ -64,7 +65,7 @@ Until this is on both sides, in a release: edit apps only on the main PC, and do
 What later phases need to know:
 
 - `src/sync.rs` compares and copies, `src/ui/sync.rs` is the card and the page. It reads `apps.toml` as plain TOML, so most new data needs nothing from it:
-  - **A list whose entries have an `id`** (`[[driver]]`) is compared entry by entry. If an entry has `files` with `path`, `size` and `sha256`, those lie in a folder named after the list with an s, then the id: `drivers\<id>`. This suits the drivers of phase 6: the hashes are stored, so a large library isn't read again to compare it.
+  - **A list whose entries have an `id`** (`[[wallpaper]]`) is compared entry by entry. If an entry has `files` with `path`, `size` and `sha256`, those lie in a folder named after the list with an s, then the id: `wallpapers\<id>`. The hashes are stored, so nothing large is read again to compare it.
   - **Any other table or list** is compared as one thing, together with all files in the folder of the same name. Their files are read each time, so keep it small. Nothing uses this yet.
   - **A setting** in `[settings]` counts by itself.
   - Anything outside of that, such as another file beside `apps.toml`, isn't synced.
@@ -80,7 +81,7 @@ What later phases need to know:
 
 1. **Lock.** Shop details, the desktop websites and the wallpapers are behind a password. It's kept in `apps.toml` on the user's drive, not in the program, since others use the program too. Empty means no lock. The user types it in once. Entering it unlocks until the app closes. It's a light lock on purpose: plain text is fine.
 2. **Desktop websites.** A list on the shop details page, each with a name and address. Every PC gets an icon on the desktop that opens the site in the default browser. The site's own icon is fetched when it's added and kept on the drive, so it works offline later. Without one it gets a plain icon.
-3. **Windows setup during a run**, each with a switch:
+3. **Windows setup during a run.** Each had a switch. Since phase 8 both always happen:
    - the time zone is set to Dhaka (`Bangladesh Standard Time`), and the clock is synced if the PC is online. One shop PC was exactly 14 hours behind, which fits Windows' US Pacific zone. A wrong BIOS clock can only be put right online, so the log says what the clock shows.
    - This PC and Recycle Bin are shown on the desktop. If the PC belongs to another account than the administrator's, this is left alone, as with pins.
 4. **Wallpapers.** A set of pairs, each with one picture for the desktop and one for the lock screen. Every PC gets one pair, picked at random. One pair is enough. The switch starts off. The pictures come from the user.
@@ -97,7 +98,7 @@ What later phases need to know:
 - The clock can be put right with `setup::clock`. The command "sync the clock" of phase 4 can use it instead of a script.
 - A page or switch behind the password goes through `App::enter` with its own `Behind`.
 - Websites and wallpapers are lists with an `id`, so sync takes them along like apps.
-- The time zone and the desktop icons are on for everyone who uses the public program. The README says how to turn off the time zone outside Bangladesh.
+- The time zone and the desktop icons are on for everyone who uses the public program, and since phase 8 there's no switch. The README says so.
 - The lock screen is set the way Settings does it, never through the policy that locks it. Only a shop PC can show whether Windows accepts that on Home, on Pro and when it isn't activated. If it doesn't, ask the user whether to keep the lock screen picture at all.
 - Only a shop PC can show the rest too: the time zone and a clock that's far off, both icons without a restart, a website in the default browser, the desktop picture after a restart, and that Remove from this PC brings everything back.
 
@@ -132,11 +133,11 @@ What later phases need to know:
 - `shell::command` runs a script with PowerShell or cmd and tells what it prints on the way. `shell::Ready` is the PowerShell that's kept ready; `App::keep_ready` starts and ends it. A page of phase 6 or 7 that needs PowerShell at once can use the same.
 - `Program::start_with` in `src/win.rs` gives a program only its own output and no keyboard, so a script with `pause` doesn't hang. `Program::opened` says whether it has a window of its own.
 - Exit code 3010 from a command means that the PC has to restart. The run then says so at the end, as after an installer.
-- Ready-made commands are in `starter/commands.toml`, only inside the app and never fetched, since they run with administrator rights. The user asked for all of them on the list from the start, and for more troubleshooting ones than planned: 27 now. `starter::stock` puts them there once, and `ready_made` in the settings says that it did. One that's added to the file later only shows up behind Add command. In a demo `demo::harmless` replaces their scripts. A new one needs a pretend script there too, or it does nothing in the demo.
+- Ready-made commands are in `starter/commands.toml`, only inside the app and never fetched, since they run with administrator rights. The user asked for all of them on the list from the start, and for more troubleshooting ones than planned. Since phase 8 only two are left there, and the scripts of the others are in `starter/diagnostics.toml`. `starter::stock` puts them there once, and `ready_made` in the settings says that it did. One that's added to the file later only shows up behind Add command. In a demo `demo::harmless` replaces their scripts. A new one needs a pretend script there too, or it does nothing in the demo.
 - `eta` ignores commands that never ran before and those with their own window, so a run shows no time left while one of them is at work.
 - `src/ui/license.rs` has the blocks and the bar. `App::is_bar` turns the window into the bar, and `Host::reshape` in `src/main.rs` does it. Anything that opens a dialog brings the full window back by itself.
 - Two items in one row of the edit page of an app depend on what's before them (`before` in `edit_app_page`), so that a switch never moves away under the mouse. Keep that when adding something there.
-- Only a shop PC can show: how long the user's slow command takes until its window opens now, what each of the ready-made repairs does (on the dev PC they only ran against stand-ins for Windows' tools), the BIOS key and BitLocker on a laptop that has them, restarting into the BIOS, and the bar above a real installer.
+- Only a shop PC can show: how long the user's slow command takes until its window opens now, what each of the ready-made repairs does (on the dev PC they only ran against stand-ins for Windows' tools), the BIOS key and BitLocker on a laptop that has them, and the bar above a real installer.
 
 ## Phase 5: PC specs and battery
 
@@ -163,36 +164,14 @@ What later phases need to know:
 
 ## Phase 6: Drivers
 
-1. **A drivers page** lists devices without a working driver, by name.
-2. **Save drivers** from the old Windows before a wipe, to a folder for that laptop's model on the drive, and **put them back** after (`pnputil /export-driver` and `/add-driver`). Works offline. Over time this becomes a library by model.
-3. **Get the rest online** through Windows Update.
-4. When neither Wi-Fi nor Ethernet works, the page says how to get online by USB from an Android phone.
-5. **A small pack with only network drivers** as a backup. Its size and licence have to be checked before anything is built.
-6. Say plainly when a device has no driver to find or may be broken.
+A page listed devices without a working driver, saved drivers before a wipe, put them back after, and asked Windows Update for the rest. The user tried it and won't use the saving part, so phase 8 took it out completely, with the library, the zips and the reader for `.inf` files. It was never released. Don't bring it back.
 
-Asked by the user while it was built: it has to work with any mix of parts, laptop or desktop, or it may be scrapped. So it goes by numbers only and knows no models.
+What stayed is now the part "Drivers" under Troubleshooting:
 
-What was checked on the dev PC, only by reading:
-
-- What `src/inf.rs` reads from the drivers that came with Windows was compared with Windows' own index of them: all 5,561 numbers were found, and none too many.
-- All 183 devices with a driver matched the driver Windows uses for them.
-- Everything worth keeping of this PC, 39 drivers with 2.5 GB, was packed into 789 MB in 28 s on its own disk and read back. A weak laptop and a flash drive need minutes. The graphics driver is most of it.
-
-Point 5, the pack with only network drivers, isn't in the app:
-
-- Intel's Wi-Fi drivers for administrators are 62 MB, but their licence doesn't allow handing them out with a public program.
-- Realtek's network drivers are 3 to 12 MB each and come without any licence text.
-- Instead, drivers someone downloaded can be added under Saved, and the network drivers of every saved PC serve all others.
-
-What later phases need to know:
-
-- `src/devices.rs` lists devices and says what's wrong with each. `src/inf.rs` reads which devices a driver is for. `src/drivers.rs` saves, puts back and asks Windows Update. The page is `src/ui/drivers.rs`.
+- `src/devices.rs` lists devices and says what's wrong with each. `src/drivers.rs` asks Windows Update. The page is `src/ui/drivers.rs`.
 - A development build refuses to install any driver on a real PC. Tests and the demo use a folder that stands in for one, `Pretend`.
-- Drivers are copied from Windows' store directly instead of with `pnputil /export-driver`, because that way each file is only read once. They're put back with `pnputil /add-driver /install`.
-- `[[driver]]` is a list with an `id` and `files`, so sync takes it along. The file check leaves it out: a damaged zip is noticed when the page opens or while it's unpacked.
-- The Commands page has two entries of its own now, `BUILT_IN` in `src/ui/pages.rs`. A third needs one more line there.
-- `devices::list` is quick enough to ask on a page. For phase 7: drivers must never be on the list of what to remove.
-- Only a shop PC can show: the whole way from Save drivers through a wipe to Put back, best on two laptops of different makes and one desktop; a Wi-Fi driver from one model on another; that Windows asks nothing in between; Find online after a wipe; USB tethering on a fresh Windows; a restart in between; and how long saving takes on a weak laptop.
+- Drivers must never be on the list of what Clean up removes.
+- Only a shop PC can show: Find online after a wipe, and USB tethering on a fresh Windows.
 
 ## Phase 7: Bloat remover and speed
 
@@ -203,13 +182,38 @@ What later phases need to know:
 
 What to know:
 
-- `src/bloat.rs` has the list of what can be removed, `KNOWN` for packages and `SECURITY` for makers of antivirus programs. `src/speed.rs` has the switches. The page is `src/ui/cleanup.rs`, the third entry in `BUILT_IN`.
+- `src/bloat.rs` has the list of what can be removed, `KNOWN` for packages and `SECURITY` for makers of antivirus programs. `src/speed.rs` has the switches. The page is `src/ui/cleanup.rs`, the second entry in `BUILT_IN`.
 - Anything that isn't on `KNOWN` never shows up. A test holds the packages that have to stay. HP Support Assistant and Dell SupportAssist were left out because they also bring drivers.
 - What a switch changes goes through `Places::note_down` first, so Remove from this PC covers it. A note with nothing left in it is deleted.
 - Cancel puts a file in the work folder that the script looks for between two apps. The script is never ended in the middle of one.
 - A development build only starts uninstallers from the folder of the pretend PC, and only changes that PC's part of the registry.
 - `cargo test --features dev -- --ignored --nocapture what_this_pc` prints what a real PC would be offered. It only reads.
 - Only a shop PC can show: that the apps really go on Windows 10 and 11 and stay away for a new account; the uninstallers of McAfee and Norton; that the taskbar and open windows take on fewer effects without signing out; that a startup app that was turned off stays off after a restart and shows the same in Task Manager; the smaller hibernation file on a desktop; and all of it with an ordinary account signed in.
+
+## Phase 8: After trying it
+
+The user tried the demo of all seven phases on 26-12-2026 and went through this list point by point.
+
+1. **Small changes.** A hard disk and an SSD have different icons. Four ready-made commands are gone: printer queue, search index, clock, restart into the BIOS. Startup apps is only under Clean up now, and BitLocker and the Windows key are in PC specs.
+2. **Time zone, clock, This PC and Recycle Bin** always happen in a run, without a switch.
+3. **Shop details and wallpapers** share one card and one page, with one Save. The password is asked once.
+4. **No driver backups**, see phase 6.
+5. **Four tabs:** Apps, Commands, Troubleshooting, Maintenance.
+6. **Troubleshooting:** 23 parts, each with a test and a fix. The other ready-made commands became steps and tests there.
+7. **Charging:** live in PC specs, a full test under Troubleshooting, and a question before an install on a low battery.
+
+What to know:
+
+- `src/check/mod.rs` has the parts and the tests that run by themselves, `src/check/fix.rs` the steps, `starter/diagnostics.toml` their scripts. `sound.rs`, `camera.rs`, `pad.rs`, `plug.rs`, `radio.rs` and `strain.rs` ask Windows for one thing each. `src/check/pretend.rs` stands in for all of it in tests and the demo.
+- `src/ui/parts.rs` is the list, the page of a part and the chain of a fix. `src/ui/hands.rs` has the tests that need someone.
+- `Here(None)` is this PC, `Here(Some(folder))` a pretend one. In a development build `Step::run` never reaches the real step, whichever it is.
+- Windows' libraries for a test are opened through `win::Library` when it starts. Don't link one that an N edition or an old Windows 10 may not have.
+- Troubleshooting made the release exe 0.2 MB larger, 11.8 MB in all, and the launch no slower: 47 ms, with the same libraries as before. Keep it that way.
+- `Did::idle` is a step that had nothing to change. It goes on to the next one without asking.
+- `starter::retire` takes unchanged old ready-made commands off existing lists.
+- What a charger is judged by was chosen here, not by the user: below 80% only, a quarter of the battery's size per hour is normal, under a tenth very slow (`src/power.rs`). So is the 30% for the question before an install.
+- The processor's temperature and the fan are out for good: both need a driver in Windows' kernel.
+- Only a real laptop can show: every fix that changes something, since here they only ran against stand-ins; Wi-Fi with Location off on Windows 11 24H2; Bluetooth; a touchpad with and without finger positions; a camera, also on an N edition; a real battery, its watts and a loose plug; brightness; a touch screen; which controller an internal USB drive is on; and a disk that's failing.
 
 ## To talk about with the user after the last phase
 
@@ -220,8 +224,7 @@ What to know:
 Phase 4:
 
 - Commands: run "Opens its own window". Its row stops counting when the window opens, however long that stays open.
-- Commands: run "Repair Windows files" and watch what it prints. In the demo all ready-made ones are pretend.
-- Delete a ready-made command, then press Add command: it's offered again.
+- Delete What fills the disk, then press Add command: it's offered again.
 - Add command with nothing deleted: write one for cmd.
 - Apps, AnyDesk, Edit: "Copy in blocks" beside the license number.
 - Install AnyDesk and press Copy next on its row. The window turns into the bar: copy the next block, click one that was copied, drag the bar elsewhere, then Full window.
@@ -233,19 +236,20 @@ Phase 5:
 - Plug in a flash drive and press Read again: its card is last among the disks, lighter and with a blue icon.
 - Press Copy in the simple view and paste it somewhere: all details are there.
 
-Phase 6:
-
-- Commands, Drivers: a pretend laptop after a wipe, offline, with eight devices that don't work.
-- Press Details on a few of them.
-- Put back: four drivers come back one by one, and Wi-Fi works again. It offers a restart, which is pretend.
-- Find online: one driver is found, one fails, and the last device has none to find.
-- Saved: delete one, then Add drivers with "Realtek LAN drivers.zip" from the pretend downloads.
-- Sync with the pretend flash drive: the drivers of an HP come along.
-
 Phase 7:
 
 - Commands, Clean up: nothing is ticked. Tick a few apps and People, then Remove. People can't be removed and says why.
 - Press Cancel while it removes several: the one it's at is finished first.
-- Tick McAfee LiveSafe and Remove. A dummy uninstaller opens. Cancel in it leaves the program there, and after about 10 seconds the app says so. OK removes it.
 - Speed: use every switch, turn some back, leave the page and open it again.
 - Leave some switched, then Maintenance, Shop details, Remove from this PC. All switches are back as they were.
+
+Phase 8. The demo is a pretend laptop with faults:
+
+- Troubleshooting, Test everything: go through the parts, or skip them. Then Copy report, and paste it somewhere.
+- Internet, Fix: it stops at the proxy, the step that helps. Bluetooth, Fix: it's turned on.
+- Windows Update, Fix: it asks before the reset.
+- Drivers, Find online: one driver is found, one fails, and one has none to find.
+- Keyboard: press a few keys, then hold Escape. Mouse: click each button. Screen: Colours goes over the whole screen, a click takes the next one, Escape ends it.
+- Sound and Microphone use this PC's own speakers and microphone.
+- Commands, PC specs: the battery charges slowly, and its numbers move while the page is open.
+- Maintenance, Shop details: Details and Wallpapers, with one Save.

@@ -1,7 +1,11 @@
 //! What disks and batteries say about their own health. It only asks, and needs no rights for that.
 //! Each answer is a section like those of `specs.ps1`.
 
-use crate::win::{self, Cell, Smart};
+use crate::{
+    drivers::Here,
+    power::{self, Cell},
+    win::{self, Smart},
+};
 use std::{collections::HashMap, fmt::Write};
 
 /// What the disk with this number counts. Empty if it doesn't tell.
@@ -17,8 +21,8 @@ pub fn disk(number: u32) -> String {
     out
 }
 
-pub fn batteries() -> String {
-    win::batteries().iter().map(battery).collect()
+pub fn batteries(here: &Here) -> String {
+    power::cells(here).iter().map(battery).collect()
 }
 
 type Facts = Vec<(&'static str, u64)>;
@@ -78,40 +82,24 @@ fn life(model: &str, all: &HashMap<u8, (u8, u64)>) -> Option<u64> {
 
 /// One battery, in the words Windows uses for them.
 fn battery(cell: &Cell) -> String {
-    use windows_sys::Win32::System::Power::*;
-    let (about, now) = (&cell.about, &cell.now);
-    let known = |n: u32| if n == u32::MAX { 0 } else { n };
-    let (full, holds) = (known(about.FullChargedCapacity), known(now.Capacity));
-    let is = |flag: u32| (now.PowerState & flag != 0) as u32;
     let mut out = String::from("#battery\n");
     let mut say = |name: &str, value: String| {
         if !value.is_empty() && value != "0" {
             let _ = writeln!(out, "{name}\t{}", value.replace(char::is_control, " "));
         }
     };
-    if full > 0 {
-        say("charge", (u64::from(holds) * 100 / u64::from(full)).min(100).to_string());
+    if cell.full > 0 {
+        say("charge", (u64::from(cell.holds) * 100 / u64::from(cell.full)).min(100).to_string());
     }
-    say("state", if is(BATTERY_POWER_ON_LINE) == 1 { "2" } else { "1" }.into());
-    say("charging", is(BATTERY_CHARGING).to_string());
-    say("relative", ((about.Capabilities & BATTERY_CAPACITY_RELATIVE != 0) as u32).to_string());
-    say("new", known(about.DesignedCapacity).to_string());
-    say("full", full.to_string());
-    say("cycles", known(about.CycleCount).to_string());
-    if now.Rate as u32 != BATTERY_UNKNOWN_RATE {
-        say("rate", now.Rate.unsigned_abs().to_string());
+    say("state", if cell.plugged { "2" } else { "1" }.into());
+    for (name, is) in [("charging", cell.charging), ("draining", cell.draining), ("relative", cell.relative), ("weak", cell.weak)] {
+        say(name, (is as u32).to_string());
     }
-    say("millivolts", known(now.Voltage).to_string());
-    say("minutes", (known(cell.seconds) / 60).to_string());
-    say("maker", cell.maker.trim().to_owned());
-    say("chemistry", about.Chemistry.iter().take_while(|b| b.is_ascii_graphic()).map(|b| *b as char).collect());
-    // One that was never filled in says 1980 or less.
-    if let Some(made) = &cell.made
-        && (2000..2100).contains(&made.Year)
-        && (1..=12).contains(&made.Month)
-        && (1..=31).contains(&made.Day)
-    {
-        say("made", format!("{}-{:02}-{:02}", made.Year, made.Month, made.Day));
+    for (name, n) in [("new", cell.new), ("full", cell.full), ("holds", cell.holds), ("cycles", cell.cycles), ("rate", cell.rate), ("millivolts", cell.millivolts), ("minutes", cell.minutes)] {
+        say(name, n.to_string());
+    }
+    for (name, text) in [("maker", &cell.maker), ("chemistry", &cell.chemistry), ("made", &cell.made)] {
+        say(name, text.clone());
     }
     out
 }
@@ -176,25 +164,25 @@ mod tests {
 
     #[test]
     fn puts_a_battery_in_words() {
-        let mut cell = Cell {
+        let mut cell = win::Cell {
             about: BATTERY_INFORMATION { Capabilities: BATTERY_SYSTEM_BATTERY, Chemistry: *b"LiP\0", DesignedCapacity: 41_040, FullChargedCapacity: 29_140, CycleCount: 412, ..Default::default() },
             now: BATTERY_STATUS { PowerState: BATTERY_DISCHARGING, Capacity: 14_570, Voltage: 11_400, Rate: -8_200 },
             seconds: 6_420,
             maker: "SMP".into(),
             made: Some(BATTERY_MANUFACTURE_DATE { Day: 14, Month: 3, Year: 2019 }),
         };
-        assert_eq!(battery(&cell), "#battery\ncharge\t50\nstate\t1\nnew\t41040\nfull\t29140\ncycles\t412\nrate\t8200\nmillivolts\t11400\nminutes\t107\nmaker\tSMP\nchemistry\tLiP\nmade\t2019-03-14\n");
+        assert_eq!(battery(&Cell::from(&cell)), "#battery\ncharge\t50\nstate\t1\ndraining\t1\nnew\t41040\nfull\t29140\nholds\t14570\ncycles\t412\nrate\t8200\nmillivolts\t11400\nminutes\t107\nmaker\tSMP\nchemistry\tLiP\nmade\t2019-03-14\n");
         // One that says next to nothing.
         cell.about = BATTERY_INFORMATION { Capabilities: BATTERY_CAPACITY_RELATIVE, DesignedCapacity: u32::MAX, FullChargedCapacity: 100, ..Default::default() };
         cell.now = BATTERY_STATUS { PowerState: BATTERY_POWER_ON_LINE | BATTERY_CHARGING, Capacity: 40, Voltage: u32::MAX, Rate: BATTERY_UNKNOWN_RATE as i32 };
         (cell.seconds, cell.maker, cell.made) = (u32::MAX, String::new(), Some(BATTERY_MANUFACTURE_DATE { Day: 0, Month: 0, Year: 1980 }));
-        assert_eq!(battery(&cell), "#battery\ncharge\t40\nstate\t2\ncharging\t1\nrelative\t1\nfull\t100\n");
+        assert_eq!(battery(&Cell::from(&cell)), "#battery\ncharge\t40\nstate\t2\ncharging\t1\nrelative\t1\nfull\t100\nholds\t40\n");
     }
 
     #[test]
     fn asks_the_disks_of_this_pc() {
         let all: Vec<String> = (0..16).map(disk).collect();
-        println!("{}{}", all.concat(), batteries());
+        println!("{}{}", all.concat(), batteries(&Here(None)));
         assert!(all.iter().filter(|d| !d.is_empty()).all(|d| d.starts_with("#smart\nid\t")));
         assert!(disk(900).is_empty());
     }

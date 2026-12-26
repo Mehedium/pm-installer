@@ -6,7 +6,7 @@ use crate::{
     eta, files,
     installer::{self, Kind, Verdict},
     pc::Pc,
-    portable, setup,
+    portable,
     shell::{self, News as Shown},
     shop::Places,
     startmenu,
@@ -179,8 +179,6 @@ pub struct Setup {
     pub copy_speed: f32,
     pub places: Places,
     pub extras: Extras,
-    /// The clock's command sets the time zone too.
-    pub dhaka: bool,
     /// A PowerShell that's waiting already, for the first command that can use it.
     pub ready: Arc<Mutex<Option<shell::Ready>>>,
 }
@@ -812,16 +810,6 @@ impl Shared {
         }
         let stop = self.run.lock().unwrap().items[index].stop.clone();
         let Some(started) = self.begin(index) else { return };
-        if command.runs == Runs::Clock {
-            return match setup::sync(&self.setup.places, self.setup.dhaka) {
-                Ok(said) => {
-                    self.run.lock().unwrap().items[index].output = said;
-                    self.learn(index, |f| f.ran = started.elapsed());
-                    self.set(index, State::Done { took: started.elapsed(), sure: true, restart: false });
-                }
-                Err(trouble) => self.fail(index, trouble),
-            };
-        }
         let cmd = command.runs == Runs::Cmd;
         let ready = if cmd { None } else { self.setup.ready.lock().unwrap().take() };
         let ahead = ready.is_some();
@@ -1145,7 +1133,7 @@ pub mod tests {
             order: vec!["carried".into(), "zipped".into()],
             ..Extras::default()
         };
-        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, places, extras, dhaka: true, ready: Arc::default() }
+        Setup { pc: crate::pc::tests::pc("AMD Ryzen 5", 12, 3600, 16.0, crate::pc::Disk::Ssd), copy_speed: 0.0, places, extras, ready: Arc::default() }
     }
 
     pub fn pretend_pc(root: &Path, key: &str) -> Places {

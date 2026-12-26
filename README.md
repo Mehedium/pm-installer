@@ -4,7 +4,7 @@
 
 Tick the apps, press Install, and it sets up a Windows PC from a flash drive. No installers are included: it downloads the ones you pick from their makers, or takes your own.
 
-Windows 10 and 11, 64-bit. One exe, about 9 MB, and nothing to install first.
+Windows 10 and 11, 64-bit. One exe, about 12 MB, and nothing to install first.
 
 | | |
 |---|---|
@@ -21,7 +21,7 @@ Windows asks for administrator rights each time, because installers need them. T
 
 ## What it does
 
-- **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details, the time zone, desktop icons, a wallpaper and taskbar pins.
+- **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details, the time zone, desktop icons, a wallpaper and taskbar pins. It only asks first if the PC runs on a battery that's nearly empty.
 - **Ready-made apps.** Tick them in a list and they're downloaded with the link and the silent switches filled in.
 - **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
 - **License numbers.** An app can have one. It's on its row during an install, with a button that copies it, whole or block by block.
@@ -33,11 +33,12 @@ Windows asks for administrator rights each time, because installers need them. T
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
 - **Proof that it worked.** An app counts as installed when Windows lists it, not only when its installer says so.
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
-- **Commands** for PowerShell or cmd can be saved and run after the apps. 27 ready-made ones repair Windows, check the PC and more. What they print is shown while they run.
+- **Commands** for PowerShell or cmd can be saved and run after the apps. What they print is shown while they run.
 - **PC specs** on one page, in the same order on every PC: processor, memory, disks, graphics, screen, Windows, serial number, battery and network. Simple shows what matters, Detailed shows everything. Problems such as a missing driver stand out. Copy puts all the details on the clipboard as text.
-- **Drivers.** Save a PC's drivers before you wipe it and put them back after, without internet. The rest comes from Windows Update.
+- **Troubleshooting.** 23 parts of a PC, from the keyboard to the internet, each with a test and a fix. The report can be copied and is saved on the drive.
 - **Clean up.** Tick preinstalled apps and trial antivirus programs to remove them, and make a weak PC faster with a few switches that can all be turned back.
 - **Disk and battery health** as a bar with three zones: bad, caution and good. It comes from the wear of an SSD, the bad sectors of a hard disk, and what a battery still holds.
+- **Charging.** PC specs shows live whether the battery really charges, with how many watts, and whether that's slow.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run. To change one yourself, press Open folder on the app's edit page, then Save.
 - **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back.
 - **Logs** of every run can be read under Maintenance. Ones older than the number of days you type can be deleted there.
@@ -78,7 +79,7 @@ Keep one copy of the folder on your own PC, where adding and changing apps is qu
 
 Before anything happens it shows what goes where, what will be deleted and how large it is. Then:
 
-- **Apps, commands, bookmarks, shop details, wallpapers, saved drivers and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
+- **Apps, commands, bookmarks, shop details, wallpapers and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
 - **Logs and install data** end up on both. A log you deleted on one side goes on the other as well.
 - **PM Installer itself** goes to the drive if your PC has a newer version. If the drive has the newer one, your PC takes that first.
 
@@ -106,31 +107,26 @@ The number is kept as plain text in `apps.toml` and its backup on the drive, so 
 
 ## Commands
 
-These are on the list from the start. Nothing runs until you press Run, or tick it and press Install.
+PC specs, Clean up, What fills the disk and Free up space are on the list from the start, and your own commands come after them. Nothing runs until you press Run, or tick it and press Install. Free up space deletes temporary files older than a day.
 
-- **Repair:** Windows files, the disk, Windows Update, the network, the firewall, the printer queue, the sound, the taskbar, the search index, and a quick virus scan
-- **Check:** the internet, BitLocker, the Windows key in the BIOS, blue screens, sudden shutdowns, disk errors, app crashes, updates, startup apps, the busiest programs, what fills the disk
-- **Do:** free up space, sync the clock, turn off fast startup, test the memory, open the startup options, restart into the BIOS
+Add command takes any script for PowerShell or cmd. Choose cmd for one that doesn't need PowerShell, since it starts sooner. Commands can't ask for anything in the app, so one with questions has to open its own window. Its time only counts until then. Everything runs with administrator rights.
 
-Edit or delete them as you like. Deleted ones don't come back by themselves, but Add command still offers them. Resetting the network also clears addresses that were set by hand, and Free up space deletes temporary files older than a day. Everything runs with administrator rights.
+What a command prints also goes into the log on the drive.
 
-Add command takes any script for PowerShell or cmd. Choose cmd for one that doesn't need PowerShell, since it starts sooner. Commands can't ask for anything in the app, so one with questions has to open its own window. Its time only counts until then.
+## Troubleshooting
 
-What a command prints also goes into the log on the drive. That includes the Windows key if you run the command that shows it.
+Press Test or Fix beside a part, or Test everything. The parts that can be tested without you are done in the background, while you go through the others one by one. Each ends as working, a problem, or not tested. A part without its driver says "No driver", because that doesn't mean it's broken.
 
-## Drivers
+- **By itself:** drivers, internet, Wi-Fi, network cable, Bluetooth, battery and charging, disk, memory, Windows, Windows Update, slowdowns under load, and sudden shutdowns
+- **With you:** sound, microphone, camera, screen, HDMI, keyboard, touchpad, mouse, USB, headphone jack and card reader
 
-Commands, Drivers shows every device that doesn't work, and why.
+**Fix** starts with the gentlest step, tests again and stops as soon as it works. Where only a person can tell, it asks. Each step can also be run alone, such as Repair Windows files under Windows. Whatever restarts the PC or deletes something asks first. A disk that's failing is never repaired, since that can finish it off. Copy the files first.
 
-- **Save drivers** before you wipe a PC. They go to the drive in one zip per model, usually a few hundred MB.
-- **Put back** installs them on the fresh Windows, without internet. For a device that still has no driver it also looks through what you saved from other models, so a Wi-Fi driver from one laptop can help another.
-- **Find online** asks Windows Update for whatever is left.
+Drivers come from Windows Update only. For a device it has no driver for, the page shows the number to search for. Without Wi-Fi and cable, it says how to get online with an Android phone and a USB cable.
 
-It works by the numbers that every device and every driver carries, not by a list of brands, and Windows decides in the end. So it's the same for laptops and desktops of any make. What it can't do is find a driver that's neither on your drive nor in Windows Update. It then says so and shows the number to search for.
+On Windows 11 24H2 and later, Windows hides the list of Wi-Fi networks until Location is on. The page says so and has a button that opens that setting.
 
-Without Wi-Fi and cable, the page says how to get online with an Android phone and a USB cable.
-
-For a backup of your own, download network drivers from their makers and add them under Saved, Add drivers. It takes a zip or an .inf file, but not a setup program. PM Installer comes without any, because the makers don't let others hand them out.
+It can't show the temperature of the processor or the speed of the fan, because that needs a driver of its own. The test under load says instead whether the PC slows down.
 
 ## Clean up
 
@@ -179,25 +175,24 @@ Fill in the name, phone, website and logo under Maintenance, Shop details. After
 
 - a contact card with your logo, on the desktop and in the Start menu. It's one web page in `C:\ProgramData\Shop details` that opens without internet.
 - your name, phone, hours and website in Windows, under Settings, System, About. If the PC's maker already filled those in, theirs stay.
-
 - a shortcut on the desktop for each website you add on the same page. It opens in the customer's usual browser and has the site's own icon, which is kept on the drive so it works offline.
 
 Nothing runs in the background. "Try on this PC" shows what a customer gets. "Remove from this PC" takes all of it away, and also puts back the time zone, the desktop icons and the wallpaper from the next two sections, and the switches under Clean up.
 
-A password at the bottom of that page keeps it and the wallpapers closed until someone types it. It's a light lock against curious hands: it's plain text in `apps.toml` on the drive. If you forget it, delete the line that starts with `password` there.
+A password at the bottom of that page keeps it and the wallpapers closed until someone types it. It's asked once, until the app closes. It's a light lock against curious hands: it's plain text in `apps.toml` on the drive. If you forget it, delete the line that starts with `password` there.
 
 ## Windows setup
 
-After an install each PC also gets, unless you turn it off under Maintenance:
+After an install each PC also gets:
 
 - the time zone of Dhaka, and the right time if it's online. Without internet the clock stays as it is, and the log says what it shows.
 - This PC and Recycle Bin on the desktop.
 
-If you aren't in Bangladesh, turn off "Set the time zone to Dhaka and check the clock".
+**This is made for a shop in Bangladesh, and there's no switch for the time zone.** Elsewhere, set the right one after an install, or change `DHAKA` in `src/setup.rs` and build it yourself.
 
 ## Wallpapers
 
-Under Maintenance, Wallpapers, add pairs of pictures: one for the desktop, one for the lock screen. Turn on "Give each PC one after an install" and every PC gets one of the pairs, picked at random. The customer can change both afterwards. A Windows that isn't activated may refuse the lock screen picture. The run then says so.
+Under Maintenance, Shop details, Edit, choose Wallpapers and add pairs of pictures: one for the desktop, one for the lock screen. Turn on "Give each PC a wallpaper" and every PC gets one of the pairs, picked at random. The customer can change both afterwards. A Windows that isn't activated may refuse the lock screen picture. The run then says so.
 
 ## Install data
 
@@ -217,7 +212,7 @@ Antivirus programs sometimes delete installers from the drive or in the middle o
 
 It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; your apps, lists, pictures, logs and settings are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
 
-It goes online for that, for the ready-made list when you press Add app, for the downloads you start yourself, for the icon of a website you add to your shop's details, to ask a time server what time it is on a PC it sets up, and to ask Windows Update when you press Find online. Commands such as Internet check go online when you run them. PM Installer sends nothing about you or the PC. Windows Update is told which devices are in it, as always.
+It goes online for that, for the ready-made list when you press Add app, for the downloads you start yourself, for the icon of a website you add to your shop's details, to ask a time server what time it is on a PC it sets up, to ask Windows Update when you look for a driver, and for the tests of the internet and Windows Update under Troubleshooting. PM Installer sends nothing about you or the PC. Windows Update is told which devices are in it, as always.
 
 ## What's in the folder
 
@@ -225,11 +220,10 @@ It goes online for that, for the ready-made list when you press Add app, for the
     apps.toml      your apps, commands, bookmarks and settings
     bookmarks.html your bookmarks, to import by hand
     apps\          your installers
-    logs\          one file per run, and a backup of apps.toml
+    logs\          one file per run, the reports of tests, and a backup of apps.toml
     shop\          your logo, if you added one
     websites\      the icons of your desktop websites
     wallpapers\    your pictures for the desktop and the lock screen
-    drivers\       the drivers you saved, one folder per model
     stats\         a line for every install
     sync.toml      how things were at the last sync
 

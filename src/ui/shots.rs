@@ -4,8 +4,9 @@
 use super::Starter;
 use super::{
     App, Check, Dialog, EditApp, EditCommand, EditShop, EditWalls, LOGO, Update, View,
-    drivers::Doing,
+    hands::{Full, Voice},
     links::Row,
+    parts::{Chain, Job as Going},
     shop::{Behind, SiteRow},
 };
 use crate::{
@@ -14,9 +15,15 @@ use crate::{
     book::{self, Runs},
     files::{Record, hash_text},
     bookmarks::Bookmark,
+    check::{
+        self, Outcome, Part,
+        fix::{self, Did},
+        plug::Plugged,
+        sound::{End, Side},
+    },
     demo,
     devices::Fault,
-    drivers::{self, Missing, Saved},
+    drivers::{self, Here, Missing},
     guard,
     installer::{Kind, Listed},
     logs,
@@ -184,6 +191,8 @@ fn shoot(dir: &Path, name: &str, size: (usize, usize), scale: f32, mouse: Option
     ctx.options_mut(|o| o.zoom_factor = real / scale);
     let mut app = App::new(&ctx, folders.clone());
     app.book = sample(folders);
+    // Nothing about this PC is on any picture.
+    app.checkup.here = Here(Some(std::env::temp_dir().join("pm installer shots").join("no pc")));
     app.guard = Some(guard::Status { active: vec!["Windows Defender".into()], defender: true, excluded: false, trouble: None });
     app.installed = vec!["VLC media player".into()];
     app.icon_side = (super::kit::ICON * scale).round() as usize;
@@ -293,17 +302,17 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.view = View::EditCommand;
     });
     // What a command prints while it runs, alone and among others, and one with its own window.
-    const DISM: &str = "Deployment Image Servicing and Management tool\nVersion: 10.0.19041.3636\n\nImage Version: 10.0.19045.5011\n\n[==========================100.0%==========================]\nThe restore operation completed successfully.\nThe operation completed successfully.\n\nBeginning system scan.  This process will take some time.\n\nBeginning verification phase of system scan.\nVerification 43% complete.";
+    const SIZES: &str = "9 of 119 GB free\n   41.0 GB  C:\\Users\\Owner\\Videos\n   22.5 GB  C:\\Windows\n    9.8 GB  C:\\Users\\Owner\\Downloads\n    6.1 GB  C:\\Program Files\\LibreOffice\n    4.0 GB  C:\\pagefile.sys\n    2.2 GB  C:\\ProgramData\\Microsoft";
     let printing = |a: &mut App, over: bool, names: &[&str]| {
         let states = names.iter().map(|n| {
             let one = crate::starter::commands().into_iter().find(|c| c.name == *n).unwrap().command("x".into());
-            let live = *n == "Repair Windows files";
-            (Job::Command(one), if over { done(412, "") } else if live { ago(131) } else { State::Queued }, if live { DISM } else { "" })
+            let live = *n == "What fills the disk";
+            (Job::Command(one), if over { done(412, "") } else if live { ago(131) } else { State::Queued }, if live { SIZES } else { "" })
         }).collect();
         run(a, over, false, states);
     };
-    let alone = |a: &mut App| printing(a, false, &["Repair Windows files"]);
-    let among = |a: &mut App| printing(a, false, &["Repair Windows files", "Clear the printer queue", "Sync the clock"]);
+    let alone = |a: &mut App| printing(a, false, &["What fills the disk"]);
+    let among = |a: &mut App| printing(a, false, &["What fills the disk", "Free up space"]);
     let window = |a: &mut App| {
         let c = Job::Command(a.book.commands[0].clone());
         run(a, false, false, vec![(c, ago(40), "")]);
@@ -311,11 +320,10 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     };
     let more = |a: &mut App| {
         a.open_more_commands();
-        a.wanted.extend(["Repair Windows files", "Sync the clock"].map(String::from));
+        a.wanted.insert("Free up space".into());
     };
-    let of_type = |a: &mut App, runs: Runs| {
-        let name = if runs == Runs::Clock { "Sync the clock" } else { "Reset the network" };
-        let command = crate::starter::commands().into_iter().find(|c| c.name == name).unwrap().command("x".into());
+    let for_cmd = |a: &mut App| {
+        let command = book::Command { id: "x".into(), name: "Show the network addresses".into(), script: "ipconfig /all".into(), runs: Runs::Cmd, ..book::Command::default() };
         a.book.commands.push(command.clone());
         a.edit_command = Some(EditCommand { command, new: false, preset: String::new() });
         a.view = View::EditCommand;
@@ -336,10 +344,9 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     shoot(dir, "G6-command-prints-among-others", normal, 1.0, None, f, among);
     shoot(dir, "G7-tiny-command-prints", (456, 900), 1.0, None, f, among);
     shoot(dir, "G8-command-with-its-window", normal, 1.0, None, f, window);
-    shoot(dir, "G9-command-printed", normal, 1.0, None, f, |a| printing(a, true, &["Repair Windows files"]));
-    shoot(dir, "GA-edit-cmd", normal, 1.0, None, f, |a| of_type(a, Runs::Cmd));
-    shoot(dir, "GB-edit-clock", normal, 1.0, None, f, |a| of_type(a, Runs::Clock));
-    shoot(dir, "GC-tiny-edit-cmd", (456, 900), 1.0, None, f, |a| of_type(a, Runs::Cmd));
+    shoot(dir, "G9-command-printed", normal, 1.0, None, f, |a| printing(a, true, &["What fills the disk"]));
+    shoot(dir, "GA-edit-cmd", normal, 1.0, None, f, for_cmd);
+    shoot(dir, "GC-tiny-edit-cmd", (456, 900), 1.0, None, f, for_cmd);
 
     shoot(dir, "07-files", normal, 1.0, None, f, |a| {
         a.guard.as_mut().unwrap().excluded = true;
@@ -537,6 +544,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.icons.insert(LOGO.into(), icon.map(|i| a.ctx.load_texture("logo", i, egui::TextureOptions::LINEAR)));
         a.book.shop = shop.clone();
         a.edit_shop = Some(EditShop { shop, ..EditShop::default() });
+        a.edit_walls = Some(EditWalls::default());
         a.view = View::EditShop;
     };
     if std::env::var("PM_INSTALLER_ONLY").is_ok_and(|only| only.split(',').any(|n| n == "card")) {
@@ -913,6 +921,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     shoot(dir, "B9-run-with-shop-unsaved", normal, 1.0, None, f, |a| {
         installing(a, View::Run);
         a.edit_shop = Some(EditShop { shop: shop(), ..EditShop::default() });
+        a.edit_walls = Some(EditWalls::default());
     });
 
     // The shop's own pages, with websites and wallpapers.
@@ -955,8 +964,10 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         let gone = PathBuf::from("gone");
         edit.pairs = vec![pair(files.first(), files.get(1)), pair(files.get(2), files.get(1)), pair(files.get(3), Some(&gone)), pair(files.get(3), None), pair(None, None)];
         edit.pairs.truncate(pairs);
+        edit_shop(a, shop(), true);
+        edit.read = true;
         a.edit_walls = Some(edit);
-        a.view = View::Wallpapers;
+        a.edit_shop.as_mut().unwrap().pictures = true;
     };
     shoot(dir, "F4-wallpapers", normal, 1.0, Some(Pos2::new(110.0, 140.0)), f, |a| walls(a, 5));
     shoot(dir, "F5-wallpapers-empty", normal, 1.0, None, f, |a| walls(a, 0));
@@ -1034,7 +1045,6 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         ours.apps[4].files[0].size += 1;
         theirs.shop = shop();
         theirs.bookmarks = marks();
-        theirs.drivers.push(Saved { id: "hp-250-g9".into(), name: "HP 250 G9".into(), model: "hp".into(), date: "2026-12-12".into(), count: 31, ..Saved::default() });
     };
     let first = |ours: &mut book::Book, theirs: &mut book::Book| {
         ours.apps.truncate(8);
@@ -1073,74 +1083,259 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.show_sync(look, None);
     });
 
-    // Drivers: before anything was done, what's left after that, and what's on the drive.
-    let saved = |name: &str, model: &str, count: usize, mb: u64| Saved { id: book::new_id(name, [].into_iter()), name: name.into(), model: model.into(), date: "2026-12-12".into(), count, files: vec![Record { path: "drivers.zip".into(), size: mb << 20, sha256: String::new() }] };
+    // Troubleshooting: the list before and after, then every part with its test and its fix.
+    let some = |a: &mut App| {
+        let wifi = Outcome { hidden: true, ..Outcome::untested("Networks stay hidden until Location is on") };
+        let battery = Outcome::problem("Charging slowly with 6.4 W");
+        let internet = Outcome { fixed: Some("Turn off the proxy"), ..Outcome::works("") };
+        a.checkup.results = [
+            (Part::Drivers, Outcome::problem("3 devices have no driver")),
+            (Part::Internet, internet),
+            (Part::Wifi, wifi),
+            (Part::Cable, Outcome::untested(check::NO_DRIVER)),
+            (Part::Bluetooth, Outcome::problem("Turned off")),
+            (Part::Sound, Outcome::works("")),
+            (Part::Microphone, Outcome::problem("")),
+            (Part::Card, Outcome::untested("This PC has none")),
+            (Part::Battery, battery),
+            (Part::Keyboard, Outcome::problem("Types twice: E. Stuck: A")),
+        ]
+        .into();
+        a.view = View::Parts;
+    };
+    let testing = |a: &mut App| {
+        some(a);
+        a.checkup.job = Some(Going { part: Part::Disk, step: None, said: "Reading".into(), share: Some(0.43), stop: Default::default() });
+        a.checkup.queue = [Part::Memory, Part::Speed].into();
+    };
+    shoot(dir, "K0-parts", normal, 1.0, None, f, |a| a.view = View::Parts);
+    shoot(dir, "K1-parts-tested", normal, 1.0, Some(Pos2::new(200.0, 192.0)), f, testing);
+    shoot(dir, "K2-smallest-parts", (760, 560), 1.0, None, f, testing);
+    shoot(dir, "K3-tiny-parts", (456, 900), 1.0, None, f, testing);
+    shoot(dir, "K4-apps-while-testing", normal, 1.0, None, f, |a| {
+        testing(a);
+        a.view = View::Apps;
+    });
+    let part = |a: &mut App, part: Part, mending: bool| {
+        (a.checkup.open, a.checkup.mending, a.view) = (part, mending, View::Part);
+        (a.checkup.hands.part, a.checkup.hands.ready) = (Some(part), Some(true));
+    };
+    let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    let online = |a: &mut App| {
+        part(a, Part::Internet, false);
+        let more = lines("Connection  Wi-Fi, Intel Wi-Fi 6 AX201\nRouter      192.168.0.1 answers in 2 ms\nInternet    1.1.1.1 answers in 31 ms\nDNS         192.168.0.1 finds websites");
+        a.checkup.results.insert(Part::Internet, Outcome { more, ..Outcome::works("The internet works") });
+    };
+    shoot(dir, "K5-internet", normal, 1.0, None, f, online);
+    shoot(dir, "K6-not-tested", normal, 1.0, None, f, |a| part(a, Part::Memory, false));
+    let reading = |a: &mut App| {
+        testing(a);
+        part(a, Part::Disk, false);
+    };
+    shoot(dir, "K7-testing", normal, 1.0, None, f, reading);
+    let location = |a: &mut App| {
+        some(a);
+        part(a, Part::Wifi, false);
+    };
+    shoot(dir, "K8-wifi-location", normal, 1.0, None, f, location);
+    let battery = |a: &mut App| {
+        part(a, Part::Battery, false);
+        let more = lines("14.1 of 33.4 Wh in it, 42%\nIn 2 minutes 0.2 Wh went in\nHealth 81%");
+        a.checkup.results.insert(Part::Battery, Outcome { more, ..Outcome::problem("Charging slowly with 6.4 W") });
+    };
+    shoot(dir, "K9-battery", normal, 1.0, None, f, battery);
+    shoot(dir, "KA-loose-plug", normal, 1.0, None, f, |a| {
+        part(a, Part::Battery, false);
+        a.checkup.hands.rattle = Some((3, true));
+    });
+    // Fixing.
+    let went = |a: &mut App, which: Part, all: &[Result<&str, &str>]| {
+        for (i, one) in all.iter().enumerate() {
+            let result = one.map(|said| Did { said: said.into(), ..Did::default() }).map_err(|why| Trouble::new(format!("{} didn't work", fix::steps(which)[i].name), why, "Try the next one."));
+            a.checkup.went.insert((which, i), result);
+        }
+    };
+    let steps = |a: &mut App| {
+        part(a, Part::Internet, true);
+        went(a, Part::Internet, &[Ok("Wi-Fi is on"), Ok("IPv4 Address: 192.168.0.24\nDefault Gateway: 192.168.0.1"), Err("Windows didn't clear it.")]);
+        a.checkup.job = Some(Going { part: Part::Internet, step: Some(3), said: "Turn off the proxy".into(), share: None, stop: Default::default() });
+        a.checkup.chain = Some(Chain { part: Part::Internet, at: Some(3), all: true, asking: false });
+    };
+    shoot(dir, "KB-fix-going", normal, 1.0, None, f, steps);
+    shoot(dir, "KC-smallest-fix-going", (760, 560), 1.0, None, f, steps);
+    shoot(dir, "KD-tiny-fix-going", (456, 900), 1.0, None, f, steps);
+    shoot(dir, "KE-fix", normal, 1.0, None, f, |a| {
+        some(a);
+        part(a, Part::Internet, true);
+        went(a, Part::Internet, &[Ok("Wi-Fi is on"), Ok("IPv4 Address: 192.168.0.24\nDefault Gateway: 192.168.0.1")]);
+        a.checkup.shown = Some(1);
+    });
+    let asked = |a: &mut App| {
+        part(a, Part::Sound, true);
+        went(a, Part::Sound, &[Ok("Speakers: was muted, now on")]);
+        a.checkup.chain = Some(Chain { part: Part::Sound, at: Some(0), all: true, asking: true });
+    };
+    shoot(dir, "KF-does-it-work", normal, 1.0, None, f, asked);
+    shoot(dir, "KG-smallest-does-it-work", (760, 560), 1.0, None, f, asked);
+    shoot(dir, "KH-nothing-helped", normal, 1.0, None, f, |a| {
+        part(a, Part::Camera, true);
+        went(a, Part::Camera, &[Ok("Apps may use it"), Ok("Integrated Webcam"), Ok("Windows Update has none for it")]);
+        a.checkup.results.insert(Part::Camera, Outcome::problem(fix::hopeless(Part::Camera)));
+    });
+    shoot(dir, "KI-fix-windows", normal, 1.0, None, f, |a| part(a, Part::Windows, true));
+    shoot(dir, "KJ-slow-pc", normal, 1.0, None, f, |a| {
+        part(a, Part::Speed, true);
+        went(a, Part::Speed, &[Ok("Processor\n    38.4 %   chrome\n    12.0 %   MsMpEng\n     2.1 %   explorer\n\nMemory, 5.9 of 7.8 GB in use\n   1,904 MB  chrome\n     412 MB  Teams")]);
+        a.checkup.shown = Some(0);
+    });
+    shoot(dir, "KK-ask-first", normal, 1.0, None, f, |a| {
+        part(a, Part::Internet, true);
+        a.dialog = Some(Dialog::Step(Part::Internet, fix::steps(Part::Internet).iter().position(|s| s.name == "Reset the network").unwrap()));
+    });
+    shoot(dir, "KL-startup-options", normal, 1.0, None, f, |a| {
+        part(a, Part::Windows, true);
+        a.dialog = Some(Dialog::StartupOptions);
+    });
+    shoot(dir, "KM-close-while-fixing", normal, 1.0, None, f, |a| {
+        steps(a);
+        a.dialog = Some(Dialog::CloseWhileBusy);
+    });
+    shoot(dir, "KN-low-battery", normal, 1.0, None, f, |a| {
+        tick(a, &home);
+        a.dialog = Some(Dialog::LowBattery(17, Vec::new()));
+    });
+    // What needs someone.
+    let keys = |a: &mut App| {
+        use winit::keyboard::KeyCode::*;
+        part(a, Part::Keyboard, false);
+        for (i, code) in [KeyQ, KeyW, KeyE, KeyR, KeyT, KeyA, KeyS, Space, ShiftLeft, Enter, F5, ArrowUp, Numpad5].into_iter().enumerate() {
+            a.key(code, true, false, false, i as u32 * 1000);
+            if code != KeyT {
+                a.key(code, false, false, false, i as u32 * 1000 + 80);
+            }
+        }
+    };
+    shoot(dir, "L0-keyboard", normal, 1.0, None, f, keys);
+    let double = |a: &mut App| {
+        keys(a);
+        a.key(winit::keyboard::KeyCode::KeyE, true, false, false, 9_000);
+        a.key(winit::keyboard::KeyCode::KeyE, false, false, false, 9_060);
+        a.key(winit::keyboard::KeyCode::KeyE, true, false, false, 9_070);
+    };
+    shoot(dir, "L1-keyboard-double", normal, 1.0, None, f, double);
+    shoot(dir, "L2-smallest-keyboard", (760, 560), 1.0, None, f, double);
+    shoot(dir, "L3-tiny-keyboard", (456, 900), 1.0, None, f, double);
+    let mouse = |a: &mut App, twice: bool| {
+        part(a, Part::Mouse, false);
+        (a.checkup.hands.clicks.count, a.checkup.hands.clicks.wheel, a.checkup.hands.clicks.twice[0]) = ([4, 1, 0, 0, 0], [true, false], twice);
+    };
+    shoot(dir, "L4-mouse", normal, 1.0, None, f, |a| mouse(a, false));
+    shoot(dir, "L5-tiny-mouse-double", (456, 900), 1.0, None, f, |a| mouse(a, true));
+    let pad = |a: &mut App, precise: bool| {
+        part(a, Part::Touchpad, false);
+        let hands = &mut a.checkup.hands;
+        (hands.precise, hands.cells, hands.clicks.count[0]) = (precise, (0..144).map(|i| i % 16 > 2 && i / 16 < 7).collect(), 1);
+    };
+    shoot(dir, "L6-touchpad", normal, 1.0, None, f, |a| pad(a, true));
+    shoot(dir, "L7-smallest-touchpad-old", (760, 560), 1.0, None, f, |a| pad(a, false));
+    shoot(dir, "L8-screen", normal, 1.0, None, f, |a| {
+        part(a, Part::Screen, false);
+        a.checkup.hands.saw.insert("colours");
+    });
+    shoot(dir, "L9-screen-touch", normal, 1.0, None, f, |a| {
+        part(a, Part::Screen, false);
+        a.checkup.hands.cells = (0..144).map(|i| i < 60).collect();
+        a.checkup.hands.full = Some(Full::Touch);
+    });
+    let speakers = |muted: bool| End { name: "Speakers (Realtek Audio)".into(), form: 1, ready: true, used: true, muted, volume: 0.64, plugged: 1, ..End::default() };
+    shoot(dir, "LA-sound", normal, 1.0, None, f, |a| {
+        part(a, Part::Sound, false);
+        a.checkup.hands.ends = vec![speakers(false)];
+        a.checkup.hands.saw.insert("left");
+        a.checkup.hands.playing = Some(Side::Right);
+    });
+    shoot(dir, "LB-sound-muted", (760, 560), 1.0, None, f, |a| {
+        part(a, Part::Sound, false);
+        a.checkup.hands.ends = vec![speakers(true)];
+    });
+    let voice = |a: &mut App, voice: Voice| {
+        part(a, Part::Microphone, false);
+        a.checkup.hands.ends = vec![End { name: "Microphone Array (Realtek Audio)".into(), ..speakers(false) }];
+        a.checkup.hands.voice = voice;
+    };
+    shoot(dir, "LC-microphone", normal, 1.0, None, f, |a| voice(a, Voice::Idle));
+    shoot(dir, "LD-microphone-listens", normal, 1.0, None, f, |a| voice(a, Voice::Listening(0.12)));
+    shoot(dir, "LE-microphone-nothing", (456, 900), 1.0, None, f, |a| voice(a, Voice::Over(0.0)));
+    let camera = |a: &mut App| {
+        part(a, Part::Camera, false);
+        let picture = check::camera::pretend(1.0);
+        a.checkup.hands.picture = Some(a.ctx.load_texture("camera", egui::ColorImage::from_rgb(picture.size, &picture.rgb), egui::TextureOptions::LINEAR));
+    };
+    shoot(dir, "LF-camera", normal, 1.0, None, f, camera);
+    let usb = |a: &mut App| {
+        part(a, Part::Usb, false);
+        a.checkup.hands.ports = [("SanDisk Ultra", "5 Gbit/s"), ("USB Input Device", "12 Mbit/s")].into_iter().enumerate().map(|(i, (name, speed))| Plugged { port: ("root".into(), i as u32), name: name.into(), speed }).collect();
+    };
+    shoot(dir, "LG-usb", normal, 1.0, None, f, usb);
+    shoot(dir, "LH-usb-nothing", normal, 1.0, None, f, |a| part(a, Part::Usb, false));
+    shoot(dir, "LI-hdmi", normal, 1.0, None, f, |a| {
+        part(a, Part::Hdmi, false);
+        a.checkup.hands.seen = vec!["LG FULL HD, HDMI".into()];
+    });
+    shoot(dir, "LJ-jack", normal, 1.0, None, f, |a| part(a, Part::Jack, false));
+    shoot(dir, "LK-walk", normal, 1.0, None, f, |a| {
+        usb(a);
+        a.checkup.walk = [Part::Usb, Part::Hdmi].into();
+        a.checkup.job = Some(Going { part: Part::Memory, step: None, said: "Testing".into(), share: Some(0.2), stop: Default::default() });
+    });
+    shoot(dir, "LL-tiny-walk", (456, 900), 1.0, None, f, |a| {
+        usb(a);
+        a.checkup.walk = [Part::Usb, Part::Hdmi].into();
+    });
+    shoot(dir, "LM-none-here", normal, 1.0, None, f, |a| {
+        part(a, Part::Camera, false);
+        a.checkup.hands.ready = Some(false);
+        a.checkup.results.insert(Part::Camera, Outcome::untested(check::NO_DRIVER));
+    });
+
+    // Its drivers: before anything was done, and what's left after that.
     let drives = |a: &mut App, after: bool| {
-        a.book.drivers = vec![saved("Dell Latitude 5420", "dell", 63, 742), saved("LENOVO IdeaPad 3 15ITL6", "lenovo", 48, 611), saved("Intel Wi-Fi 24.90.0 Driver64 Win10 Win11", "", 9, 62), saved("HP 250 G9", "hp", 1, 5)];
-        let mut missing: Vec<Missing> = demo::laptop().into_iter().map(|device| Missing { fault: device.fault().unwrap(), saved: !after && ["A0F0", "15FC", "9A49", "0236"].iter().any(|n| device.ids[0].contains(n)), device }).collect();
+        let mut missing: Vec<Missing> = demo::laptop().into_iter().filter_map(|device| Some(Missing { fault: device.fault()?, device })).collect();
         if after {
-            missing.drain(..4);
-            missing[1].fault = Fault::Restart;
+            missing.drain(..3);
+            missing[0].fault = Fault::Restart;
             a.drivers.without = missing.iter().filter(|m| m.fault == Fault::NoDriver).map(|m| m.device.id.clone()).collect();
         }
-        a.drivers.found = Some(drivers::Found { name: "Dell Latitude 5420".into(), model: "dell".into(), back: if after { 0 } else { 63 }, missing, connected: after, wifi: after });
-        a.view = View::Drivers;
+        a.drivers.found = Some(drivers::Found { missing, connected: after, wifi: after });
+        part(a, Part::Drivers, false);
     };
     shoot(dir, "I0-drivers", normal, 1.0, None, f, |a| drives(a, false));
-    shoot(dir, "I1-drivers-after", normal, 1.0, Some(Pos2::new(200.0, 220.0)), f, |a| drives(a, true));
+    shoot(dir, "I1-drivers-after", normal, 1.0, Some(Pos2::new(200.0, 120.0)), f, |a| drives(a, true));
     shoot(dir, "I2-drivers-none-missing", normal, 1.0, None, f, |a| {
         drives(a, true);
-        a.book.drivers.clear();
         a.drivers.found.as_mut().unwrap().missing.clear();
     });
-    shoot(dir, "I3-drivers-going", normal, 1.0, None, f, |a| {
-        drives(a, false);
-        a.drivers.job = Some((Doing::PutBack, "Putting back 12 of 63".into(), Some(0.18)));
-    });
-    shoot(dir, "I4-drivers-online", normal, 1.0, None, f, |a| {
+    shoot(dir, "I3-drivers-online", normal, 1.0, None, f, |a| {
         drives(a, true);
-        a.drivers.job = Some((Doing::Online, "Asking Windows Update".into(), None));
+        a.drivers.job = Some(("Asking Windows Update".into(), None));
     });
-    let shelf = |a: &mut App| {
-        drives(a, true);
-        a.drivers.shelf = true;
-    };
-    shoot(dir, "I5-drivers-saved", normal, 1.0, None, f, |a| shelf(a));
-    shoot(dir, "I6-drivers-saved-empty", normal, 1.0, None, f, |a| {
-        shelf(a);
-        a.book.drivers.clear();
-    });
-    shoot(dir, "I7-smallest-drivers", (760, 560), 1.0, None, f, |a| drives(a, false));
-    shoot(dir, "I8-tiny-drivers", (456, 900), 1.0, None, f, |a| drives(a, false));
-    shoot(dir, "I9-tiny-drivers-saved", (456, 900), 1.0, None, f, |a| shelf(a));
-    for (name, n, after, asked) in [("IA-device-on-the-drive", 0, false, false), ("IB-device-not-to-find", 3, true, true), ("IC-device-broken", 6, false, false)] {
+    shoot(dir, "I4-smallest-drivers", (760, 560), 1.0, None, f, |a| drives(a, false));
+    shoot(dir, "I5-tiny-drivers", (456, 900), 1.0, None, f, |a| drives(a, false));
+    for (name, n, after, asked) in [("I6-device-without", 0, false, false), ("I7-device-not-to-find", 2, true, true), ("I8-device-broken", 4, false, false)] {
         shoot(dir, name, normal, 1.0, None, f, |a| {
             drives(a, after);
             let why = a.drivers.found.as_ref().unwrap().missing[n].trouble(asked);
             a.dialog = Some(Dialog::Trouble(why));
         });
     }
-    shoot(dir, "ID-delete-drivers", normal, 1.0, None, f, |a| {
-        shelf(a);
-        a.dialog = Some(Dialog::DeleteDrivers("dell-latitude-5420".into()));
-    });
-    shoot(dir, "IE-apps-while-saving-drivers", normal, 1.0, None, f, |a| {
-        a.drivers.job = Some((Doing::Save, "Saving the drivers".into(), Some(0.42)));
-    });
-    shoot(dir, "IF-tiny-drivers-going", (456, 900), 1.0, None, f, |a| {
+    shoot(dir, "I9-tiny-drivers-going", (456, 900), 1.0, None, f, |a| {
         drives(a, true);
-        a.drivers.job = Some((Doing::Online, "Installing Intel(R) Wi-Fi 6 AX201 160MHz".into(), Some(0.4)));
+        a.drivers.job = Some(("Installing Intel(R) Wi-Fi 6 AX201 160MHz".into(), Some(0.4)));
     });
-    shoot(dir, "IG-close-while-putting-back", normal, 1.0, None, f, |a| {
+    shoot(dir, "IA-close-while-installing-drivers", normal, 1.0, None, f, |a| {
         drives(a, false);
-        a.drivers.job = Some((Doing::PutBack, "Putting back 12 of 63".into(), Some(0.18)));
+        a.drivers.job = Some(("Installing Intel(R) Wi-Fi 6 AX201 160MHz".into(), Some(0.18)));
         a.dialog = Some(Dialog::CloseWhileBusy);
-    });
-    shoot(dir, "IH-device-waiting", normal, 1.0, None, f, |a| {
-        drives(a, false);
-        a.drivers.found.as_mut().unwrap().missing.iter_mut().take(1).for_each(|m| (m.fault, m.saved) = (Fault::Waiting, false));
-        let why = a.drivers.found.as_ref().unwrap().missing[0].trouble(false);
-        a.dialog = Some(Dialog::Trouble(why));
     });
 
     // Cleaning up: what can go, and the switches for speed.
@@ -1451,14 +1646,13 @@ mod tests {
         // Nothing ticked, nothing to add.
         hand.click(&mut app, 892.0, FOOT);
         assert_eq!(app.view, View::MoreCommands);
-        for x in [200.0, 500.0, 500.0, 820.0] {
+        for x in [200.0, 500.0, 500.0] {
             hand.click(&mut app, x, 122.0);
         }
         hand.click(&mut app, 892.0, FOOT);
         let all = crate::starter::commands();
-        assert_eq!((app.view, app.book.commands.len()), (View::Commands, 2));
-        assert!(all[0].is(&app.book.commands[0]) && all[2].is(&app.book.commands[1]));
-        assert!(app.book.commands.iter().all(|c| c.intact()), "they can be run right away");
+        assert_eq!((app.view, app.book.commands.len()), (View::Commands, 1));
+        assert!(all[0].is(&app.book.commands[0]) && app.book.commands[0].intact(), "it can be run right away");
         assert_eq!(book::Book::load(&app.folders).0.commands, app.book.commands);
 
         // The ones on the list aren't offered again.
@@ -1468,7 +1662,7 @@ mod tests {
         assert!(app.wanted.len() == 1 && app.wanted.contains(&all[1].name), "{:?}", app.wanted);
         // What there is to know about one is on the list too, until it's rewritten.
         let mut one = all[0].clone().command("x".into());
-        assert_eq!(app.about_command(&one), "Takes 10 minutes or more");
+        assert_eq!(app.about_command(&one), "Takes minutes on a hard disk");
         one.script.push_str(" /quiet");
         assert_eq!(app.about_command(&one), "");
 
@@ -1657,15 +1851,15 @@ mod tests {
         app.edit_shop.as_mut().unwrap().sites[0].site.address = "example.com".into();
         app.edit_shop.as_mut().unwrap().sites.push(SiteRow::default());
         hand.wait(&mut app);
-        assert!(app.save_shop() && app.book.websites[0].address == "https://example.com" && app.book.websites.len() == 1 && !site.ico(&app.folders).exists());
+        assert!(app.save_details() && app.book.websites[0].address == "https://example.com" && app.book.websites.len() == 1 && !site.ico(&app.folders).exists());
         // One that's found after it was saved is kept.
         app.site_icon("https://example.com".into(), Some((egui::ColorImage::filled([1, 1], egui::Color32::RED), vec![7])));
         assert_eq!(std::fs::read(site.ico(&app.folders)).unwrap(), [7]);
         app.open_shop();
         app.edit_shop.as_mut().unwrap().sites[0].site.address = "not a site".into();
-        assert!(!app.save_shop() && app.troubles.pop_back().is_some_and(|t| t.what == "Shop needs an address"));
+        assert!(!app.save_details() && app.troubles.pop_back().is_some_and(|t| t.what == "Shop needs an address"));
         app.edit_shop.as_mut().unwrap().sites.clear();
-        assert!(app.save_shop() && !base.join("drive\\websites").exists());
+        assert!(app.save_details() && !base.join("drive\\websites").exists());
         // A phone number needs a name to go with it.
         app.open_shop();
         app.edit_shop.as_mut().unwrap().shop.phone = "1".into();
@@ -1681,7 +1875,7 @@ mod tests {
         std::fs::create_dir_all(base.join("drive")).unwrap();
         app.open_shop();
         app.edit_shop.as_mut().unwrap().password = " 12 34 ".into();
-        assert!(app.unsaved_shop() && app.save_shop() && !app.locked(), "whoever sets it knows it");
+        assert!(app.unsaved_shop() && app.save_details() && !app.locked(), "whoever sets it knows it");
         app.edit_shop = None;
         app.go(View::Maintenance);
         assert_eq!(book::Book::load(&app.folders).0.settings.password, "12 34");
@@ -1689,7 +1883,7 @@ mod tests {
         // The next time the app opens.
         app.unlocked = false;
         let asks = |app: &App| matches!(app.dialog, Some(Dialog::Password { .. }));
-        for what in [Behind::Shop, Behind::Walls, Behind::ShopSwitch, Behind::WallsSwitch] {
+        for what in [Behind::Shop, Behind::ShopSwitch, Behind::WallsSwitch] {
             app.enter(what);
             assert!(asks(&app) && app.view == View::Maintenance && !app.book.shop.paused && !app.book.settings.wallpapers);
             hand.press(&mut app, Key::Escape);
@@ -1703,8 +1897,16 @@ mod tests {
         hand.frame(&mut app, Event::Text("12 34".into()));
         hand.press(&mut app, Key::Enter);
         assert!(app.dialog.is_none() && !app.locked() && app.book.shop.paused);
-        app.enter(Behind::Shop);
-        assert_eq!(app.view, View::EditShop);
+        // Everything behind it is open from now on, and stays so on other pages.
+        for what in [Behind::WallsSwitch, Behind::Shop] {
+            app.enter(what);
+            assert!(app.dialog.is_none());
+        }
+        assert!(app.view == View::EditShop && app.book.settings.wallpapers);
+        app.go(View::Apps);
+        app.go(View::Maintenance);
+        app.enter(Behind::ShopSwitch);
+        assert!(app.dialog.is_none() && !app.book.shop.paused);
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1715,11 +1917,15 @@ mod tests {
         let picture = Path::new(env!("CARGO_MANIFEST_DIR")).join("branding\\web\\icon-512.png");
         let text = base.join("text.jpg");
         std::fs::write(&text, "hello").unwrap();
-        app.open_walls();
+        // The second half of the shop's page.
+        const PICTURES: (f32, f32) = (922.0, 50.0);
+        app.open_shop();
+        hand.wait(&mut app);
+        hand.click(&mut app, PICTURES.0, PICTURES.1);
         hand.wait(&mut app);
         hand.click(&mut app, 108.0, FOOT);
         hand.wait(&mut app);
-        assert!(app.edit_walls.as_ref().unwrap().pairs.len() == 1 && !app.unsaved_walls());
+        assert!(app.edit_walls.as_ref().unwrap().pairs.len() == 1 && !app.unsaved_shop());
         for (place, x) in [(0, 100.0), (1, 260.0)] {
             hand.click(&mut app, x, 140.0);
             assert!(app.asks.pop() == Some(super::super::Ask::Wallpaper(0, place)));
@@ -1733,8 +1939,8 @@ mod tests {
         until(&mut app, &mut hand, &|a| a.edit_walls.as_ref().unwrap().thumbs.contains_key(&picture));
         // It outlasts another page.
         app.go(View::Maintenance);
-        assert!(app.works().iter().any(|w| w.said == "The wallpapers aren't saved yet"));
-        app.open_walls();
+        assert!(app.works().iter().any(|w| w.said == "The shop details aren't saved yet"));
+        app.open_shop();
         assert_eq!(slots(&app), [Some(picture), None]);
         hand.wait(&mut app);
         hand.click(&mut app, 892.0, FOOT);
@@ -1742,14 +1948,17 @@ mod tests {
         let saved = book::Book::load(&app.folders).0.wallpapers;
         assert!(saved.len() == 1 && saved[0].name == "icon-512" && app.folders.wallpaper(&saved[0].id).join("desktop.png").exists() && app.edit_walls.is_none());
 
-        // The cross takes the pair away, once that's saved.
-        app.open_walls();
+        // The cross takes the pair away, once that's saved. A name that was typed goes with it.
+        app.open_shop();
+        app.edit_shop.as_mut().unwrap().shop.name = "A shop".into();
+        hand.wait(&mut app);
+        hand.click(&mut app, PICTURES.0, PICTURES.1);
         hand.wait(&mut app);
         hand.click(&mut app, 318.0, 196.0);
-        assert!(app.edit_walls.as_ref().unwrap().pairs.is_empty() && app.unsaved_walls());
+        assert!(app.edit_walls.as_ref().unwrap().pairs.is_empty() && app.unsaved_shop());
         hand.click(&mut app, 892.0, FOOT);
         until(&mut app, &mut hand, &|a| a.view == View::Maintenance && !base.join("drive\\wallpapers").exists());
-        assert!(app.book.wallpapers.is_empty());
+        assert!(app.book.wallpapers.is_empty() && book::Book::load(&app.folders).0.shop.name == "A shop");
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -2277,7 +2486,7 @@ mod tests {
         app.queue = None;
         app.view = View::Apps;
         (app.book.settings.scan, app.book.settings.wallpapers) = (true, true);
-        (app.book.settings.no_time_zone, app.book.shop.paused) = (true, true);
+        app.book.shop.paused = true;
         app.ticked = ["a:chrome".to_owned()].into();
         app.session = Default::default();
         std::fs::remove_file(pc.join("taskbar.txt")).unwrap();
@@ -2287,7 +2496,7 @@ mod tests {
         assert!(app.held.is_none());
         until(&mut app, &mut hand, &|a| a.settled && a.queue.is_some());
         let second = steps(&app);
-        assert_eq!(app.opened_row, Some(4), "what failed is open");
+        assert_eq!(app.opened_row, Some(5), "what failed is open");
 
         // Its own button does only that step again.
         hand.wait(&mut app);
@@ -2302,8 +2511,8 @@ mod tests {
         let done = |all: &[Which]| all.iter().map(|w| (*w, How::Done)).collect::<Vec<_>>();
         assert_eq!((first[0], &first[1..]), ((Which::Defender, How::Failed), &done(&[Which::Bookmarks, Which::Websites, Which::Clock, Which::Icons, Which::Pins])[..]));
         // The icons are there from the first run.
-        assert_eq!(second, [(Which::Bookmarks, How::Done), (Which::Icons, How::Skipped), (Which::Wallpaper, How::Done), (Which::Pins, How::Failed)]);
-        assert_eq!((third[3], good, wall.as_str()), ((Which::Pins, How::Done), 1, "hills"));
+        assert_eq!(second, [(Which::Bookmarks, How::Done), (Which::Clock, How::Done), (Which::Icons, How::Skipped), (Which::Wallpaper, How::Done), (Which::Pins, How::Failed)]);
+        assert_eq!((third[4], good, wall.as_str()), ((Which::Pins, How::Done), 1, "hills"));
     }
 
     #[test]
@@ -2320,7 +2529,7 @@ mod tests {
         app.cleanup.places = places.clone();
         app.go(View::Commands);
         hand.wait(&mut app);
-        hand.click(&mut app, 800.0, 166.0);
+        hand.click(&mut app, 500.0, 166.0);
         assert!(app.view == View::Cleanup && app.ticked.is_empty());
         until(&mut app, &mut hand, &|a| a.cleanup.list.is_some());
         hand.wait(&mut app);
@@ -2373,66 +2582,160 @@ mod tests {
         assert_eq!(app.view, View::Commands);
     }
 
-    #[test]
-    fn drivers_are_saved_and_put_back() {
-        let (mut app, mut hand, base) = long_app("drivers page");
+    /// A window's worth of app with a pretend laptop under it.
+    fn on_a_laptop(name: &str) -> (App, Hand, PathBuf) {
+        let (mut app, hand, base) = long_app(name);
         std::fs::create_dir_all(base.join("drive")).unwrap();
-        let (pc, id) = (base.join("pc"), "PCI\\VEN_8086&DEV_A0F0");
-        let store = pc.join("DriverStore\\wifi_amd64_01");
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("wifi.inf"), crate::inf::sample("Net", "Intel", "1/1/2024", "1.0", &[id])).unwrap();
-        let device = crate::devices::Device { id: format!("{id}\\3"), ids: vec![id.into(), format!("{id}&CC_0280")], own: 1, ..Default::default() };
-        let mut now = drivers::Pretend { name: "Maker Model".into(), model: "maker|model".into(), connected: true, devices: vec![device], ..Default::default() };
-        now.write(&pc).unwrap();
-        app.drivers.here = drivers::Here(Some(pc.clone()));
-        app.go(View::Commands);
+        let pc = base.join("pc");
+        drivers::Pretend { slow: 0, ..demo::troubled() }.write(&pc).unwrap();
+        app.checkup.here = Here(Some(pc));
+        (app, hand, base)
+    }
+
+    /// Where a part's tile is on the list.
+    fn place(part: Part) -> (f32, f32) {
+        let i = check::ALL.iter().position(|p| *p == part).unwrap();
+        (120.0 + 318.0 * (i % 3) as f32, 122.0 + 70.0 * (i / 3) as f32)
+    }
+
+    #[test]
+    fn parts_are_tested_and_fixed() {
+        let (mut app, mut hand, base) = on_a_laptop("parts");
+        app.go(View::Parts);
         hand.wait(&mut app);
-        hand.click(&mut app, 500.0, 166.0);
-        assert!(app.view == View::Drivers && app.ticked.is_empty());
-        until(&mut app, &mut hand, &|a| a.drivers.found.is_some());
-        assert!(app.drivers.found.as_ref().unwrap().missing.is_empty());
-        // Nothing to look for or to put back.
-        for x in [500.0, 892.0] {
-            hand.click(&mut app, x, FOOT);
-            assert!(app.drivers.job.is_none());
-        }
-        hand.click(&mut app, 108.0, FOOT);
-        until(&mut app, &mut hand, &|a| a.toasts.shows("1 driver saved"));
-        assert_eq!(book::Book::load(&app.folders).0.drivers, app.book.drivers);
-
-        // A fresh Windows.
-        until(&mut app, &mut hand, &|a| !a.drivers.looking);
-        std::fs::remove_dir_all(pc.join("DriverStore")).unwrap();
-        now.devices[0].problem = 28;
-        now.write(&pc).unwrap();
-        app.devices_changed();
-        until(&mut app, &mut hand, &|a| a.drivers.found.as_ref().unwrap().back == 1);
-        hand.click(&mut app, 200.0, 240.0);
-        assert!(matches!(&app.dialog, Some(Dialog::Trouble(t)) if t.what == "Wi-Fi adapter has no driver yet" && t.fix == "Press Put back."));
-        hand.answer(&mut app, 640.0);
+        let said = |app: &App, part: Part| app.checkup.results.get(&part).map(|o| (o.verdict, o.said.clone(), o.fixed));
+        // "Test" in the tile, without leaving the list.
+        let (x, y) = place(Part::Bluetooth);
+        hand.click(&mut app, x + 153.0, y);
+        assert!(app.view == View::Parts);
+        until(&mut app, &mut hand, &|a| a.checkup.results.contains_key(&Part::Bluetooth));
+        assert_eq!(said(&app, Part::Bluetooth), Some((check::Verdict::Problem, "Turned off".into(), None)));
+        // "Fix" goes to its steps, and stops at the one that helps.
+        hand.wait(&mut app);
+        hand.click(&mut app, x + 194.0, y);
+        assert!(app.view == View::Part && app.checkup.mending);
+        hand.wait(&mut app);
         hand.click(&mut app, 892.0, FOOT);
-        until(&mut app, &mut hand, &|a| a.toasts.shows("1 driver put back"));
-        until(&mut app, &mut hand, &|a| a.drivers.found.as_ref().unwrap().missing.is_empty());
+        until(&mut app, &mut hand, &|a| a.toasts.shows("It works now"));
+        assert_eq!(app.checkup.results[&Part::Bluetooth].fixed, Some("Turn on Bluetooth"));
+        assert_eq!((app.checkup.went.len(), app.checkup.chain.is_none()), (1, true));
 
+        // One that wasn't tested yet is tested first. What deletes something asks.
+        app.open_part(Part::Update, true);
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.dialog.is_some());
+        assert!(matches!(app.dialog, Some(Dialog::Step(Part::Update, 1))));
+        hand.answer(&mut app, 404.0);
+        assert!(app.checkup.chain.is_none() && app.checkup.results[&Part::Update].verdict == check::Verdict::Problem);
+        // The same step on its own, and this time it may.
+        hand.wait(&mut app);
+        hand.click(&mut app, 945.0, 192.0);
+        hand.answer(&mut app, 595.0);
+        until(&mut app, &mut hand, &|a| a.toasts.shows("It works now") && a.checkup.results[&Part::Update].fixed == Some("Reset Windows Update"));
+
+        // Nobody can say for a part like this one but whoever listens.
+        app.open_part(Part::Mouse, true);
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.checkup.chain.as_ref().is_some_and(|c| c.asking));
+        hand.wait(&mut app);
+        assert!(app.checkup.went.contains_key(&(Part::Mouse, 0)));
+        hand.click(&mut app, 108.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.checkup.chain.is_none());
+        assert!(app.checkup.results[&Part::Mouse].said.contains("probably faulty"), "{:?}", app.checkup.results[&Part::Mouse]);
+
+        // All of it is on the drive.
+        app.close_part();
+        let name = |a: &App| std::fs::read_dir(a.folders.logs()).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().contains(logs::CHECKUP)).map(|e| e.path());
+        until(&mut app, &mut hand, &|a| name(a).and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| t.contains("probably faulty") && t.contains("Bluetooth")));
+        assert_eq!(std::fs::read_dir(app.folders.logs()).unwrap().count(), 1, "one report for all of it");
+        hand.press(&mut app, Key::Escape);
+        assert_eq!(app.view, View::Parts);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_round_goes_through_every_part() {
+        let (mut app, mut hand, base) = on_a_laptop("round");
+        app.go(View::Parts);
+        hand.wait(&mut app);
+        // The long ones would keep this test for minutes.
+        app.checkup.queue = [Part::Wifi, Part::Internet].into();
+        app.checkup.walk = check::TOGETHER.into();
+        app.open_part(Part::Keyboard, false);
+        assert_eq!(app.checkup.walk.len(), check::TOGETHER.len());
+        until(&mut app, &mut hand, &|a| a.checkup.hands.ready == Some(true));
+        // Every key only lights up.
+        use winit::keyboard::KeyCode;
+        assert!(app.wants_keys());
+        for (time, down) in [(1000, true), (1080, false), (1090, true), (1150, false)] {
+            app.key(KeyCode::KeyE, down, false, false, time);
+        }
+        assert_eq!(app.checkup.hands.facts(Part::Keyboard), "Types twice: E");
+        hand.wait(&mut app);
+        let (skip, broken, works) = (108.0, 500.0, 892.0);
+        hand.click(&mut app, broken, FOOT);
+        assert_eq!((app.checkup.open, app.checkup.results[&Part::Keyboard].said.as_str()), (Part::Touchpad, "Types twice: E"));
+        until(&mut app, &mut hand, &|a| a.checkup.hands.ready == Some(true));
+        hand.click(&mut app, skip, FOOT);
+        assert!(app.checkup.open == Part::Mouse && !app.checkup.results.contains_key(&Part::Touchpad));
+        until(&mut app, &mut hand, &|a| a.checkup.hands.ready == Some(true));
+        while app.view == View::Part {
+            until(&mut app, &mut hand, &|a| a.view != View::Part || a.checkup.hands.ready == Some(true));
+            hand.click(&mut app, works, FOOT);
+        }
+        assert!(app.checkup.walk.is_empty() && app.checkup.results.len() >= check::TOGETHER.len() - 1);
+        app.test_part(Part::Wifi);
+        app.test_part(Part::Internet);
+        until(&mut app, &mut hand, &|a| a.checkup.results.contains_key(&Part::Internet) && a.checkup.job.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn drivers_are_found_online() {
+        let (mut app, mut hand, base) = on_a_laptop("drivers part");
+        app.go(View::Parts);
+        hand.wait(&mut app);
+        let (x, y) = place(Part::Drivers);
+        hand.click(&mut app, x, y);
+        assert_eq!((app.view, app.checkup.open), (View::Part, Part::Drivers));
+        until(&mut app, &mut hand, &|a| a.drivers.found.is_some() && !a.drivers.looking);
+        assert_eq!(app.drivers.found.as_ref().unwrap().missing.len(), 6);
         // Something else that's going on comes first.
         app.check = Check::Running(1);
-        hand.click(&mut app, 108.0, FOOT - 32.0);
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, ABOVE);
         assert!(app.drivers.job.is_none() && app.toasts.shows("Wait until the file check is over"));
         app.check = Check::Never;
-
-        hand.click(&mut app, 925.0, 50.0);
-        assert!(app.drivers.shelf);
         hand.wait(&mut app);
         hand.click(&mut app, 892.0, FOOT);
-        assert_eq!(app.asks, [super::super::Ask::Drivers]);
-        hand.click(&mut app, 310.0, 118.0);
-        assert!(matches!(app.dialog, Some(Dialog::DeleteDrivers(_))));
-        hand.answer(&mut app, 595.0);
-        assert!(app.book.drivers.is_empty() && book::Book::load(&app.folders).0.drivers.is_empty());
-        until(&mut app, &mut hand, &|a| !a.folders.root.join("drivers").exists());
+        until(&mut app, &mut hand, &|a| a.toasts.shows("3 drivers installed") && !a.drivers.looking);
+        assert_eq!(app.drivers.found.as_ref().unwrap().missing.len(), 3);
+        assert!(app.checkup.results[&Part::Drivers].verdict == check::Verdict::Problem);
+        app.dialog = None;
+        app.troubles.clear();
         hand.press(&mut app, Key::Escape);
-        assert_eq!(app.view, View::Commands);
-        until(&mut app, &mut hand, &|a| !a.drivers.looking);
+        assert_eq!(app.view, View::Parts);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_low_battery_is_asked_about() {
+        let (mut app, mut hand, base) = on_a_laptop("low battery");
+        let pc = app.checkup.here.0.clone().unwrap();
+        let mut now = drivers::Pretend::read(&pc);
+        now.power = Some(crate::power::Cell { full: 40_000, holds: 8_000, draining: true, ..Default::default() });
+        now.write(&pc).unwrap();
+        let jobs = vec![Job::App(app.book.apps[0].clone())];
+        app.install(jobs.clone());
+        assert!(matches!(app.dialog, Some(Dialog::LowBattery(20, _))) && app.queue.is_none());
+        hand.answer(&mut app, 404.0);
+        assert!(app.queue.is_none() && app.held.is_none());
+        now.power.as_mut().unwrap().plugged = true;
+        now.write(&pc).unwrap();
+        app.install(jobs);
+        assert!(app.dialog.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2644,7 +2947,7 @@ mod tests {
         app.go(View::Maintenance);
         app.book.shop.paused = true;
         app.open_shop();
-        assert!(app.edit_shop.as_ref().unwrap().shop.name == "Typed shop" && app.save_shop());
+        assert!(app.edit_shop.as_ref().unwrap().shop.name == "Typed shop" && app.save_details());
         assert!(app.book.shop.paused && app.book.shop.name == "Typed shop" && !app.unsaved_shop());
 
         app.open_bookmarks();

@@ -20,8 +20,6 @@ pub struct Device {
     pub id: String,
     /// What drivers know it by, in capitals: the most exact one first.
     pub ids: Vec<String>,
-    /// How many of those are its own. The rest it shares with others.
-    pub own: usize,
     /// Such as `Net`. Empty without a driver.
     pub class: String,
     /// What Windows calls it.
@@ -222,15 +220,6 @@ impl Device {
         let id = self.ids.first().map_or(self.id.as_str(), String::as_str);
         id.split("&REV_").next().unwrap_or(id)
     }
-
-    /// How well a driver for these devices suits it: 0 is best. None if it doesn't. `exact` leaves
-    /// out numbers that many different devices share, such as the one for all Wi-Fi adapters.
-    pub fn suits(&self, fits: impl Fn(&str) -> bool, exact: bool) -> Option<usize> {
-        // On these, each device has a number of its own.
-        const NUMBERED: [&str; 4] = ["PCI\\", "USB\\", "HDAUDIO\\", "HID"];
-        let own = |i: usize, id: &str| id.contains("DEV_") || id.contains("PID_") || (i < self.own && !NUMBERED.iter().any(|bus| id.starts_with(bus)));
-        self.ids.iter().enumerate().position(|(i, id)| fits(id) && (!exact || own(i, id)))
-    }
 }
 
 // ───────────────────────────────────────────────────────────── asking Windows
@@ -280,13 +269,12 @@ pub fn list(gone: bool) -> Vec<Device> {
             let text = |key: &DEVPROPKEY| property(node, key).into_iter().next().unwrap_or_default();
             let named = |all: Vec<String>| all.into_iter().map(|id| id.to_uppercase()).collect::<Vec<_>>();
             let mut ids = named(property(node, &DEVPKEY_Device_HardwareIds));
-            let own = ids.len();
             ids.extend(named(property(node, &DEVPKEY_Device_CompatibleIds)));
             let inf = text(&DEVPKEY_Device_DriverInfPath);
             // Without a driver, what the device says about itself is the best there is.
             let keys: &[DEVPROPKEY] = if inf.is_empty() { &[DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc] } else { &[DEVPKEY_Device_FriendlyName, DEVPKEY_Device_DeviceDesc] };
             let said = keys.iter().map(&text).find(|t| !t.trim().is_empty()).unwrap_or_default();
-            all.push(Device { ids, own, class: text(&DEVPKEY_Device_Class), said, problem: if status & DN_HAS_PROBLEM != 0 { problem } else { 0 }, inf, service: text(&DEVPKEY_Device_Service), id });
+            all.push(Device { ids, class: text(&DEVPKEY_Device_Class), said, problem: if status & DN_HAS_PROBLEM != 0 { problem } else { 0 }, inf, service: text(&DEVPKEY_Device_Service), id });
         }
     }
     all
@@ -329,7 +317,7 @@ pub mod tests {
 
     /// One without a driver.
     pub fn bare(id: &str, ids: &[&str], said: &str) -> Device {
-        Device { id: format!("{id}\\3&11583659&0"), ids: ids.iter().map(|s| (*s).to_owned()).collect(), own: ids.len().min(4), said: said.into(), problem: 28, ..Device::default() }
+        Device { id: format!("{id}\\3&11583659&0"), ids: ids.iter().map(|s| (*s).to_owned()).collect(), said: said.into(), problem: 28, ..Device::default() }
     }
 
     #[test]
@@ -364,13 +352,6 @@ pub mod tests {
         assert_eq!((basic.fault(), basic.name().as_str(), basic.maker()), (Some(Fault::Basic), "Graphics", "Intel"));
         // Something Windows makes up itself isn't part of the PC.
         assert_eq!(Device { id: "SWD\\SYNTHETICGAMEPADENUM\\0".into(), ..with(28) }.fault(), None);
-    }
-
-    #[test]
-    fn a_driver_suits_by_number() {
-        let d = Device { ids: ["PCI\\VEN_1&DEV_2&SUBSYS_3", "PCI\\VEN_1&DEV_2", "PCI\\CC_0300"].map(String::from).to_vec(), own: 1, ..Device::default() };
-        let suits = |id: &str, exact: bool| d.suits(|i| i == id, exact);
-        assert_eq!([suits("PCI\\VEN_1&DEV_2&SUBSYS_3", true), suits("PCI\\VEN_1&DEV_2", true), suits("PCI\\CC_0300", true), suits("PCI\\CC_0300", false), suits("PCI\\VEN_9", false)], [Some(0), Some(1), None, Some(2), None]);
     }
 
     /// Only looks.

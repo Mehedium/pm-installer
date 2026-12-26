@@ -11,6 +11,9 @@ use std::{
 /// What the log of a crash is called, in place of the PC's name.
 pub const CRASH: &str = "Crash";
 
+/// What's behind the PC's name in the name of a report about its parts. No PC has a space in its own.
+pub const CHECKUP: &str = "troubleshooting";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub file: PathBuf,
@@ -34,6 +37,11 @@ impl Entry {
 
     pub fn crash(&self) -> bool {
         self.pc == CRASH
+    }
+
+    /// It's about apps or commands, and not a crash or a report about the PC.
+    pub fn run(&self) -> bool {
+        !self.crash() && !self.pc.ends_with(&format!(" {CHECKUP}"))
     }
 }
 
@@ -167,7 +175,7 @@ mod tests {
         fs::create_dir_all(folders.logs_here()).unwrap();
         let text = "PC-1, 23-12-2026 2:05 PM\r\n\r\n7-Zip: ok, 0:07\r\nChrome: ok, 0:41, needs a restart\r\nDiscord: NOT CONFIRMED, 0:02\r\n    Why: it: ok, 1\r\nZoom: FAILED\r\n    The installer failed\r\nLast: cancelled before it started\r\nShop details: left on this PC\r\n";
         // Going by what's shown, the one from October would come first.
-        for (dir, name) in [(folders.logs(), "PC-1 2026-12-23 14-05-09.txt"), (folders.logs(), "PC-2 2026-12-23 09-00-00.txt"), (folders.logs_here(), "PC-1 2026-10-31 10-00-00.txt"), (folders.logs(), "Crash 2026-09-01 10-00-00.txt")] {
+        for (dir, name) in [(folders.logs(), "PC-1 2026-12-23 14-05-09.txt"), (folders.logs(), "PC-2 2026-12-23 09-00-00.txt"), (folders.logs_here(), "PC-1 2026-10-31 10-00-00.txt"), (folders.logs(), "Crash 2026-09-01 10-00-00.txt"), (folders.logs(), "PC-2 troubleshooting 2026-08-01 10-00-00.txt")] {
             fs::write(dir.join(name), text).unwrap();
         }
         let others = ["apps.toml.bak", "apps.damaged.toml", "my notes.txt", "notes 2026-01-01 x.txt"];
@@ -175,13 +183,14 @@ mod tests {
 
         assert!(list(&folders, false).iter().all(|e| e.count.is_none()));
         let all = list(&folders, true);
-        assert_eq!(all.iter().map(|e| (e.pc.as_str(), e.when.as_str())).collect::<Vec<_>>(), [("PC-1", "23-12-2026 2:05 PM"), ("PC-2", "23-12-2026 9:00 AM"), ("PC-1", "31-10-2026 10:00 AM"), ("Crash", "01-09-2026 10:00 AM")]);
+        assert_eq!(all.iter().map(|e| (e.pc.as_str(), e.when.as_str())).collect::<Vec<_>>(), [("PC-1", "23-12-2026 2:05 PM"), ("PC-2", "23-12-2026 9:00 AM"), ("PC-1", "31-10-2026 10:00 AM"), ("Crash", "01-09-2026 10:00 AM"), ("PC-2 troubleshooting", "01-08-2026 10:00 AM")]);
         assert_eq!(all[0].count, Some(Count { ok: 2, failed: 1, unsure: 1 }));
         assert!(all[3].crash());
+        assert_eq!(all.iter().filter(|e| e.run()).count(), 3);
 
         let today = day("2026-12-23").unwrap();
-        assert_eq!([0, 52, 53, 54, 400].map(|days| older(&all, days, today).len()), [2, 2, 1, 1, 0]);
-        assert_eq!(delete(&folders, &older(&all, 52, today)), Ok(2));
+        assert_eq!([0, 52, 53, 54, 400].map(|days| older(&all, days, today).len()), [3, 3, 2, 2, 0]);
+        assert_eq!(delete(&folders, &older(&all, 52, today)), Ok(3));
         assert_eq!(list(&folders, false).len(), 2);
         assert!(others.iter().all(|name| folders.logs().join(name).exists()) && !folders.logs_here().exists());
         // One that's in use says so, and the rest still go.

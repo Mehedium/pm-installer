@@ -316,9 +316,11 @@ pub fn share(ui: &Ui, rect: Rect, all: &[Button]) -> Vec<bool> {
 }
 
 /// The main menu: one glass bar in the middle, equal tabs, and a pill that slides between them.
-pub fn tabs(ui: &Ui, centre: Pos2, names: &[&str], picked: usize) -> Option<usize> {
+/// They're around `x`, or as close to it as `room` allows.
+pub fn tabs(ui: &Ui, x: f32, room: Rect, names: &[&str], picked: usize) -> Option<usize> {
     let width = names.iter().map(|n| galley(ui.painter(), n, semi(14.0), TEXT).size().x + 44.0).fold(0.0, f32::max).ceil();
-    let bar = Rect::from_center_size(centre, vec2(width * names.len() as f32 + 8.0, TABS_H));
+    let half = (width * names.len() as f32 + 8.0).min(room.width()) / 2.0;
+    let bar = Rect::from_center_size(pos2(x.min(room.right() - half).max(room.left() + half), room.center().y), vec2(half * 2.0, TABS_H));
     liquid(ui.painter(), bar, TABS_H / 2.0, GROUND.gamma_multiply(0.5), 0.0, 0.8);
     slots(ui, bar.shrink(4.0), Id::unique("tabs"), names, picked, 14.0)
 }
@@ -471,10 +473,103 @@ pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
                 path(&[(x, 3.0), (x, 6.5)]);
             }
         }
+        // A platter with the arm that reads it.
+        Glyph::HardDisk => {
+            frame(15.0, 19.0, 0.0, 2.5);
+            p.circle_stroke(centre + vec2(0.0, -2.2), 4.7, pen);
+            dot(0.0, -2.2);
+            path(&[(4.2, 6.2), (1.8, 1.0)]);
+        }
+        // A board with its chips, and the contacts at its end.
+        Glyph::Ssd => {
+            frame(20.0, 11.0, 0.0, 1.5);
+            for x in [-5.6, 0.4] {
+                p.rect_filled(Rect::from_center_size(centre + vec2(x, 0.0), vec2(4.2, 5.6)), 0.8, pen.color);
+            }
+            for y in [-2.4, 0.0, 2.4] {
+                path(&[(5.2, y), (7.6, y)]);
+            }
+        }
         Glyph::Storage => {
             frame(18.0, 14.0, 0.0, 2.5);
             path(&[(-9.0, 2.0), (9.0, 2.0)]);
             dot(5.0, 4.6);
+        }
+        Glyph::Wifi => {
+            for r in [4.5, 9.0, 13.5] {
+                path(&(0..=10).map(|i| (-0.75 + i as f32 * 0.15f32).sin_cos()).map(|(x, y)| (x * r, 7.0 - y * r)).collect::<Vec<_>>());
+            }
+            dot(0.0, 6.5);
+        }
+        Glyph::Bluetooth => path(&[(-4.5, -4.5), (4.5, 4.5), (0.0, 8.5), (0.0, -8.5), (4.5, -4.5), (-4.5, 4.5)]),
+        // Two arrows around a circle.
+        Glyph::Update => {
+            for turn in [0.0, std::f32::consts::PI] {
+                let round = |a: f32, r: f32| ((turn + a).cos() * r, (turn + a).sin() * r);
+                path(&(0..=12).map(|i| round(0.35 + i as f32 * 0.2, 7.5)).collect::<Vec<_>>());
+                path(&[round(2.95, 4.4), round(2.85, 7.6), round(2.45, 10.6)]);
+            }
+        }
+        Glyph::Power => {
+            path(&(0..=16).map(|i| (-0.95 + i as f32 * 0.31f32).sin_cos()).map(|(y, x)| (x * 7.5, y * 7.5 + 0.8)).collect::<Vec<_>>());
+            path(&[(0.0, -8.5), (0.0, -0.5)]);
+        }
+        Glyph::Keyboard => {
+            frame(20.0, 12.0, 0.0, 2.0);
+            for (y, all) in [(-2.4, [-6.0, -2.0, 2.0, 6.0]), (0.6, [-6.0, -2.0, 2.0, 6.0])] {
+                all.into_iter().for_each(|x| dot(x, y));
+            }
+            path(&[(-4.0, 3.6), (4.0, 3.6)]);
+        }
+        Glyph::Touchpad => {
+            frame(18.0, 14.0, 0.0, 2.0);
+            path(&[(-9.0, 3.0), (9.0, 3.0)]);
+            path(&[(0.0, 3.0), (0.0, 7.0)]);
+        }
+        Glyph::Mouse => {
+            frame(11.0, 18.0, 0.0, 5.5);
+            path(&[(0.0, -5.5), (0.0, -2.0)]);
+        }
+        Glyph::Speaker => {
+            path(&[(-8.5, -3.0), (-5.0, -3.0), (0.0, -7.0), (0.0, 7.0), (-5.0, 3.0), (-8.5, 3.0), (-8.5, -3.0)]);
+            for r in [4.0, 8.0] {
+                path(&(0..=8).map(|i| (-0.8 + i as f32 * 0.2f32).sin_cos()).map(|(y, x)| (x * r + 0.8, y * r)).collect::<Vec<_>>());
+            }
+        }
+        Glyph::Microphone => {
+            frame(6.5, 11.0, -3.5, 3.2);
+            path(&(0..=10).map(|i| (i as f32 * 0.314f32).sin_cos()).map(|(y, x)| (x * 6.0, y * 6.0 - 1.5)).collect::<Vec<_>>());
+            path(&[(0.0, 4.5), (0.0, 8.5)]);
+            path(&[(-3.5, 8.5), (3.5, 8.5)]);
+        }
+        Glyph::Camera => {
+            path(&[(-9.5, 7.0), (-9.5, -4.5), (-5.0, -4.5), (-3.0, -7.5), (3.0, -7.5), (5.0, -4.5), (9.5, -4.5), (9.5, 7.0), (-9.5, 7.0)]);
+            p.circle_stroke(centre + vec2(0.0, 0.8), 3.6, pen);
+        }
+        Glyph::Usb => {
+            path(&[(0.0, 8.0), (0.0, -8.5)]);
+            path(&[(-2.4, -5.6), (0.0, -8.8), (2.4, -5.6)]);
+            path(&[(0.0, 5.0), (-5.5, 1.5), (-5.5, -1.5)]);
+            path(&[(0.0, 2.0), (5.5, -1.5), (5.5, -4.0)]);
+            p.circle_filled(centre + vec2(-5.5, -2.5), 1.9, pen.color);
+            p.rect_filled(Rect::from_center_size(centre + vec2(5.5, -5.0), Vec2::splat(3.4)), 0.0, pen.color);
+            p.circle_filled(centre + vec2(0.0, 8.0), 2.3, pen.color);
+        }
+        Glyph::Hdmi => {
+            path(&[(-9.5, -5.0), (9.5, -5.0), (9.5, 1.0), (6.0, 5.0), (-6.0, 5.0), (-9.5, 1.0), (-9.5, -5.0)]);
+            path(&[(-5.5, -1.2), (5.5, -1.2)]);
+        }
+        Glyph::Headphones => {
+            path(&(0..=10).map(|i| (std::f32::consts::PI + i as f32 * 0.314f32).sin_cos()).map(|(y, x)| (x * 7.5, y * 7.5 + 0.5)).collect::<Vec<_>>());
+            for x in [-7.0, 7.0] {
+                p.rect_filled(Rect::from_center_size(centre + vec2(x, 4.0), vec2(4.0, 7.5)), 1.5, pen.color);
+            }
+        }
+        Glyph::MemoryCard => {
+            path(&[(-6.5, 8.5), (-6.5, -8.5), (2.5, -8.5), (6.5, -4.5), (6.5, 8.5), (-6.5, 8.5)]);
+            for x in [-3.6, -0.6, 2.4] {
+                path(&[(x, -6.0), (x, -2.5)]);
+            }
         }
         Glyph::Stick => {
             frame(11.0, 11.0, 3.5, 2.5);

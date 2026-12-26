@@ -546,7 +546,6 @@ fn differences(key: &Key, a: &State, b: &State) -> String {
         let with = |n: &&&String| !["version", "mark"].contains(&n.as_str());
         let called = |name: &str| match key.0.as_str() {
             "wallpaper" if name != "name" => "pictures".to_owned(),
-            "driver" if name != "name" => "drivers".to_owned(),
             _ => called(name),
         };
         parts = if names.iter().any(|n| with(&n)) { names.iter().filter(with).map(|n| called(n)).collect() } else { names.iter().map(|_| "version".to_owned()).collect() };
@@ -1064,8 +1063,6 @@ fn name((list, id): &Key, value: &Value) -> Option<String> {
         (SETTINGS, "scan") => "Exclude during installs".to_owned(),
         (SETTINGS, "no_bookmarks") => "Bookmarks on or off".to_owned(),
         (SETTINGS, "no_auto_update") => "Look for updates".to_owned(),
-        (SETTINGS, "no_time_zone") => "Time zone and clock".to_owned(),
-        (SETTINGS, "no_desktop_icons") => "Icons on the desktop".to_owned(),
         (SETTINGS, "ready_made") => "Ready-made commands".to_owned(),
         (SETTINGS, "wallpapers") => "Wallpapers on or off".to_owned(),
         (SETTINGS, other) => capital(&other.replace('_', " ")),
@@ -1639,40 +1636,6 @@ mod tests {
         assert!(p.look().items.iter().all(|i| i.from == Some(Side::Pc) && i.trouble().is_none()));
         p.sync();
         p.same();
-    }
-
-    #[test]
-    fn saved_drivers_go_along() {
-        use crate::drivers::Saved;
-        let p = Pair::new("drivers");
-        p.put(Side::Pc, "alpha", &[("a.exe", "one")]);
-        p.sync();
-        // They're saved from the flash drive, and get to the main PC with the next sync.
-        let keep = |side: Side, model: &str, zip: &str, count: usize| {
-            let dir = p.at(side).driver(model);
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join(zip), zip).unwrap();
-            let files = vec![Record { path: zip.into(), size: zip.len() as u64, sha256: files::hash_text(zip) }];
-            p.edit(side, |b| {
-                b.drivers.retain(|d| d.id != model);
-                b.drivers.push(Saved { id: model.into(), name: capital(model), model: model.into(), date: "2026-12-12".into(), count, files });
-            });
-        };
-        keep(Side::Drive, "latitude", "drivers-01.zip", 60);
-        assert_eq!(said(&p.look()), ["Latitude Clear Some(Drive) New, 1 KB"]);
-        p.sync();
-        p.same();
-        assert_eq!(p.text(Side::Pc, "drivers\\latitude\\drivers-01.zip").as_deref(), Some("drivers-01.zip"));
-        keep(Side::Drive, "latitude", "drivers-02.zip", 63);
-        keep(Side::Pc, "ideapad", "drivers-03.zip", 1);
-        assert_eq!(said(&p.look()), ["Ideapad Clear Some(Pc) New, 1 KB", "Latitude Clear Some(Drive) Drivers, 1 KB"]);
-        p.sync();
-        p.same();
-        assert_eq!(files::list(&p.ours.driver("latitude")).unwrap(), [PathBuf::from("drivers-02.zip")], "the older zip is gone");
-        p.edit(Side::Pc, |b| b.drivers.clear());
-        p.sync();
-        assert!(p.book(Side::Drive).drivers.is_empty() && !p.theirs.driver("latitude").exists() && !p.theirs.driver("ideapad").exists());
     }
 
     /// Lists and folders that no version has yet.

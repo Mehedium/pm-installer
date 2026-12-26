@@ -1,6 +1,7 @@
 # Reads what's inside this PC. Changes nothing and never goes online.
 # Prints "#section" for each thing found, then "name<tab>value" lines. Whatever Windows doesn't
 # know is left out.
+#region Asking
 # An odd answer to one question doesn't cost the others.
 trap { continue }
 function Ask($select, $space = 'root\cimv2') {
@@ -16,6 +17,7 @@ function Say($section, $values) {
 function Reg($path, $name) {
     try { (Get-ItemProperty -LiteralPath "HKLM:\$path" -Name $name -ErrorAction Stop).$name } catch { }
 }
+#endregion
 function Day($date) { if ($date) { $date.ToString('yyyy-MM-dd') } }
 
 foreach ($c in Ask 'SELECT Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, SocketDesignation FROM Win32_Processor') {
@@ -47,12 +49,14 @@ foreach ($s in Ask 'SELECT * FROM WmiMonitorID' 'root\wmi') {
     Say 'screen' ([ordered]@{ name = $name; wide = $shape.MaxHorizontalImageSize; tall = $shape.MaxVerticalImageSize })
 }
 
+#region Disks
 $storage = 'root\Microsoft\Windows\Storage'
 foreach ($d in Ask 'SELECT * FROM MSFT_PhysicalDisk' $storage) {
     # Only administrators get an answer to this one.
     $use = try { Get-CimAssociatedInstance -InputObject $d -ResultClassName MSFT_StorageReliabilityCounter -ErrorAction Stop } catch { }
     Say 'disk' ([ordered]@{ id = $d.DeviceId; name = $d.FriendlyName; bytes = $d.Size; media = [int]$d.CimInstanceProperties['MediaType'].Value; bus = [int]$d.CimInstanceProperties['BusType'].Value; health = [int]$d.CimInstanceProperties['HealthStatus'].Value; wear = $use.Wear; hours = $use.PowerOnHours; celsius = $use.Temperature })
 }
+#endregion
 $on = @{}
 foreach ($p in Ask 'SELECT DiskNumber, DriveLetter FROM MSFT_Partition' $storage) {
     if ($p.DriveLetter -and [int]$p.DriveLetter) { $on["$($p.DriveLetter):"] = $p.DiskNumber }
@@ -68,6 +72,11 @@ foreach ($o in Ask 'SELECT * FROM Win32_OperatingSystem') {
     Say 'windows' ([ordered]@{ name = $o.Caption; version = $version; build = "$($o.BuildNumber).$(Reg $nt 'UBR')"; bits = $o.OSArchitecture; installed = Day $o.InstallDate; started = $o.LastBootUpTime.ToString('yyyy-MM-dd HH:mm'); secure = Reg 'SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled' })
 }
 foreach ($l in Ask "SELECT LicenseStatus FROM SoftwareLicensingProduct WHERE ApplicationID = '55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL") { Say 'license' ([ordered]@{ status = $l.LicenseStatus }) }
+foreach ($l in Ask 'SELECT OA3xOriginalProductKey FROM SoftwareLicensingService') { Say 'key' ([ordered]@{ asked = 1; key = $l.OA3xOriginalProductKey }) }
+# Only administrators get an answer to this one.
+foreach ($v in Ask 'SELECT * FROM Win32_EncryptableVolume' 'root\cimv2\Security\MicrosoftVolumeEncryption') {
+    if ($v.DriveLetter) { Say 'lock' ([ordered]@{ letter = $v.DriveLetter; on = $v.ProtectionStatus; state = $v.ConversionStatus }) }
+}
 
 foreach ($c in Ask 'SELECT Manufacturer, Model, Name, PCSystemType FROM Win32_ComputerSystem') { Say 'pc' ([ordered]@{ maker = $c.Manufacturer; model = $c.Model; name = $c.Name }) }
 foreach ($b in Ask 'SELECT * FROM Win32_BIOS') { Say 'bios' ([ordered]@{ serial = $b.SerialNumber; version = $b.SMBIOSBIOSVersion; date = Day $b.ReleaseDate }) }

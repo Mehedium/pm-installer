@@ -4,6 +4,7 @@
 use super::Starter;
 use super::{
     App, Check, Dialog, EditApp, EditCommand, EditShop, EditWalls, LOGO, Update, View,
+    drivers::Doing,
     links::Row,
     shop::{Behind, SiteRow},
 };
@@ -12,6 +13,9 @@ use crate::{
     book::{self, Runs},
     files::{Record, hash_text},
     bookmarks::Bookmark,
+    demo,
+    devices::Fault,
+    drivers::{self, Missing, Saved},
     guard,
     installer::Kind,
     logs,
@@ -1027,6 +1031,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         ours.apps[4].files[0].size += 1;
         theirs.shop = shop();
         theirs.bookmarks = marks();
+        theirs.drivers.push(Saved { id: "hp-250-g9".into(), name: "HP 250 G9".into(), model: "hp".into(), date: "2026-12-12".into(), count: 31, ..Saved::default() });
     };
     let first = |ours: &mut book::Book, theirs: &mut book::Book| {
         ours.apps.truncate(8);
@@ -1063,6 +1068,76 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.book.save(&book::Folders { root: theirs.clone(), ..a.folders.clone() }).unwrap();
         let look = sync::look(&a.folders, &a.book, &theirs, None).unwrap();
         a.show_sync(look, None);
+    });
+
+    // Drivers: before anything was done, what's left after that, and what's on the drive.
+    let saved = |name: &str, model: &str, count: usize, mb: u64| Saved { id: book::new_id(name, [].into_iter()), name: name.into(), model: model.into(), date: "2026-12-12".into(), count, files: vec![Record { path: "drivers.zip".into(), size: mb << 20, sha256: String::new() }] };
+    let drives = |a: &mut App, after: bool| {
+        a.book.drivers = vec![saved("Dell Latitude 5420", "dell", 63, 742), saved("LENOVO IdeaPad 3 15ITL6", "lenovo", 48, 611), saved("Intel Wi-Fi 24.90.0 Driver64 Win10 Win11", "", 9, 62), saved("HP 250 G9", "hp", 1, 5)];
+        let mut missing: Vec<Missing> = demo::laptop().into_iter().map(|device| Missing { fault: device.fault().unwrap(), saved: !after && ["A0F0", "15FC", "9A49", "0236"].iter().any(|n| device.ids[0].contains(n)), device }).collect();
+        if after {
+            missing.drain(..4);
+            missing[1].fault = Fault::Restart;
+            a.drivers.without = missing.iter().filter(|m| m.fault == Fault::NoDriver).map(|m| m.device.id.clone()).collect();
+        }
+        a.drivers.found = Some(drivers::Found { name: "Dell Latitude 5420".into(), model: "dell".into(), back: if after { 0 } else { 63 }, missing, connected: after, wifi: after });
+        a.view = View::Drivers;
+    };
+    shoot(dir, "I0-drivers", normal, 1.0, None, f, |a| drives(a, false));
+    shoot(dir, "I1-drivers-after", normal, 1.0, Some(Pos2::new(200.0, 220.0)), f, |a| drives(a, true));
+    shoot(dir, "I2-drivers-none-missing", normal, 1.0, None, f, |a| {
+        drives(a, true);
+        a.book.drivers.clear();
+        a.drivers.found.as_mut().unwrap().missing.clear();
+    });
+    shoot(dir, "I3-drivers-going", normal, 1.0, None, f, |a| {
+        drives(a, false);
+        a.drivers.job = Some((Doing::PutBack, "Putting back 12 of 63".into(), Some(0.18)));
+    });
+    shoot(dir, "I4-drivers-online", normal, 1.0, None, f, |a| {
+        drives(a, true);
+        a.drivers.job = Some((Doing::Online, "Asking Windows Update".into(), None));
+    });
+    let shelf = |a: &mut App| {
+        drives(a, true);
+        a.drivers.shelf = true;
+    };
+    shoot(dir, "I5-drivers-saved", normal, 1.0, None, f, |a| shelf(a));
+    shoot(dir, "I6-drivers-saved-empty", normal, 1.0, None, f, |a| {
+        shelf(a);
+        a.book.drivers.clear();
+    });
+    shoot(dir, "I7-smallest-drivers", (760, 560), 1.0, None, f, |a| drives(a, false));
+    shoot(dir, "I8-tiny-drivers", (456, 900), 1.0, None, f, |a| drives(a, false));
+    shoot(dir, "I9-tiny-drivers-saved", (456, 900), 1.0, None, f, |a| shelf(a));
+    for (name, n, after, asked) in [("IA-device-on-the-drive", 0, false, false), ("IB-device-not-to-find", 3, true, true), ("IC-device-broken", 6, false, false)] {
+        shoot(dir, name, normal, 1.0, None, f, |a| {
+            drives(a, after);
+            let why = a.drivers.found.as_ref().unwrap().missing[n].trouble(asked);
+            a.dialog = Some(Dialog::Trouble(why));
+        });
+    }
+    shoot(dir, "ID-delete-drivers", normal, 1.0, None, f, |a| {
+        shelf(a);
+        a.dialog = Some(Dialog::DeleteDrivers("dell-latitude-5420".into()));
+    });
+    shoot(dir, "IE-apps-while-saving-drivers", normal, 1.0, None, f, |a| {
+        a.drivers.job = Some((Doing::Save, "Saving the drivers".into(), Some(0.42)));
+    });
+    shoot(dir, "IF-tiny-drivers-going", (456, 900), 1.0, None, f, |a| {
+        drives(a, true);
+        a.drivers.job = Some((Doing::Online, "Installing Intel(R) Wi-Fi 6 AX201 160MHz".into(), Some(0.4)));
+    });
+    shoot(dir, "IG-close-while-putting-back", normal, 1.0, None, f, |a| {
+        drives(a, false);
+        a.drivers.job = Some((Doing::PutBack, "Putting back 12 of 63".into(), Some(0.18)));
+        a.dialog = Some(Dialog::CloseWhileBusy);
+    });
+    shoot(dir, "IH-device-waiting", normal, 1.0, None, f, |a| {
+        drives(a, false);
+        a.drivers.found.as_mut().unwrap().missing.iter_mut().take(1).for_each(|m| (m.fault, m.saved) = (Fault::Waiting, false));
+        let why = a.drivers.found.as_ref().unwrap().missing[0].trouble(false);
+        a.dialog = Some(Dialog::Trouble(why));
     });
     shoot(dir, "D0-apps-long-name", normal, 1.0, Some(Pos2::new(800.0, 296.0)), f, |a| tick(a, &["a:microsoft-visual-c-2015-2022-redistributable-x64"]));
 }
@@ -2167,6 +2242,69 @@ mod tests {
         // The icons are there from the first run.
         assert_eq!(second, [(Which::Bookmarks, How::Done), (Which::Icons, How::Skipped), (Which::Wallpaper, How::Done), (Which::Pins, How::Failed)]);
         assert_eq!((third[3], good, wall.as_str()), ((Which::Pins, How::Done), 1, "hills"));
+    }
+
+    #[test]
+    fn drivers_are_saved_and_put_back() {
+        let (mut app, mut hand, base) = long_app("drivers page");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let (pc, id) = (base.join("pc"), "PCI\\VEN_8086&DEV_A0F0");
+        let store = pc.join("DriverStore\\wifi_amd64_01");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("wifi.inf"), crate::inf::sample("Net", "Intel", "1/1/2024", "1.0", &[id])).unwrap();
+        let device = crate::devices::Device { id: format!("{id}\\3"), ids: vec![id.into(), format!("{id}&CC_0280")], own: 1, ..Default::default() };
+        let mut now = drivers::Pretend { name: "Maker Model".into(), model: "maker|model".into(), connected: true, devices: vec![device], ..Default::default() };
+        now.write(&pc).unwrap();
+        app.drivers.here = drivers::Here(Some(pc.clone()));
+        app.go(View::Commands);
+        hand.wait(&mut app);
+        hand.click(&mut app, 500.0, 166.0);
+        assert!(app.view == View::Drivers && app.ticked.is_empty());
+        until(&mut app, &mut hand, &|a| a.drivers.found.is_some());
+        assert!(app.drivers.found.as_ref().unwrap().missing.is_empty());
+        // Nothing to look for or to put back.
+        for x in [500.0, 892.0] {
+            hand.click(&mut app, x, FOOT);
+            assert!(app.drivers.job.is_none());
+        }
+        hand.click(&mut app, 108.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.toasts.shows("1 driver saved"));
+        assert_eq!(book::Book::load(&app.folders).0.drivers, app.book.drivers);
+
+        // A fresh Windows.
+        until(&mut app, &mut hand, &|a| !a.drivers.looking);
+        std::fs::remove_dir_all(pc.join("DriverStore")).unwrap();
+        now.devices[0].problem = 28;
+        now.write(&pc).unwrap();
+        app.devices_changed();
+        until(&mut app, &mut hand, &|a| a.drivers.found.as_ref().unwrap().back == 1);
+        hand.click(&mut app, 200.0, 240.0);
+        assert!(matches!(&app.dialog, Some(Dialog::Trouble(t)) if t.what == "Wi-Fi adapter has no driver yet" && t.fix == "Press Put back."));
+        hand.answer(&mut app, 640.0);
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.toasts.shows("1 driver put back"));
+        until(&mut app, &mut hand, &|a| a.drivers.found.as_ref().unwrap().missing.is_empty());
+
+        // Something else that's going on comes first.
+        app.check = Check::Running(1);
+        hand.click(&mut app, 108.0, FOOT - 32.0);
+        assert!(app.drivers.job.is_none() && app.toasts.shows("Wait until the file check is over"));
+        app.check = Check::Never;
+
+        hand.click(&mut app, 925.0, 50.0);
+        assert!(app.drivers.shelf);
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!(app.asks, [super::super::Ask::Drivers]);
+        hand.click(&mut app, 310.0, 118.0);
+        assert!(matches!(app.dialog, Some(Dialog::DeleteDrivers(_))));
+        hand.answer(&mut app, 595.0);
+        assert!(app.book.drivers.is_empty() && book::Book::load(&app.folders).0.drivers.is_empty());
+        until(&mut app, &mut hand, &|a| !a.folders.root.join("drivers").exists());
+        hand.press(&mut app, Key::Escape);
+        assert_eq!(app.view, View::Commands);
+        until(&mut app, &mut hand, &|a| !a.drivers.looking);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use std::{
 };
 
 /// Middle of the menu bar and of page titles.
-const HEAD: f32 = MARGIN + kit::TABS_H / 2.0;
+pub(super) const HEAD: f32 = MARGIN + kit::TABS_H / 2.0;
 /// Where a page's content starts.
 pub(super) const TOP: f32 = MARGIN + kit::TABS_H + 20.0;
 /// Buttons inside a tile, all alike.
@@ -654,19 +654,23 @@ impl App {
         self.tabs(ui, area);
         let ids: Vec<String> = self.book.commands.iter().map(|c| format!("c:{}", c.id)).collect();
         let top = self.pick_row(ui, area, &[], &ids);
-        let (mut open, mut run, mut specs) = (None, None, false);
+        let (mut open, mut run, mut built_in) = (None, None, None);
         let opened = self.opened;
         scroll(ui, area, "commands", top, area.foot - 12.0, |ui| {
-            grid(ui, area, 1 + self.book.commands.len(), 60.0, opened, |ui, i, rect| {
-                // The first one is built in, and has a page of its own instead of an output.
-                let Some(command) = i.checked_sub(1).map(|i| &self.book.commands[i]) else {
-                    let id = Id::unique("open specs");
-                    let (r, h) = kit::touch(ui, id, rect, "PC specs", true);
+            // These are built in, and have a page of their own instead of an output.
+            const BUILT_IN: [(&str, View); 2] = [("PC specs", View::Specs), ("Drivers", View::Drivers)];
+            grid(ui, area, BUILT_IN.len() + self.book.commands.len(), 60.0, opened, |ui, i, rect| {
+                let Some(command) = i.checked_sub(BUILT_IN.len()).map(|i| &self.book.commands[i]) else {
+                    let (name, page) = BUILT_IN[i];
+                    let id = Id::unique(("built in", name));
+                    let (r, h) = kit::touch(ui, id, rect, name, true);
                     kit::tile(ui, rect, h);
                     let mid = rect.center().y;
                     let (go, edge) = kit::link(ui, pos2(rect.right() - PAD + 8.0, mid), id.with("go"), "Open", 1.0);
-                    line(ui, pos2(rect.left() + PAD, mid), Align2::LEFT_CENTER, "PC specs", body(15.0), TEXT, edge - rect.left() - PAD);
-                    specs = r.clicked() || go.clicked();
+                    line(ui, pos2(rect.left() + PAD, mid), Align2::LEFT_CENTER, name, body(15.0), TEXT, edge - rect.left() - PAD);
+                    if r.clicked() || go.clicked() {
+                        built_in = Some(page);
+                    }
                     return;
                 };
                 let id = Id::unique(("command", &command.id));
@@ -691,11 +695,15 @@ impl App {
                 }
             });
         });
-        if specs {
-            if self.specs.is_empty() {
-                self.read_specs();
+        match built_in {
+            Some(View::Drivers) => return self.open_drivers(),
+            Some(page) => {
+                if self.specs.is_empty() {
+                    self.read_specs();
+                }
+                return self.go(page);
             }
-            return self.go(View::Specs);
+            None => {}
         }
         if let Some(command) = open {
             return self.open_command(command, false);

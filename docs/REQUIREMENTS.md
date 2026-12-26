@@ -20,6 +20,7 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
     shop\          the shop's logo
     websites\      the icon of each website that goes on the desktop
     wallpapers\    one folder per pair of pictures
+    drivers\       one folder per PC model, with its drivers in a zip
     stats\         installs.csv, one line per install
     sync.toml      how both sides were at the last sync
 
@@ -172,6 +173,24 @@ One folder, copied anywhere, on any drive letter.
    - What an SSD has left is only taken from where its maker is known to put it, never guessed.
 6. Copy takes all details as text, in the same order, whichever view is open.
 
+## Drivers
+
+1. The second entry on the Commands page lists the devices of this PC that don't work, by name and maker, and says why. Before it has a driver, a device is named by its numbers. A name that isn't certain is left out.
+2. Nothing depends on a brand or a model. Each device tells its own numbers, each driver says which numbers it's for, and Windows makes the final choice. The app reads a driver's list the way Windows does: only the part for 64-bit PCs and for the build of this Windows.
+3. Save drivers copies the drivers in use, and those for any device this PC has or had, straight from Windows' own store to the drive. Only drivers that came with Windows are left out, since a fresh one brings those again.
+   - There's one zip per model, or per motherboard for a PC that was put together by hand. The zip is read once more before it counts, because the original may be gone soon.
+   - Saving the same model again never loses anything. An older driver only goes when a newer one is for all the same devices.
+4. Put back works offline and installs what fits this PC.
+   - From the same model that's everything that isn't there yet.
+   - From any other model, only the best driver for a device that has none, and only by the device's own number. What works is left alone.
+   - It looks again after each round, because new devices can show up. One that fails doesn't stop the rest.
+5. Find online asks Windows Update for the devices that don't work, and only for those. Drivers with terms to agree to are left to the user.
+6. While the PC is offline and has no working Wi-Fi, the page says how to use an Android phone with a USB cable.
+7. When neither the drive nor Windows Update has a driver, the page says so, with the number to look for. It also tells apart a device that's turned off, needs a restart, waits for another device, or may be broken.
+8. Add drivers takes a zip or an .inf that someone downloaded. It has to be signed and for 64-bit Windows. Those serve any PC with that part.
+9. The app comes without drivers. The makers of network adapters don't allow others to hand theirs out, or don't say.
+10. Tests, the demo and any development build never change the drivers of the PC they run on.
+
 ## Install data
 
 1. Every install and command adds one line to `stats\installs.csv`: what kind of PC, where the app went, how long it took against the estimate, and how it ended. A command that opens a window of its own only counts until then.
@@ -232,7 +251,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 2. Without internet it carries on: no message, no wait.
 3. A new version is downloaded beside the exe and its SHA-256 is checked. It takes over when the app closes, or right away with Update now.
 4. Only the exe is ever replaced. Nothing is downloaded or replaced during an install.
-5. Apart from this, the app only goes online for the ready-made list, the download links, the icon of a website that's added to the shop's details, and to ask a time server on a PC it sets up. A command someone runs may go online by itself.
+5. Apart from this, the app only goes online for the ready-made list, the download links, the icon of a website that's added to the shop's details, to ask a time server on a PC it sets up, and to ask Windows Update for drivers when someone presses Find online. A command someone runs may go online by itself.
 
 ## Trying it out
 

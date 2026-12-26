@@ -792,6 +792,8 @@ pub enum Changed {
     Screen,
     /// A drive was plugged in or pulled out.
     Drives,
+    /// So was something else, or a device got its driver.
+    Devices,
 }
 
 static CHANGED: OnceLock<Box<dyn Fn(Changed) + Send + Sync>> = OnceLock::new();
@@ -801,10 +803,12 @@ pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
     unsafe extern "system" fn look(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
         const DBT_DEVICEARRIVAL: usize = 0x8000;
         const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+        const DBT_DEVNODES_CHANGED: usize = 0x0007;
         let changed = match message {
             WM_DISPLAYCHANGE => Some(Changed::Screen),
             WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => Some(Changed::Screen),
             WM_DEVICECHANGE if [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE].contains(&w) => Some(Changed::Drives),
+            WM_DEVICECHANGE if w == DBT_DEVNODES_CHANGED => Some(Changed::Devices),
             _ => None,
         };
         if let (Some(changed), Some(tell)) = (changed, CHANGED.get()) {

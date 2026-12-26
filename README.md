@@ -35,6 +35,7 @@ Windows asks for administrator rights each time, because installers need them. T
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
 - **Commands** for PowerShell or cmd can be saved and run after the apps. 27 ready-made ones repair Windows, check the PC and more. What they print is shown while they run.
 - **PC specs** on one page, in the same order on every PC: processor, memory, disks, graphics, screen, Windows, serial number, battery and network. Simple shows what matters, Detailed shows everything. Problems such as a missing driver stand out. Copy puts all the details on the clipboard as text.
+- **Drivers.** Save a PC's drivers before you wipe it and put them back after, without internet. The rest comes from Windows Update.
 - **Disk and battery health** as a bar with three zones: bad, caution and good. It comes from the wear of an SSD, the bad sectors of a hard disk, and what a battery still holds.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run. To change one yourself, press Open folder on the app's edit page, then Save.
 - **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back.
@@ -76,7 +77,7 @@ Keep one copy of the folder on your own PC, where adding and changing apps is qu
 
 Before anything happens it shows what goes where, what will be deleted and how large it is. Then:
 
-- **Apps, commands, bookmarks, shop details, wallpapers and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
+- **Apps, commands, bookmarks, shop details, wallpapers, saved drivers and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
 - **Logs and install data** end up on both. A log you deleted on one side goes on the other as well.
 - **PM Installer itself** goes to the drive if your PC has a newer version. If the drive has the newer one, your PC takes that first.
 
@@ -115,6 +116,20 @@ Edit or delete them as you like. Deleted ones don't come back by themselves, but
 Add command takes any script for PowerShell or cmd. Choose cmd for one that doesn't need PowerShell, since it starts sooner. Commands can't ask for anything in the app, so one with questions has to open its own window. Its time only counts until then.
 
 What a command prints also goes into the log on the drive. That includes the Windows key if you run the command that shows it.
+
+## Drivers
+
+Commands, Drivers shows every device that doesn't work, and why.
+
+- **Save drivers** before you wipe a PC. They go to the drive in one zip per model, usually a few hundred MB.
+- **Put back** installs them on the fresh Windows, without internet. For a device that still has no driver it also looks through what you saved from other models, so a Wi-Fi driver from one laptop can help another.
+- **Find online** asks Windows Update for whatever is left.
+
+It works by the numbers that every device and every driver carries, not by a list of brands, and Windows decides in the end. So it's the same for laptops and desktops of any make. What it can't do is find a driver that's neither on your drive nor in Windows Update. It then says so and shows the number to search for.
+
+Without Wi-Fi and cable, the page says how to get online with an Android phone and a USB cable.
+
+For a backup of your own, download network drivers from their makers and add them under Saved, Add drivers. It takes a zip or an .inf file, but not a setup program. PM Installer comes without any, because the makers don't let others hand them out.
 
 ## Bookmarks
 
@@ -184,7 +199,7 @@ Antivirus programs sometimes delete installers from the drive or in the middle o
 
 It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; your apps, lists, pictures, logs and settings are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
 
-It goes online for that, for the ready-made list when you press Add app, for the downloads you start yourself, for the icon of a website you add to your shop's details, and to ask a time server what time it is on a PC it sets up. Commands such as Internet check go online when you run them. It sends nothing about you or the PC.
+It goes online for that, for the ready-made list when you press Add app, for the downloads you start yourself, for the icon of a website you add to your shop's details, to ask a time server what time it is on a PC it sets up, and to ask Windows Update when you press Find online. Commands such as Internet check go online when you run them. PM Installer sends nothing about you or the PC. Windows Update is told which devices are in it, as always.
 
 ## What's in the folder
 
@@ -196,6 +211,7 @@ It goes online for that, for the ready-made list when you press Add app, for the
     shop\          your logo, if you added one
     websites\      the icons of your desktop websites
     wallpapers\    your pictures for the desktop and the lock screen
+    drivers\       the drivers you saved, one folder per model
     stats\         a line for every install
     sync.toml      how things were at the last sync
 

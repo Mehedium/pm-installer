@@ -6,7 +6,9 @@
 use crate::{
     book::{App, Book, Command, Folders, Runs, Settings, new_id},
     bookmarks::{self, Bookmark, Browser},
-    files,
+    devices::Device,
+    drivers::{self, Here, Pretend, Saved},
+    files, inf,
     installer::Kind,
     logs, profiles,
     shop::Shop,
@@ -114,7 +116,7 @@ pub mod web {
 }
 
 /// Stands in for Windows' list of installed apps.
-const KEY: &str = "Software\\PM Installer demo";
+const KEY: &str = if cfg!(test) { "Software\\PM Installer demo test" } else { "Software\\PM Installer demo" };
 static ON: AtomicBool = AtomicBool::new(false);
 
 pub fn on() -> bool {
@@ -122,7 +124,7 @@ pub fn on() -> bool {
 }
 
 fn place() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("target\\demo")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(if cfg!(test) { "target\\demo test" } else { "target\\demo" })
 }
 
 /// Holds a file to try "Add app" with.
@@ -403,7 +405,7 @@ fn old_logs(folders: &Folders) -> io::Result<()> {
 }
 
 /// A flash drive that was synced with the pretend PC, and has been to some customers since.
-fn flash_drive(ours: &Folders) -> io::Result<()> {
+fn flash_drive(ours: &Folders, saved_there: Saved) -> io::Result<()> {
     let theirs = Folders { root: place().join("flash drive\\PM Installer"), work: ours.work.clone() };
     // Skype was on both. Nobody needs it any more.
     let skype = App { id: "skype".into(), name: "Skype".into(), kind: Kind::Inno, args: "ok 3 Skype".into(), silent: true, files: vec![installer(&ours.app("skype").join("Skype setup.exe"), 21)?], file: "Skype setup.exe".into(), ..App::default() };
@@ -434,6 +436,7 @@ fn flash_drive(ours: &Folders) -> io::Result<()> {
     script(&mut book, "Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free");
     script(&mut there, "Get-Volume | Format-Table DriveLetter, SizeRemaining, Size");
     there.shop.phone = "01800-000000".into();
+    there.drivers.push(saved_there);
     for (id, usual) in [("google-chrome", 38), ("7-zip", 5), ("notepad", 8)] {
         edit(&mut there, id, &|a| a.usual = usual);
     }
@@ -453,6 +456,79 @@ fn flash_drive(ours: &Folders) -> io::Result<()> {
     // The oldest log was deleted here.
     let oldest = logs::list(ours, false).pop();
     oldest.map_or(Ok(()), |log| fs::remove_file(log.file))
+}
+
+/// What's in the pretend laptop, with a fresh Windows on it. Nobody knows the last one.
+pub fn laptop() -> Vec<Device> {
+    let device = |ids: &[&str], said: &str| Device { id: format!("{}\\3&11583659&0", ids[0]), ids: ids.iter().map(|s| (*s).to_owned()).collect(), own: 1, said: said.into(), problem: 28, ..Device::default() };
+    let pci = |vendor: &str, number: &str, class: &str, said: &str| {
+        let id = format!("PCI\\VEN_{vendor}&DEV_{number}");
+        device(&[&format!("{id}&SUBSYS_0A2E1028&REV_20"), &id, &format!("{id}&CC_{class}")], said)
+    };
+    let known = |d: Device, said: &str, inf: &str, problem: u32| Device { said: said.into(), inf: inf.into(), problem, ..d };
+    vec![
+        pci("8086", "A0F0", "0280", "Network Controller"),
+        pci("8086", "15FC", "0200", "Ethernet Controller"),
+        Device { service: "BasicDisplay".into(), ..known(pci("8086", "9A49", "0300", ""), "Microsoft Basic Display Adapter", "display.inf", 0) },
+        device(&["HDAUDIO\\FUNC_01&VEN_10EC&DEV_0236&SUBSYS_10280A2E", "HDAUDIO\\FUNC_01&VEN_10EC&DEV_0236"], "Audio Device"),
+        device(&["USB\\VID_0A5C&PID_5843", "USB\\CLASS_FF"], "58200"),
+        pci("8086", "A0EF", "1180", "PCI Data Acquisition and Signal Processing Controller"),
+        known(device(&["USB\\VID_0BDA&PID_5520", "USB\\CLASS_0E"], ""), "Integrated Webcam", "usbvideo.inf", 43),
+        pci("1234", "0001", "1300", "PCI Device"),
+    ]
+}
+
+/// Saves the drivers of two pretend laptops. The second one goes to the flash drive, where it was
+/// plugged in. The first got a fresh Windows since, and is what this PC pretends to be.
+fn laptops(ours: &Folders, theirs: &Folders, pc: &Path) -> io::Result<[Saved; 3]> {
+    let put = |laptop: &Path, folder: &str, class: &str, by: (&str, &str, &str), id: &str, megabytes: usize| {
+        let dir = laptop.join("DriverStore").join(folder);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(format!("{}.inf", folder.split('_').next().unwrap_or_default())), inf::sample(class, by.0, by.1, by.2, &[id]))?;
+        fs::write(dir.join("dummy.cat"), "Only here to try the app with.")?;
+        // Something that can't be packed any smaller, like most of what's in a driver.
+        let mut seed = 2_463_534_242u32;
+        let noise = std::iter::repeat_with(|| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        });
+        fs::write(dir.join("dummy.sys"), noise.take(megabytes << 20).collect::<Vec<u8>>())
+    };
+    let what = |t: crate::trouble::Trouble| io::Error::other(t.text());
+    let base = place().join("laptops");
+    let one = base.join("one");
+    put(&one, "netwtw08_amd64_1", "Net", ("Intel", "3/7/2024", "23.40.0.4"), "PCI\\VEN_8086&DEV_A0F0", 6)?;
+    put(&one, "e1d_amd64_2", "Net", ("Intel", "1/9/2024", "12.19.2.60"), "PCI\\VEN_8086&DEV_15FC", 2)?;
+    put(&one, "iigd_amd64_3", "Display", ("Intel", "2/20/2024", "31.0.101.5333"), "PCI\\VEN_8086&DEV_9A49", 24)?;
+    put(&one, "hdxdell_amd64_4", "Media", ("Realtek", "10/3/2023", "6.0.9581.1"), "HDAUDIO\\FUNC_01&VEN_10EC&DEV_0236", 9)?;
+    let (name, model) = ("Dell Latitude 5420".to_owned(), "dell inc.|latitude 5420".to_owned());
+    let mut now = Pretend { name, model, slow: 700, devices: laptop(), ..Pretend::default() };
+    now.online = [["USB\\VID_0A5C", "Dell ControlVault", ""], ["PCI\\VEN_8086&DEV_A0EF", "Intel Integrated Sensor", "0x80240016"]].map(|o| o.map(str::to_owned)).to_vec();
+    now.write(&one)?;
+    let dell = drivers::save(&Here(Some(one)), &[], ours, &mut |_, _| true).map_err(what)?;
+    now.write(pc)?;
+
+    let two = base.join("two");
+    put(&two, "mtkwl6_amd64_1", "Net", ("MediaTek", "4/4/2024", "3.3.0.908"), "PCI\\VEN_14C3&DEV_7961", 5)?;
+    put(&two, "u0398_amd64_2", "Display", ("AMD", "2/2/2024", "31.0.21921.1000"), "PCI\\VEN_1002&DEV_15E7", 21)?;
+    let device = |id: &str| Device { id: id.into(), ids: vec![id.into()], own: 1, problem: 28, ..Device::default() };
+    Pretend { name: "HP 250 G9".into(), model: "hp|hp 250 g9".into(), devices: vec![device("PCI\\VEN_14C3&DEV_7961"), device("PCI\\VEN_1002&DEV_15E7")], ..Pretend::default() }.write(&two)?;
+    let hp = drivers::save(&Here(Some(two)), std::slice::from_ref(&dell), theirs, &mut |_, _| true).map_err(what)?;
+
+    // To add by hand: one with a driver, and one that only has a setup program.
+    let lan = base.join("lan");
+    put(&lan, "rt640x64_amd64_1", "Net", ("Realtek", "6/6/2024", "10.72.524.2024"), "PCI\\VEN_10EC&DEV_8168", 1)?;
+    let lan = lan.join("DriverStore\\rt640x64_amd64_1");
+    let mut zip = zip::ZipWriter::new(fs::File::create(downloads().join("Realtek LAN drivers.zip"))?);
+    for name in ["rt640x64.inf", "dummy.cat", "dummy.sys"] {
+        zip.start_file(format!("WIN10/{name}"), zip::write::SimpleFileOptions::default())?;
+        zip.write_all(&fs::read(lan.join(name))?)?;
+    }
+    zip.finish()?;
+    let intel = drivers::add(&lan.join("rt640x64.inf"), std::slice::from_ref(&dell), ours, &mut |_, _| true).map_err(what)?;
+    Ok([dell, Saved { name: "Realtek LAN".into(), ..intel }, hp])
 }
 
 /// Builds the pretend drive and points the app at it.
@@ -548,7 +624,7 @@ pub fn set_up() -> io::Result<()> {
     let pair = Pair { pictures: [0, 1].map(|i: usize| Some(downloads().join(pictures[i].0))), ..Pair::default() };
     let wallpapers = walls::keep(&[pair], &[], &folders).map_err(|t| io::Error::other(t.what))?;
     let settings = Settings { main_folder: main.to_string_lossy().into_owned(), password: "1234".into(), ..Settings::default() };
-    let mut book = Book { settings, shop, apps, commands, bookmarks, websites, wallpapers };
+    let mut book = Book { settings, shop, apps, commands, bookmarks, websites, wallpapers, drivers: Vec::new() };
     starter::stock(&mut book);
     book.save(&folders)?;
     fs::write(downloads().join("Bookmarks to import.html"), bookmarks::html(&[mark("YouTube", "https://www.youtube.com/", ""), mark("Wikipedia", "https://www.wikipedia.org/", ""), mark("Speed test", "https://fast.com/", "Tools")]))?;
@@ -568,7 +644,11 @@ pub fn set_up() -> io::Result<()> {
     installer(&downloads().join("Paint Tool setup.exe"), 12)?;
     zipped(&downloads().join("Sketch pad.zip"), &["Sketch pad/Sketch pad portable.exe", "Sketch pad/tools/Converter portable.exe"])?;
     old_logs(&folders)?;
-    flash_drive(&folders)?;
+    let theirs = Folders { root: place().join("flash drive\\PM Installer"), work: folders.work.clone() };
+    let [dell, lan, hp] = laptops(&folders, &theirs, &pc)?;
+    book.drivers = vec![dell, lan];
+    book.save(&folders)?;
+    flash_drive(&folders, hp)?;
     register("VLC media player");
     unsafe {
         env::set_var("PM_INSTALLER_ROOT", &folders.root);
@@ -582,10 +662,44 @@ pub fn set_up() -> io::Result<()> {
 
 /// Deletes everything the demo made.
 pub fn clear() {
-    for dir in ["drive", "flash drive", "main PC", "downloads", "downloads newer", "this PC"] {
+    for dir in ["drive", "flash drive", "main PC", "downloads", "downloads newer", "this PC", "laptops"] {
         let _ = fs::remove_dir_all(place().join(dir));
     }
     let _ = fs::remove_file(place().join("excluded"));
     let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(KEY);
     let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(format!("{KEY} PC"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashSet, sync::atomic::AtomicBool};
+
+    /// The dummy data does what it's there to show. By itself, since other tests don't expect a demo.
+    #[test]
+    #[ignore = "has to run alone"]
+    fn the_pretend_laptop_gets_its_drivers() {
+        set_up().unwrap();
+        let folders = Folders { root: place().join("drive"), work: place().join("this PC\\work") };
+        let (book, trouble) = Book::load(&folders);
+        assert!(trouble.is_none() && book.drivers.len() == 2);
+        let here = Here(Some(place().join("this PC")));
+        let (packs, bad) = drivers::packs(&book.drivers, &folders);
+        assert!(bad.is_empty());
+        let found = drivers::look(&here, &packs, &HashSet::new());
+        assert_eq!((found.missing.len(), found.back, found.connected, found.missing.iter().filter(|m| m.saved).count()), (8, 4, false, 4));
+        let go = || drivers::online(&here, &folders.work, &AtomicBool::new(false), &mut |_, _| {});
+        assert!(go().is_err(), "it's offline until its Wi-Fi works");
+        let came = drivers::put_back(&here, &packs, &folders, &mut |_, _| true);
+        assert_eq!((came.added, came.restart, came.troubles.len()), (4, true, 0));
+        let came = go().unwrap();
+        assert_eq!((came.added, came.troubles.len(), came.without.len()), (1, 1, 2));
+        assert_eq!(drivers::look(&here, &packs, &HashSet::new()).missing.len(), 3);
+        let lan = drivers::add(&downloads().join("Realtek LAN drivers.zip"), &book.drivers, &folders, &mut |_, _| true).unwrap();
+        assert_eq!((lan.name.as_str(), lan.count), ("Realtek LAN drivers", 1));
+        let crate::sync::Look::Plan(plan) = crate::sync::look(&folders, &book, &place().join("flash drive\\PM Installer"), None).unwrap() else { panic!("nothing newer is on it") };
+        assert!(plan.items.iter().any(|i| i.name == "HP 250 G9" && i.trouble().is_none()));
+        clear();
+        let _ = fs::remove_dir(place());
+    }
 }

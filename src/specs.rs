@@ -133,6 +133,20 @@ pub fn text(blocks: &[Block]) -> String {
     out.trim_end().replace('\n', "\r\n")
 }
 
+/// What a maker wrote in the BIOS, or nothing if it's only filler.
+pub fn known(value: &str) -> &str {
+    const FILLER: [&str; 13] = ["to be filled by o.e.m.", "default string", "system serial number", "system product name", "system manufacturer", "system version", "not specified", "not applicable", "none", "unknown", "n/a", "o.e.m.", "undefined"];
+    let (value, lower) = (value.trim(), value.trim().to_lowercase());
+    if FILLER.contains(&lower.as_str()) || lower.chars().all(|c| c == '0' || c == ' ') || lower == "123456789" { "" } else { value }
+}
+
+pub fn maker_and_model(maker: &str, model: &str) -> String {
+    let short = maker.split(',').next().unwrap_or_default().to_owned();
+    let short = [" Inc.", " Inc", " Corporation", " Corp.", " Co.", " International", " Technology"].iter().fold(short, |s, end| s.strip_suffix(end).map(str::to_owned).unwrap_or(s));
+    // Many makers put their own name in the model as well.
+    if model.to_lowercase().starts_with(&short.to_lowercase()) { model.to_owned() } else { format!("{short} {model}").trim().to_owned() }
+}
+
 /// One thing the script found.
 struct Found<'a>(HashMap<&'a str, &'a str>);
 
@@ -140,9 +154,7 @@ impl Found<'_> {
     /// Empty when Windows doesn't know. Makers leave all kinds of filler in these.
     fn text(&self, name: &str) -> String {
         let value = self.0.get(name).copied().unwrap_or_default();
-        const FILLER: [&str; 13] = ["to be filled by o.e.m.", "default string", "system serial number", "system product name", "system manufacturer", "system version", "not specified", "not applicable", "none", "unknown", "n/a", "o.e.m.", "undefined"];
-        let lower = value.to_lowercase();
-        if FILLER.contains(&lower.as_str()) || lower.chars().all(|c| c == '0' || c == ' ') || lower == "123456789" { String::new() } else { value.to_owned() }
+        known(value).to_owned()
     }
 
     /// 0 when Windows doesn't know.
@@ -494,13 +506,7 @@ fn blocks(raw: &str) -> Vec<Block> {
     }
 
     let (pc, bios, board) = (one("pc"), one("bios"), one("board"));
-    let maker = |f: &Found| {
-        let short = f.text("maker").split(',').next().unwrap_or_default().to_owned();
-        let short = [" Inc.", " Inc", " Corporation", " Corp.", " Co.", " International", " Technology"].iter().fold(short, |s, end| s.strip_suffix(end).map(str::to_owned).unwrap_or(s));
-        let model = f.text("model");
-        // Many makers put their own name in the model as well.
-        if model.to_lowercase().starts_with(&short.to_lowercase()) { model } else { format!("{short} {model}").trim().to_owned() }
-    };
+    let maker = |f: &Found| maker_and_model(&f.text("maker"), &f.text("model"));
     let (serial, main) = (bios.text("serial"), maker(board));
     add(Glyph::Pc, "PC", maker(pc), (if serial.is_empty() { main.clone() } else { format!("Serial number {serial}") }, false), vec![
         Row::Fact("Name", pc.0.get("name").copied().unwrap_or_default().to_owned()),

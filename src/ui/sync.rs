@@ -104,6 +104,7 @@ fn picture(item: &Item) -> Picture {
         (_, "bookmark") => Picture::Drawn(Glyph::Bookmark),
         (_, "website") => Picture::Drawn(Glyph::Globe),
         (_, "wallpaper") => Picture::Drawn(Glyph::Picture),
+        (_, "driver") => Picture::Drawn(Glyph::Processor),
         (_, "settings") => Picture::Drawn(Glyph::Sliders),
         _ => Picture::Drawn(Glyph::Folder),
     }
@@ -146,8 +147,9 @@ fn groups(plan: &Plan, going: bool) -> Vec<Group> {
     all
 }
 
-/// Everything that went wrong, as one message.
-fn together(mut all: Vec<(String, Trouble)>) -> Option<Trouble> {
+/// Everything that went wrong, as one message. `what` is what to call it, and `rest` goes behind the
+/// names.
+pub(super) fn together(mut all: Vec<(String, Trouble)>, what: &str, rest: &str, fix: &str) -> Option<Trouble> {
     if all.len() < 2 {
         return all.pop().map(|(_, why)| why);
     }
@@ -163,7 +165,7 @@ fn together(mut all: Vec<(String, Trouble)>) -> Option<Trouble> {
         names.push(format!("{} more", count - 4));
     }
     let detail = all.iter().map(|(name, why)| format!("{name}: {}", why.text())).collect::<Vec<_>>().join("\n\n");
-    Some(Trouble { detail, ..Trouble::new(format!("{} weren't synced", plural(all.len(), "thing")), format!("{}. The rest is the same on both sides now.", listed(&names)), "Look at the details, put it right and sync again.") })
+    Some(Trouble { detail, ..Trouble::new(what, format!("{}.{rest}", listed(&names)), fix) })
 }
 
 impl App {
@@ -366,7 +368,8 @@ impl App {
         if self.view == View::Sync {
             self.back(View::Maintenance);
         }
-        match out.trouble.or_else(|| together(out.left_out)) {
+        let what = format!("{} weren't synced", plural(out.left_out.len(), "thing"));
+        match out.trouble.or_else(|| together(out.left_out, &what, " The rest is the same on both sides now.", "Look at the details, put it right and sync again.")) {
             Some(why) => self.complain(why),
             None => {
                 if let Some(found) = &mut self.sync.found {

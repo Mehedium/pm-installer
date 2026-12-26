@@ -9,12 +9,15 @@ mod book;
 mod bookmarks;
 #[cfg(feature = "dev")]
 mod demo;
+mod devices;
+mod drivers;
 mod eta;
 mod files;
 mod folder;
 mod guard;
 mod health;
 mod icons;
+mod inf;
 mod installer;
 mod logs;
 mod net;
@@ -73,6 +76,7 @@ enum Nudge {
     Screen,
     /// A drive was plugged in or pulled out.
     Drives,
+    Devices,
 }
 
 struct Host {
@@ -284,6 +288,7 @@ impl Host {
                 ui::Ask::Installer => dialog.add_filter("Installers", &["exe", "msi", "msix", "appx", "msixbundle", "appxbundle", "bat", "cmd", "zip"]).pick_file(),
                 ui::Ask::Logo => dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "gif", "ico"]).pick_file(),
                 ui::Ask::Wallpaper(_, place) => dialog.set_title(["Picture for the desktop", "Picture for the lock screen"][place]).add_filter("Pictures", &pictures::KINDS).pick_file(),
+                ui::Ask::Drivers => dialog.add_filter("Drivers", &["zip", "inf"]).pick_file(),
                 ui::Ask::Bookmarks => dialog.add_filter("Bookmarks", &["html", "htm"]).pick_file(),
                 ui::Ask::MainFolder => dialog.set_title("PM Installer folder on the main PC").set_directory(self.app.main_folder()).pick_folder(),
             };
@@ -319,6 +324,7 @@ impl ApplicationHandler<Nudge> for Host {
                 _ = tell.send_event(match changed {
                     win::Changed::Screen => Nudge::Screen,
                     win::Changed::Drives => Nudge::Drives,
+                    win::Changed::Devices => Nudge::Devices,
                 })
             });
         }
@@ -342,6 +348,7 @@ impl ApplicationHandler<Nudge> for Host {
             Nudge::Wake(at) => self.wake_at(Some(at)),
             Nudge::Screen => self.unsettled = true,
             Nudge::Drives => self.app.look_for_drive(),
+            Nudge::Devices => self.app.devices_changed(),
         }
     }
 

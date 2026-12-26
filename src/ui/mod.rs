@@ -2,6 +2,7 @@
 
 mod bookmarks;
 mod commands;
+mod drivers;
 pub mod kit;
 mod license;
 mod links;
@@ -38,6 +39,7 @@ use crate::{
 };
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
+use drivers::{Doing, Drivers};
 use license::{Bar, Taken};
 use links::{Fetch, Updates};
 use shop::{Behind, SiteRow};
@@ -76,6 +78,7 @@ pub enum View {
     Wallpapers,
     Bookmarks,
     Specs,
+    Drivers,
     Logs,
     Log,
     /// What's different on the flash drive.
@@ -92,6 +95,8 @@ pub enum Ask {
     Wallpaper(usize, usize),
     Bookmarks,
     MainFolder,
+    /// A zip with drivers in it, or the .inf of one.
+    Drivers,
 }
 
 enum Msg {
@@ -140,6 +145,13 @@ enum Msg {
     /// What a sync is at, and how much is done.
     Syncing(String, f32),
     Synced(Box<crate::sync::Outcome>),
+    /// What doesn't work on this PC, and the drivers on the drive.
+    Devices(Box<crate::drivers::Found>, Arc<drivers::Read>),
+    /// There's a network now.
+    Connected,
+    /// What's going on with the drivers, and how much is done.
+    Driving(String, Option<f32>),
+    Driven(Box<drivers::Done>),
     /// The newer version from the flash drive is beside this one.
     Taken(Result<String, Trouble>),
 }
@@ -159,6 +171,7 @@ enum Update {
 enum Dialog {
     DeleteApp(String),
     DeleteCommand(String),
+    DeleteDrivers(String),
     CloseWhileBusy,
     Restart,
     CancelOne(usize),
@@ -363,6 +376,7 @@ pub struct App {
     /// How long the ticked ones will take, and which ones those were.
     estimate: Option<(BTreeSet<String>, f32)>,
     sync: Sync,
+    drivers: Drivers,
     update: Update,
     /// The user is waiting for the answer, so a failure has to be shown.
     update_asked: bool,
@@ -466,6 +480,7 @@ impl App {
             doubtful: BTreeSet::new(),
             estimate: None,
             sync: Sync::default(),
+            drivers: Drivers::default(),
             update: Update::Never,
             update_asked: false,
             busy_flag: Arc::default(),
@@ -525,6 +540,9 @@ impl App {
         self.unseen &= view != View::Maintenance;
         if view == View::Maintenance {
             self.look_for_drive();
+        }
+        if view == View::Drivers {
+            self.look_at_drivers();
         }
         self.opened = self.ctx.input(|i| i.time);
         self.ctx.memory_mut(|m| m.stop_text_input());
@@ -964,6 +982,10 @@ impl App {
                 Msg::Syncing(name, share) => self.sync_step(name, share),
                 Msg::Synced(out) => self.synced(*out),
                 Msg::Taken(result) => self.taken(result),
+                Msg::Devices(found, read) => self.devices_seen(*found, read),
+                Msg::Connected => self.look_at_drivers(),
+                Msg::Driving(said, share) => self.driving(said, share),
+                Msg::Driven(done) => self.driven(*done),
                 Msg::Checked(n) => self.check = Check::Running(n),
                 Msg::Result(problems) => {
                     self.doubtful.extend(problems.iter().filter(|p| p.trouble.what == "Changed").filter_map(|p| p.file.as_ref()).map(|(id, _)| id.clone()));
@@ -1324,6 +1346,7 @@ impl App {
             }
             Ask::Wallpaper(pair, place) => self.wall_picked(pair, place, path),
             Ask::Bookmarks => self.import_bookmarks(&path),
+            Ask::Drivers => self.drive(Doing::Add(path)),
             Ask::MainFolder => {
                 let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Copying) else { return };
                 self.book.settings.main_folder = path.to_string_lossy().into_owned();
@@ -1392,6 +1415,7 @@ impl App {
             View::Wallpapers => self.walls_page(ui, area),
             View::Bookmarks => self.bookmarks_page(ui, area),
             View::Specs => self.specs_page(ui, area),
+            View::Drivers => self.drivers_page(ui, area),
             View::Logs => self.logs_page(ui, area),
             View::Log => self.log_page(ui, area),
             View::Sync => self.sync_page(ui, area),
@@ -1415,6 +1439,13 @@ impl App {
         let (title, body, other, yes, look) = match dialog {
             Dialog::DeleteApp(id) => (format!("Delete {}?", name(id)), "Its files are deleted from the drive too.".into(), "Cancel", "Delete", Look::Danger),
             Dialog::DeleteCommand(id) => (format!("Delete {}?", name(id)), String::new(), "Cancel", "Delete", Look::Danger),
+            Dialog::DeleteDrivers(id) => {
+                let saved = self.book.drivers.iter().find(|s| s.id == *id);
+                let of_a_pc = saved.is_some_and(|s| !s.model.is_empty());
+                (format!("Delete the drivers of {}?", saved.map_or("", |s| s.name.as_str())), if of_a_pc { "If that PC was wiped since, they can't be saved again.".into() } else { String::new() }, "Cancel", "Delete", Look::Danger)
+            }
+            Dialog::CloseWhileBusy if matches!(self.drivers.job, Some((Doing::PutBack | Doing::Online, ..))) => ("Close while drivers are being installed?".into(), "The ones that are in already stay. The one it's at may not work until it's installed again.".into(), "Keep going", "Close", Look::Danger),
+            Dialog::CloseWhileBusy if matches!(self.drivers.job, Some((Doing::Save, ..))) => ("Close while the drivers are being saved?".into(), "They won't be on the drive.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if self.syncing() => ("Close while it's still syncing?".into(), "What was copied already stays. The next sync goes on from there.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy if !self.busy() => ("Close while it's still working?".into(), "What isn't finished is thrown away. Installers that were there before stay.".into(), "Keep going", "Close", Look::Danger),
             Dialog::CloseWhileBusy => ("Close while it's still working?".into(), "What isn't finished is cancelled. Apps that are halfway may leave parts behind.".into(), "Keep going", "Close", Look::Danger),
@@ -1507,6 +1538,7 @@ impl App {
                 self.save();
                 self.go(View::Commands);
             }
+            (Dialog::DeleteDrivers(id), true) => self.delete_drivers(&id),
             (Dialog::CloseWhileBusy, true) => self.end(),
             (Dialog::CloseWhileBusy, false) => self.relaunch = false,
             (Dialog::CancelOne(index), true) => _ = self.queue.as_ref().map(|q| q.cancel(index)),

@@ -9,7 +9,7 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 | 3 | Shop and PC setup | Done on 26-12-2026, not released yet |
 | 4 | Commands and license copying | Done on 26-12-2026, not released yet |
 | 5 | PC specs and battery | Done on 26-12-2026, not released yet |
-| 6 | Drivers | Not started |
+| 6 | Drivers | Done on 26-12-2026, not released yet |
 | 7 | Bloat remover and speed | Not started |
 
 ## Rules for every chat
@@ -170,6 +170,30 @@ What later phases need to know:
 5. **A small pack with only network drivers** as a backup. Its size and licence have to be checked before anything is built.
 6. Say plainly when a device has no driver to find or may be broken.
 
+Asked by the user while it was built: it has to work with any mix of parts, laptop or desktop, or it may be scrapped. So it goes by numbers only and knows no models.
+
+What was checked on the dev PC, only by reading:
+
+- What `src/inf.rs` reads from the drivers that came with Windows was compared with Windows' own index of them: all 5,561 numbers were found, and none too many.
+- All 183 devices with a driver matched the driver Windows uses for them.
+- Everything worth keeping of this PC, 39 drivers with 2.5 GB, was packed into 789 MB in 28 s on its own disk and read back. A weak laptop and a flash drive need minutes. The graphics driver is most of it.
+
+Point 5, the pack with only network drivers, isn't in the app:
+
+- Intel's Wi-Fi drivers for administrators are 62 MB, but their licence doesn't allow handing them out with a public program.
+- Realtek's network drivers are 3 to 12 MB each and come without any licence text.
+- Instead, drivers someone downloaded can be added under Saved, and the network drivers of every saved PC serve all others.
+
+What later phases need to know:
+
+- `src/devices.rs` lists devices and says what's wrong with each. `src/inf.rs` reads which devices a driver is for. `src/drivers.rs` saves, puts back and asks Windows Update. The page is `src/ui/drivers.rs`.
+- A development build refuses to install any driver on a real PC. Tests and the demo use a folder that stands in for one, `Pretend`.
+- Drivers are copied from Windows' store directly instead of with `pnputil /export-driver`, because that way each file is only read once. They're put back with `pnputil /add-driver /install`.
+- `[[driver]]` is a list with an `id` and `files`, so sync takes it along. The file check leaves it out: a damaged zip is noticed when the page opens or while it's unpacked.
+- The Commands page has two entries of its own now, `BUILT_IN` in `src/ui/pages.rs`. A third needs one more line there.
+- `devices::list` is quick enough to ask on a page. For phase 7: drivers must never be on the list of what to remove.
+- Only a shop PC can show: the whole way from Save drivers through a wipe to Put back, best on two laptops of different makes and one desktop; a Wi-Fi driver from one model on another; that Windows asks nothing in between; Find online after a wipe; USB tethering on a fresh Windows; a restart in between; and how long saving takes on a weak laptop.
+
 ## Phase 7: Bloat remover and speed
 
 1. **A page to tick what to remove.** Nothing goes by itself or during a run. Preinstalled apps go for this user and for new ones. Trial antivirus goes through its own uninstaller. Store, Defender, drivers and what Windows needs are never on the list.
@@ -198,3 +222,12 @@ Phase 5:
 - Switch to Detailed and back. The order stays the same.
 - Plug in a flash drive and press Read again: its card is last among the disks, lighter and with a blue icon.
 - Press Copy in the simple view and paste it somewhere: all details are there.
+
+Phase 6:
+
+- Commands, Drivers: a pretend laptop after a wipe, offline, with eight devices that don't work.
+- Press Details on a few of them.
+- Put back: four drivers come back one by one, and Wi-Fi works again. It offers a restart, which is pretend.
+- Find online: one driver is found, one fails, and the last device has none to find.
+- Saved: delete one, then Add drivers with "Realtek LAN drivers.zip" from the pretend downloads.
+- Sync with the pretend flash drive: the drivers of an HP come along.

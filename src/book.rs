@@ -1,6 +1,6 @@
 //! `apps.toml`: the list of apps and commands, and the folders beside the exe.
 
-use crate::{bookmarks::Bookmark, files, installer::Kind, shop::Shop, sites::Website, trouble::Trouble, walls::Wallpaper};
+use crate::{bookmarks::Bookmark, drivers::Saved, files, installer::Kind, shop::Shop, sites::Website, trouble::Trouble, walls::Wallpaper};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -24,6 +24,9 @@ pub struct Book {
     pub websites: Vec<Website>,
     #[serde(rename = "wallpaper", skip_serializing_if = "Vec::is_empty")]
     pub wallpapers: Vec<Wallpaper>,
+    /// From before the Windows of each model was wiped, and some that were added by hand.
+    #[serde(rename = "driver", skip_serializing_if = "Vec::is_empty")]
+    pub drivers: Vec<Saved>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -240,6 +243,11 @@ impl Folders {
         self.root.join("wallpapers").join(id)
     }
 
+    /// Holds a zip with drivers.
+    pub fn driver(&self, id: &str) -> PathBuf {
+        self.root.join("drivers").join(id)
+    }
+
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -278,6 +286,7 @@ impl Book {
         let odd = book.websites.iter().find(|w| !plain(&w.id)).map(|w| &w.name);
         let empty = |name: &str| name.is_empty();
         let odd = odd.or(book.wallpapers.iter().find(|w| !plain(&w.id) || ![&w.desktop, &w.lock].into_iter().all(|n| empty(n) || plain(n)) || !w.files.iter().all(|f| plain(&f.path))).map(|w| &w.name));
+        let odd = odd.or(book.drivers.iter().find(|d| !plain(&d.id) || !d.files.iter().all(|f| plain(&f.path))).map(|d| &d.name));
         if let Some(name) = odd {
             return Err(format!("{name} points outside its folder"));
         }
@@ -378,6 +387,7 @@ mod tests {
             bookmarks: vec![Bookmark { name: "Banks & \"more\"".into(), address: "https://example.com/?a=1&b=2".into(), folder: "Money/Banks".into() }],
             websites: vec![Website { id: "shop".into(), name: "The \"shop\"".into(), address: "https://example.com/?a=1".into() }],
             wallpapers: vec![Wallpaper { id: "hills".into(), name: "Hills".into(), desktop: "desktop.jpg".into(), lock: String::new(), files: vec![files::Record { path: "desktop.jpg".into(), size: 7, sha256: "02".into() }] }],
+            drivers: vec![Saved { id: "latitude".into(), name: "Dell Latitude 5420".into(), model: "dell inc.|latitude 5420".into(), date: "2026-12-12".into(), count: 63, files: vec![files::Record { path: "drivers-03.zip".into(), size: 9, sha256: "03".into() }] }],
         }
     }
 
@@ -420,6 +430,7 @@ mod tests {
             refused(&book)
         };
         assert!(!changed(&|_| {}) && changed(&|b| b.websites[0].id = "..".into()) && changed(&|b| b.wallpapers[0].id = "a\\b".into()));
+        assert!(changed(&|b| b.drivers[0].id = "..".into()) && changed(&|b| b.drivers[0].files[0].path = "..\\x.zip".into()));
         assert!(changed(&|b| b.wallpapers[0].desktop = "..\\a.jpg".into()) && changed(&|b| b.wallpapers[0].files[0].path = "C:\\a.jpg".into()));
     }
 

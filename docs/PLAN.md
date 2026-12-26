@@ -6,7 +6,7 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 |---|---|---|
 | 1 | Quick fixes | Done on 26-12-2026, not released yet |
 | 2 | Sync between the main PC and the flash drive | Done on 26-12-2026, not released yet |
-| 3 | Shop and PC setup | Not started |
+| 3 | Shop and PC setup | Done on 26-12-2026, not released yet |
 | 4 | Commands and license copying | Not started |
 | 5 | PC specs and battery | Not started |
 | 6 | Drivers | Not started |
@@ -65,7 +65,7 @@ What later phases need to know:
 
 - `src/sync.rs` compares and copies, `src/ui/sync.rs` is the card and the page. It reads `apps.toml` as plain TOML, so most new data needs nothing from it:
   - **A list whose entries have an `id`** (`[[driver]]`) is compared entry by entry. If an entry has `files` with `path`, `size` and `sha256`, those lie in a folder named after the list with an s, then the id: `drivers\<id>`. This suits the drivers of phase 6: the hashes are stored, so a large library isn't read again to compare it.
-  - **Any other table or list** (`[wallpaper]`) is compared as one thing, together with all files in the folder of the same name. This suits the desktop websites and wallpapers of phase 3. Their files are read each time, so keep it small.
+  - **Any other table or list** is compared as one thing, together with all files in the folder of the same name. Their files are read each time, so keep it small. Nothing uses this yet.
   - **A setting** in `[settings]` counts by itself.
   - Anything outside of that, such as another file beside `apps.toml`, isn't synced.
 - What a run learns by itself has to be named in `LEARNED` in `src/sync.rs`, and a setting that belongs to one side only in `OWN`. Otherwise it counts as a change.
@@ -87,6 +87,19 @@ What later phases need to know:
    - The desktop also works on Windows that isn't activated.
    - The lock screen is uncertain on Home, Pro and PCs that aren't activated, and the usual way may stop the customer from changing it. Test it on a shop PC first. If it can't be done without locking the setting, tell the user before building it in.
 5. All of it can be removed again with Remove from this PC, like the shop details today.
+
+What later phases need to know:
+
+- `src/setup.rs` puts Windows right, `src/sites.rs` does the websites, `src/walls.rs` the wallpapers, `src/pictures.rs` reads any picture at any size. Their pages and the lock are in `src/ui/shop.rs`.
+- What was there before is written down on the PC through `Places::note_down` in `src/shop.rs`, and `Places::clear` puts it back. Anything new that changes a customer's Windows does the same, so Remove from this PC covers it. The speed switches of phase 7 need this.
+- `Places::mine` is false when the PC is used by another account than the administrator's. Whatever is personal, such as the desktop, is left alone then. `Places::personal` opens that account's part of the registry, and a pretend one in tests.
+- A new step after the installs is a `Which` with a function that gives back `Came`: done, or nothing to do, each with a line for the log.
+- The clock can be put right with `setup::clock`. The command "sync the clock" of phase 4 can use it instead of a script.
+- A page or switch behind the password goes through `App::enter` with its own `Behind`.
+- Websites and wallpapers are lists with an `id`, so sync takes them along like apps.
+- The time zone and the desktop icons are on for everyone who uses the public program. The README says how to turn off the time zone outside Bangladesh.
+- The lock screen is set the way Settings does it, never through the policy that locks it. Only a shop PC can show whether Windows accepts that on Home, on Pro and when it isn't activated. If it doesn't, ask the user whether to keep the lock screen picture at all.
+- Only a shop PC can show the rest too: the time zone and a clock that's far off, both icons without a restart, a website in the default browser, the desktop picture after a restart, and that Remove from this PC brings everything back.
 
 ## Phase 4: Commands and license copying
 

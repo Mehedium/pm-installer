@@ -13,7 +13,6 @@ use crate::{
     bookmarks::Bookmark,
     eta,
     queue::{Job, State},
-    shop::Shop,
     steps::How,
     tasks,
 };
@@ -157,7 +156,8 @@ impl App {
         let command = self.unsaved_command().map(|name| (format!("{} isn't saved yet", if name.is_empty() { "The command" } else { name }), View::EditCommand));
         let shop = self.unsaved_shop().then(|| ("The shop details aren't saved yet".to_owned(), View::EditShop));
         let bookmarks = self.unsaved_bookmarks().then(|| ("The bookmarks aren't saved yet".to_owned(), View::Bookmarks));
-        [command, shop, bookmarks].into_iter().flatten().map(|(said, page)| Work { said, share: None, page, wait: None })
+        let walls = self.unsaved_walls().then(|| ("The wallpapers aren't saved yet".to_owned(), View::Wallpapers));
+        [command, shop, bookmarks, walls].into_iter().flatten().map(|(said, page)| Work { said, share: None, page, wait: None })
     }
 
     /// The name of the command that would be lost without its page. It may not have one yet.
@@ -169,11 +169,6 @@ impl App {
             None => name.is_empty() && command.script.trim().is_empty() && command.presets.is_empty(),
         };
         (!same || !edit.preset.trim().is_empty()).then_some(name)
-    }
-
-    pub(super) fn unsaved_shop(&self) -> bool {
-        // The switch for all of it isn't on that page.
-        self.edit_shop.as_ref().is_some_and(|e| e.logo.is_some() || Shop { paused: self.book.shop.paused, ..e.shop.clone() } != self.book.shop)
     }
 
     pub(super) fn unsaved_bookmarks(&self) -> bool {

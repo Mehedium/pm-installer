@@ -1,6 +1,6 @@
 //! `apps.toml`: the list of apps and commands, and the folders beside the exe.
 
-use crate::{bookmarks::Bookmark, files, installer::Kind, shop::Shop, trouble::Trouble};
+use crate::{bookmarks::Bookmark, files, installer::Kind, shop::Shop, sites::Website, trouble::Trouble, walls::Wallpaper};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -19,6 +19,11 @@ pub struct Book {
     pub commands: Vec<Command>,
     #[serde(rename = "bookmark", skip_serializing_if = "Vec::is_empty")]
     pub bookmarks: Vec<Bookmark>,
+    /// They get a shortcut on the desktop.
+    #[serde(rename = "website", skip_serializing_if = "Vec::is_empty")]
+    pub websites: Vec<Website>,
+    #[serde(rename = "wallpaper", skip_serializing_if = "Vec::is_empty")]
+    pub wallpapers: Vec<Wallpaper>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -37,6 +42,19 @@ pub struct Settings {
     /// The bookmarks are filled in, but no browser gets them for now.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_bookmarks: bool,
+    /// Opens the shop's own pages. A light lock against curious hands, not against someone who
+    /// can open this file. Empty for none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    /// The time zone and the clock stay as they are.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_time_zone: bool,
+    /// So do the icons on the desktop.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_desktop_icons: bool,
+    /// Every PC gets one of the wallpapers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wallpapers: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -186,6 +204,16 @@ impl Folders {
         self.apps().join(id)
     }
 
+    /// Holds the icon of a website.
+    pub fn website(&self, id: &str) -> PathBuf {
+        self.root.join("websites").join(id)
+    }
+
+    /// Holds a pair of wallpapers.
+    pub fn wallpaper(&self, id: &str) -> PathBuf {
+        self.root.join("wallpapers").join(id)
+    }
+
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -218,6 +246,14 @@ impl Book {
             if !inside || app.id.contains(['\\', '/']) {
                 return Err(format!("{} points outside its folder", app.name));
             }
+        }
+        // These have no folders inside theirs.
+        let plain = |name: &str| files::stays_inside(name) && !name.contains(['\\', '/']);
+        let odd = book.websites.iter().find(|w| !plain(&w.id)).map(|w| &w.name);
+        let empty = |name: &str| name.is_empty();
+        let odd = odd.or(book.wallpapers.iter().find(|w| !plain(&w.id) || ![&w.desktop, &w.lock].into_iter().all(|n| empty(n) || plain(n)) || !w.files.iter().all(|f| plain(&f.path))).map(|w| &w.name));
+        if let Some(name) = odd {
+            return Err(format!("{name} points outside its folder"));
         }
         Ok(book)
     }
@@ -293,7 +329,7 @@ mod tests {
     fn sample() -> Book {
         let script = "Write-Output 'hi'\nexit 3\n".to_owned();
         Book {
-            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true, drive_speed: 31, scan: true, no_bookmarks: true },
+            settings: Settings { main_folder: "D:\\PM Installer".into(), no_auto_update: true, drive_speed: 31, scan: true, no_bookmarks: true, password: "a \"b\"".into(), no_time_zone: true, no_desktop_icons: true, wallpapers: true },
             shop: Shop { name: "The \"shop\"".into(), phone: "01700-000000".into(), ..Shop::default() },
             apps: vec![App {
                 id: "7-zip".into(),
@@ -313,6 +349,8 @@ mod tests {
             }],
             commands: vec![Command { id: "x".into(), name: "X".into(), sha256: files::hash_text(&script), script, presets: vec![], usual: 0 }],
             bookmarks: vec![Bookmark { name: "Banks & \"more\"".into(), address: "https://example.com/?a=1&b=2".into(), folder: "Money/Banks".into() }],
+            websites: vec![Website { id: "shop".into(), name: "The \"shop\"".into(), address: "https://example.com/?a=1".into() }],
+            wallpapers: vec![Wallpaper { id: "hills".into(), name: "Hills".into(), desktop: "desktop.jpg".into(), lock: String::new(), files: vec![files::Record { path: "desktop.jpg".into(), size: 7, sha256: "02".into() }] }],
         }
     }
 
@@ -349,6 +387,13 @@ mod tests {
         book.apps[0].inside.clear();
         book.apps[0].file = "..\\..\\evil.exe".into();
         assert!(refused(&book));
+        let changed = |change: &dyn Fn(&mut Book)| {
+            let mut book = sample();
+            change(&mut book);
+            refused(&book)
+        };
+        assert!(!changed(&|_| {}) && changed(&|b| b.websites[0].id = "..".into()) && changed(&|b| b.wallpapers[0].id = "a\\b".into()));
+        assert!(changed(&|b| b.wallpapers[0].desktop = "..\\a.jpg".into()) && changed(&|b| b.wallpapers[0].files[0].path = "C:\\a.jpg".into()));
     }
 
     #[test]

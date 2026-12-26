@@ -2,7 +2,11 @@
 
 #[cfg(test)]
 use super::Starter;
-use super::{App, Check, Dialog, EditApp, EditCommand, EditShop, LOGO, Update, View, links::Row};
+use super::{
+    App, Check, Dialog, EditApp, EditCommand, EditShop, EditWalls, LOGO, Update, View,
+    links::Row,
+    shop::{Behind, SiteRow},
+};
 use crate::{
     Painter, book,
     files::{Record, hash_text},
@@ -12,12 +16,14 @@ use crate::{
     logs,
     queue::{Item, Job, Queue, Run, State},
     shop::{Card, Logo, Shop},
+    sites::Website,
     source::{Offer, Step},
     stats,
     steps::{self, How, Which},
     sync,
     tasks::{self, Problem},
     trouble::{Trouble, exit_code},
+    walls::Pair,
     zips,
 };
 use egui::{Context, Event, Pos2, RawInput, Rect, vec2};
@@ -62,7 +68,7 @@ fn sample(root: &book::Folders) -> book::Book {
         ],
         settings: book::Settings::default(),
         shop: Default::default(),
-        bookmarks: vec![],
+        ..book::Book::default()
     }
 }
 
@@ -76,6 +82,11 @@ fn marks() -> Vec<Bookmark> {
         mark("Google Docs", "https://docs.google.com/", "Office"),
         mark("Google Drive", "https://drive.google.com/", "Office"),
     ]
+}
+
+fn websites() -> Vec<Website> {
+    let site = |name: &str, address: &str| Website { id: book::new_id(name, [].into_iter()), name: name.into(), address: address.into() };
+    vec![site("Your shop", "https://example.com/"), site("Warranty check", "https://example.com/warranty"), site("Government services and forms for everyone", "https://www.example.org/services/forms/all?language=en&page=1")]
 }
 
 /// A list far longer than any window.
@@ -465,7 +476,7 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         let icon = if logo { crate::icons::read(&picture, a.icon_side, &std::env::temp_dir()) } else { None };
         a.icons.insert(LOGO.into(), icon.map(|i| a.ctx.load_texture("logo", i, egui::TextureOptions::LINEAR)));
         a.book.shop = shop.clone();
-        a.edit_shop = Some(EditShop { shop, logo: None, here: false, busy: false });
+        a.edit_shop = Some(EditShop { shop, ..EditShop::default() });
         a.view = View::EditShop;
     };
     if std::env::var("PM_INSTALLER_ONLY").is_ok_and(|only| only.split(',').any(|n| n == "card")) {
@@ -707,11 +718,13 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
         a.book.shop = shop();
         a.records = 214;
         a.book.bookmarks = marks();
+        a.book.websites = websites();
+        a.book.wallpapers = vec![Default::default(); 3];
         a.guard.as_mut().unwrap().excluded = true;
         a.view = View::Maintenance;
     };
-    shoot(dir, "95-tall-maintenance", (1000, 1100), 1.0, None, f, whole_page);
-    shoot(dir, "96-tiny-maintenance", (456, 1100), 1.0, None, f, whole_page);
+    shoot(dir, "95-tall-maintenance", (1000, 1400), 1.0, None, f, whole_page);
+    shoot(dir, "96-tiny-maintenance", (456, 1400), 1.0, None, f, whole_page);
     shoot(dir, "97-tiny-apps", (456, 900), 1.0, None, f, |a| tick(a, &home));
     shoot(dir, "98-tiny-edit", (456, 900), 1.0, None, f, |a| {
         a.edit_app = Some(edit(a, 1));
@@ -783,7 +796,71 @@ pub fn save_all(dir: &Path, folders: book::Folders) {
     });
     shoot(dir, "B9-run-with-shop-unsaved", normal, 1.0, None, f, |a| {
         installing(a, View::Run);
-        a.edit_shop = Some(EditShop { shop: shop(), logo: None, here: false, busy: false });
+        a.edit_shop = Some(EditShop { shop: shop(), ..EditShop::default() });
+    });
+
+    // The shop's own pages, with websites and wallpapers.
+    let sites = |a: &mut App, scroll: bool| {
+        edit_shop(a, shop(), true);
+        a.book.websites = websites();
+        let mut known = Vec::new();
+        for (site, picture) in a.book.websites.iter().zip(["round", "done", ""]) {
+            let icon = crate::icons::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("branding\\ico\\pm-installer-{picture}.ico")), a.icon_side, &std::env::temp_dir());
+            known.push((site.address.clone(), icon));
+        }
+        let edit = a.edit_shop.as_mut().unwrap();
+        edit.sites = a.book.websites.iter().map(|site| SiteRow::known(site)).collect();
+        edit.password = "1234".into();
+        // Puts the end of the page on the picture.
+        edit.fresh = scroll.then_some(2);
+        for (address, icon) in known {
+            let icon = icon.map(|i| a.ctx.load_texture("site", i, egui::TextureOptions::LINEAR));
+            a.icons.insert(format!("?site {address}"), icon);
+        }
+    };
+    shoot(dir, "F0-shop-websites", normal, 1.0, None, f, |a| sites(a, false));
+    shoot(dir, "F1-shop-websites-end", normal, 1.0, None, f, |a| sites(a, true));
+    shoot(dir, "F2-tall-shop", (1000, 900), 1.0, None, f, |a| sites(a, false));
+    shoot(dir, "F3-tiny-shop", (456, 1000), 1.0, None, f, |a| sites(a, false));
+    let walls = |a: &mut App, pairs: usize| {
+        let place = a.folders.work.join("scenery");
+        let colours = [([96, 150, 214], [52, 96, 92]), ([28, 40, 84], [20, 34, 48]), ([214, 112, 84], [92, 44, 52]), ([170, 206, 190], [58, 116, 70])];
+        let files: Vec<PathBuf> = (0..4).map(|i| place.join(format!("{i}.png"))).collect();
+        let mut edit = EditWalls::default();
+        for (file, (sky, ground)) in files.iter().zip(colours) {
+            if !file.exists() {
+                crate::demo::scenery(file, sky, ground).unwrap();
+            }
+            let picture = crate::pictures::read(file, [208, 117], crate::pictures::Fit::Cover).unwrap();
+            edit.thumbs.insert(file.clone(), Some(a.ctx.load_texture("wallpaper", picture, egui::TextureOptions::LINEAR)));
+        }
+        edit.thumbs.insert("gone".into(), None);
+        let pair = |a: Option<&PathBuf>, b: Option<&PathBuf>| Pair { pictures: [a.cloned(), b.cloned()], ..Pair::default() };
+        let gone = PathBuf::from("gone");
+        edit.pairs = vec![pair(files.first(), files.get(1)), pair(files.get(2), files.get(1)), pair(files.get(3), Some(&gone)), pair(files.get(3), None), pair(None, None)];
+        edit.pairs.truncate(pairs);
+        a.edit_walls = Some(edit);
+        a.view = View::Wallpapers;
+    };
+    shoot(dir, "F4-wallpapers", normal, 1.0, Some(Pos2::new(110.0, 140.0)), f, |a| walls(a, 5));
+    shoot(dir, "F5-wallpapers-empty", normal, 1.0, None, f, |a| walls(a, 0));
+    shoot(dir, "F6-tiny-wallpapers", (456, 900), 1.0, None, f, |a| walls(a, 5));
+    let password = |a: &mut App, typed: &str, wrong: bool| {
+        whole_page(a);
+        a.dialog = Some(Dialog::Password { typed: typed.into(), wrong, then: Behind::Shop });
+    };
+    shoot(dir, "F7-password", normal, 1.0, None, f, |a| password(a, "1234", false));
+    shoot(dir, "F8-password-wrong", (456, 640), 1.0, None, f, |a| password(a, "", true));
+    shoot(dir, "F9-setup-failed", normal, 1.0, None, f, |a| {
+        with_steps(a, true, [How::Done; 3]);
+        let refused = Trouble::new("The lock screen picture couldn't be set", "Windows didn't take it. That can happen on a Windows that isn't activated, or where someone else manages the PC.", "Set it in Settings, Personalization, Lock screen. The picture is in the folder below.").path("Picture", Path::new("C:\\ProgramData\\Shop details\\wallpaper\\lock-1a2b3c4d.jpg"));
+        let zone = Trouble::new("The time zone couldn't be set", "Windows kept the one it had.", "Set it in Settings, Time & language, Date & time.").fact("Time zone", "Pacific Standard Time");
+        let mut run = a.queue.as_ref().unwrap().run.lock().unwrap();
+        let place = run.steps.len() - 1;
+        for (which, why) in [(Which::Websites, Trouble::io("Couldn't put the websites on the desktop", &std::io::Error::from_raw_os_error(5))), (Which::Clock, zone), (Which::Icons, Trouble::io("This PC and Recycle Bin couldn't be shown on the desktop", &std::io::Error::from_raw_os_error(5))), (Which::Wallpaper, refused)].into_iter().rev() {
+            run.steps.insert(place, steps::Step::new(which).failed(why));
+        }
+        a.opened_row = Some(run.items.len() + place + 3);
     });
 
     // Files that were changed in an app's folder by hand.
@@ -1171,6 +1248,136 @@ mod tests {
         hand.frame(&mut app, Event::Text(" typed by mistake".into()));
         hand.click(&mut app, cancel, FOOT);
         assert_eq!((app.view, app.book.shop.name.as_str()), (View::Maintenance, "A shop"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn websites_are_added_with_their_icons() {
+        use crate::demo::web;
+        let (mut app, mut hand, base) = long_app("websites");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        app.icon_side = 32;
+        let ico = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("branding\\web\\favicon.ico")).unwrap();
+        web::put("/websites/icon.ico", web::Reply::new(200, &ico));
+        web::put("/websites/", web::Reply { headers: "Content-Type: text/html\r\n".into(), ..web::Reply::new(200, b"<html><link rel=icon href=icon.ico></html>") });
+        let address = format!("{}/websites/", web::base());
+        app.open_shop();
+        hand.wait(&mut app);
+        // Add, and the cursor is in the name.
+        hand.click(&mut app, 918.0, 432.0);
+        hand.wait(&mut app);
+        hand.frame(&mut app, Event::Text("Shop".into()));
+        hand.press(&mut app, Key::Tab);
+        hand.frame(&mut app, Event::Text(address.clone()));
+        hand.wait(&mut app);
+        let row = |app: &App| app.edit_shop.as_ref().unwrap().sites[0].site.clone();
+        assert!(row(&app).name == "Shop" && row(&app).address == address && !app.icons.contains_key(&format!("?site {address}")), "nothing is asked while someone types");
+        hand.click(&mut app, 200.0, 218.0);
+        until(&mut app, &mut hand, &|a| a.icons.get(&format!("?site {address}")).is_some_and(Option::is_some));
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!((app.view, app.book.websites.len()), (View::Maintenance, 1), "a website needs no shop");
+        let site = app.book.websites[0].clone();
+        assert!(site.id == "shop" && std::fs::read(site.ico(&app.folders)).unwrap() == ico);
+
+        // Another address has another icon, or none.
+        app.open_shop();
+        assert!(!app.unsaved_shop());
+        app.edit_shop.as_mut().unwrap().sites[0].site.address = "example.com".into();
+        app.edit_shop.as_mut().unwrap().sites.push(SiteRow::default());
+        hand.wait(&mut app);
+        assert!(app.save_shop() && app.book.websites[0].address == "https://example.com" && app.book.websites.len() == 1 && !site.ico(&app.folders).exists());
+        // One that's found after it was saved is kept.
+        app.site_icon("https://example.com".into(), Some((egui::ColorImage::filled([1, 1], egui::Color32::RED), vec![7])));
+        assert_eq!(std::fs::read(site.ico(&app.folders)).unwrap(), [7]);
+        app.open_shop();
+        app.edit_shop.as_mut().unwrap().sites[0].site.address = "not a site".into();
+        assert!(!app.save_shop() && app.troubles.pop_back().is_some_and(|t| t.what == "Shop needs an address"));
+        app.edit_shop.as_mut().unwrap().sites.clear();
+        assert!(app.save_shop() && !base.join("drive\\websites").exists());
+        // A phone number needs a name to go with it.
+        app.open_shop();
+        app.edit_shop.as_mut().unwrap().shop.phone = "1".into();
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        assert_eq!(app.view, View::EditShop);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_password_opens_the_shops_pages() {
+        let (mut app, mut hand, base) = long_app("password");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        app.open_shop();
+        app.edit_shop.as_mut().unwrap().password = " 12 34 ".into();
+        assert!(app.unsaved_shop() && app.save_shop() && !app.locked(), "whoever sets it knows it");
+        app.edit_shop = None;
+        app.go(View::Maintenance);
+        assert_eq!(book::Book::load(&app.folders).0.settings.password, "12 34");
+
+        // The next time the app opens.
+        app.unlocked = false;
+        let asks = |app: &App| matches!(app.dialog, Some(Dialog::Password { .. }));
+        for what in [Behind::Shop, Behind::Walls, Behind::ShopSwitch, Behind::WallsSwitch] {
+            app.enter(what);
+            assert!(asks(&app) && app.view == View::Maintenance && !app.book.shop.paused && !app.book.settings.wallpapers);
+            hand.press(&mut app, Key::Escape);
+            assert!(app.dialog.is_none() && app.locked());
+        }
+        app.enter(Behind::ShopSwitch);
+        hand.wait(&mut app);
+        hand.frame(&mut app, Event::Text("1234".into()));
+        hand.press(&mut app, Key::Enter);
+        assert!(matches!(&app.dialog, Some(Dialog::Password { typed, wrong: true, .. }) if typed.is_empty()) && app.locked());
+        hand.frame(&mut app, Event::Text("12 34".into()));
+        hand.press(&mut app, Key::Enter);
+        assert!(app.dialog.is_none() && !app.locked() && app.book.shop.paused);
+        app.enter(Behind::Shop);
+        assert_eq!(app.view, View::EditShop);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn wallpapers_are_picked_and_saved() {
+        let (mut app, mut hand, base) = long_app("wallpapers");
+        std::fs::create_dir_all(base.join("drive")).unwrap();
+        let picture = Path::new(env!("CARGO_MANIFEST_DIR")).join("branding\\web\\icon-512.png");
+        let text = base.join("text.jpg");
+        std::fs::write(&text, "hello").unwrap();
+        app.open_walls();
+        hand.wait(&mut app);
+        hand.click(&mut app, 108.0, FOOT);
+        hand.wait(&mut app);
+        assert!(app.edit_walls.as_ref().unwrap().pairs.len() == 1 && !app.unsaved_walls());
+        for (place, x) in [(0, 100.0), (1, 260.0)] {
+            hand.click(&mut app, x, 140.0);
+            assert!(app.asks.pop() == Some(super::super::Ask::Wallpaper(0, place)));
+        }
+        let slots = |app: &App| app.edit_walls.as_ref().unwrap().pairs[0].pictures.clone();
+        app.picked(super::super::Ask::Wallpaper(0, 1), text);
+        until(&mut app, &mut hand, &|a| a.dialog.is_some());
+        assert_eq!(slots(&app), [None, None], "a picture that isn't one doesn't stay");
+        app.dialog = None;
+        app.picked(super::super::Ask::Wallpaper(0, 0), picture.clone());
+        until(&mut app, &mut hand, &|a| a.edit_walls.as_ref().unwrap().thumbs.contains_key(&picture));
+        // It outlasts another page.
+        app.go(View::Maintenance);
+        assert!(app.works().iter().any(|w| w.said == "The wallpapers aren't saved yet"));
+        app.open_walls();
+        assert_eq!(slots(&app), [Some(picture), None]);
+        hand.wait(&mut app);
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.view == View::Maintenance);
+        let saved = book::Book::load(&app.folders).0.wallpapers;
+        assert!(saved.len() == 1 && saved[0].name == "icon-512" && app.folders.wallpaper(&saved[0].id).join("desktop.png").exists() && app.edit_walls.is_none());
+
+        // The cross takes the pair away, once that's saved.
+        app.open_walls();
+        hand.wait(&mut app);
+        hand.click(&mut app, 318.0, 196.0);
+        assert!(app.edit_walls.as_ref().unwrap().pairs.is_empty() && app.unsaved_walls());
+        hand.click(&mut app, 892.0, FOOT);
+        until(&mut app, &mut hand, &|a| a.view == View::Maintenance && !base.join("drive\\wallpapers").exists());
+        assert!(app.book.wallpapers.is_empty());
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1678,6 +1885,11 @@ mod tests {
         std::fs::create_dir_all(app.folders.app("chrome")).unwrap();
         std::fs::write(app.folders.app("chrome").join("tool.exe"), text).unwrap();
         (app.book.apps, app.book.bookmarks) = (vec![one], marks());
+        // The switch for wallpapers starts off, and the others on.
+        app.book.websites = websites();
+        let picture = base.join("Hills.jpg");
+        std::fs::write(&picture, "hills").unwrap();
+        app.book.wallpapers = crate::walls::keep(&[Pair { pictures: [Some(picture), None], ..Pair::default() }], &[], &app.folders).unwrap();
         app.ticked = ["a:chrome".to_owned()].into();
         // It would be excluded, but that fails. The run goes ahead anyway, without a question.
         app.guard = Some(guard::Status { active: vec!["Windows Defender".into()], defender: true, excluded: false, trouble: None });
@@ -1692,7 +1904,8 @@ mod tests {
         // With everything scanned nobody asks Windows Defender for anything.
         app.queue = None;
         app.view = View::Apps;
-        app.book.settings.scan = true;
+        (app.book.settings.scan, app.book.settings.wallpapers) = (true, true);
+        (app.book.settings.no_time_zone, app.book.shop.paused) = (true, true);
         app.ticked = ["a:chrome".to_owned()].into();
         app.session = Default::default();
         std::fs::remove_file(pc.join("taskbar.txt")).unwrap();
@@ -1702,20 +1915,23 @@ mod tests {
         assert!(app.held.is_none());
         until(&mut app, &mut hand, &|a| a.settled && a.queue.is_some());
         let second = steps(&app);
-        assert_eq!(app.opened_row, Some(2), "what failed is open");
+        assert_eq!(app.opened_row, Some(4), "what failed is open");
 
         // Its own button does only that step again.
         hand.wait(&mut app);
         hand.click(&mut app, 784.0, 122.0);
         until(&mut app, &mut hand, &|a| !a.busy());
         let third = steps(&app);
+        let wall = std::fs::read_to_string(pc.join("wallpaper.txt")).and_then(std::fs::read_to_string).unwrap_or_default();
         let good = app.queue.as_ref().unwrap().run.lock().unwrap().good();
         let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all("Software\\PM Installer demo PC");
         let _ = std::fs::remove_dir_all(&pc);
         let _ = std::fs::remove_dir_all(base);
-        assert_eq!(first, [(Which::Defender, How::Failed), (Which::Bookmarks, How::Done), (Which::Pins, How::Done)]);
-        assert_eq!(second, [(Which::Bookmarks, How::Done), (Which::Pins, How::Failed)]);
-        assert_eq!((third, good), (vec![(Which::Bookmarks, How::Done), (Which::Pins, How::Done)], 1));
+        let done = |all: &[Which]| all.iter().map(|w| (*w, How::Done)).collect::<Vec<_>>();
+        assert_eq!((first[0], &first[1..]), ((Which::Defender, How::Failed), &done(&[Which::Bookmarks, Which::Websites, Which::Clock, Which::Icons, Which::Pins])[..]));
+        // The icons are there from the first run.
+        assert_eq!(second, [(Which::Bookmarks, How::Done), (Which::Icons, How::Skipped), (Which::Wallpaper, How::Done), (Which::Pins, How::Failed)]);
+        assert_eq!((third[3], good, wall.as_str()), ((Which::Pins, How::Done), 1, "hills"));
     }
 
     #[test]

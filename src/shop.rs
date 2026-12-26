@@ -1,10 +1,11 @@
 //! The shop's own details, left on every PC it sets up: a contact card that opens from the
 //! desktop and the Start menu, and the support lines in Windows' Settings, System, About.
 //!
-//! Nothing here runs in the background. It's one folder, two shortcuts and four registry values,
-//! and all of it can be taken away again.
+//! Nothing here runs in the background. It's one folder, two shortcuts and four registry values.
+//! The folder also has a note of everything else that was changed on the PC, so all of it can be
+//! taken away again at once.
 
-use crate::{book::Folders, files, shell, trouble::Trouble, win};
+use crate::{book::Folders, files, setup, shell, sites, trouble::Trouble, walls, win};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -36,6 +37,11 @@ impl Shop {
 
     pub fn is_empty(&self) -> bool {
         self.name.trim().is_empty()
+    }
+
+    /// Whether there's something for a card, but no name to put on it.
+    pub fn nameless(&self) -> bool {
+        self.is_empty() && Shop { paused: false, ..self.clone().trimmed() } != Shop::default()
     }
 
     /// The website as a full address, whichever way it was typed.
@@ -101,13 +107,18 @@ $from.Dispose()"#,
         let result = shell::run(&script, work, &AtomicBool::new(false)).map_err(|e| Trouble::io("PowerShell didn't start", &e)).and_then(|out| {
             let pictures: Vec<Vec<u8>> = SIDES.iter().filter_map(|s| fs::read(dir.join(format!("{s}.png"))).ok()).collect();
             if out.code != 0 || pictures.len() != SIDES.len() {
-                return Err(Trouble::new("That picture can't be used", "Windows couldn't open it. It may be damaged, or a different kind of file than its name says.", "Open it in Paint, save it as PNG and choose that file.").path("File", picture).fact("Windows says", out.text));
+                return Err(unusable(picture).fact("Windows says", out.text));
             }
             Ok(Logo { ico: ico(&SIDES, &pictures), png: pictures[0].clone() })
         });
         let _ = files::clear(&dir);
         result
     }
+}
+
+/// What to say about a picture that Windows can't open.
+pub fn unusable(picture: &Path) -> Trouble {
+    Trouble::new("That picture can't be used", "Windows couldn't open it. It may be damaged, or a different kind of file than its name says.", "Open it in Paint, save it as PNG and choose that file.").path("File", picture)
 }
 
 /// An .ico file is a short table followed by the pictures, which may be PNGs.
@@ -199,15 +210,35 @@ impl Places {
         self.folder.join("contact.html")
     }
 
+    /// A folder for what belongs to it.
+    pub fn inside(&self, name: &str) -> PathBuf {
+        self.folder.join(name)
+    }
+
+    /// The desktop that all users of the PC share.
+    pub fn desktop(&self) -> &Path {
+        &self.shortcuts[0]
+    }
+
     fn note(&self) -> PathBuf {
         self.folder.join("placed.toml")
     }
 
-    fn placed(&self) -> Placed {
+    pub fn placed(&self) -> Placed {
         fs::read_to_string(self.note()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
     }
 
-    /// Whether a shop's details are on this PC.
+    /// Adds something to the note.
+    pub fn note_down(&self, change: impl FnOnce(&mut Placed)) -> Result<(), Trouble> {
+        let mut placed = self.placed();
+        change(&mut placed);
+        let note = self.note();
+        fs::create_dir_all(&self.folder)
+            .and_then(|()| fs::write(&note, toml::to_string(&placed).map_err(io::Error::other)?))
+            .map_err(|e| Trouble::io("Couldn't write down what was changed on this PC", &e).path("File", &note))
+    }
+
+    /// Whether anything on this PC was put there or changed.
     pub fn used(&self) -> bool {
         self.note().exists()
     }
@@ -221,15 +252,29 @@ impl Places {
         self.open(path, KEY_READ | KEY_WRITE)
     }
 
+    /// One of the user's own settings.
+    pub fn personal(&self, path: &str) -> io::Result<RegKey> {
+        let path = if self.pretend.is_some() { format!("{}\\personal\\{path}", self.key) } else { path.to_owned() };
+        RegKey::predef(HKEY_CURRENT_USER).create_subkey(path).map(|(k, _)| k)
+    }
+
+    /// Whether the desktop on the screen belongs to the account this runs as.
+    pub fn mine(&self) -> bool {
+        self.pretend.as_ref().map_or_else(win::desktop_is_mine, |pc| !pc.join("another account").exists())
+    }
+
     fn open(&self, path: &str, access: u32) -> io::Result<RegKey> {
         let root = if self.machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
         RegKey::predef(root).create_subkey_with_flags(path, access | KEY_WOW64_64KEY).map(|(k, _)| k)
     }
 
-    /// Deletes everything `put` made, and nothing else.
+    /// Takes back everything that's in the note, and nothing else.
     pub fn clear(&self) -> Result<(), Trouble> {
         let placed = self.placed();
         self.clear_shortcuts(&placed)?;
+        sites::take_away(&placed.sites, self)?;
+        setup::undo(&placed, self)?;
+        walls::undo(&placed.wall, self)?;
         if !placed.support.is_empty()
             && let Ok(key) = self.support(KEY_READ | KEY_WRITE)
             && key.get_value::<String, _>("Manufacturer").is_ok_and(|m| m == placed.support)
@@ -239,7 +284,7 @@ impl Places {
             }
         }
         if self.folder.exists() {
-            files::clear(&self.folder).map_err(|e| Trouble::io("Couldn't remove the shop details", &e).path("Folder", &self.folder))?;
+            files::clear(&self.folder).map_err(|e| Trouble::io("Couldn't delete the folder with the shop details", &e).path("Folder", &self.folder))?;
         }
         Ok(())
     }
@@ -259,10 +304,24 @@ impl Places {
 /// What was put on a PC, so that it can be replaced or taken away later.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Placed {
+pub struct Placed {
     shortcuts: Vec<PathBuf>,
     /// The name written into Windows' support lines, if they were free.
     support: String,
+    /// Shortcuts to websites.
+    pub sites: Vec<PathBuf>,
+    /// The time zone before it was changed. Empty if it wasn't.
+    pub zone: String,
+    /// Icons on the desktop that were hidden.
+    pub icons: Vec<Icon>,
+    pub wall: walls::Was,
+}
+
+/// One of Windows' own icons, and what its value was. None if it had none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Icon {
+    pub id: String,
+    pub was: Option<u32>,
 }
 
 /// The details with their logo, read while the drive is still plugged in.
@@ -301,8 +360,8 @@ impl Card {
         }
 
         let icon = if self.logo.is_some() { (ico.display().to_string(), 0) } else { ("%SystemRoot%\\System32\\shell32.dll".into(), -24) };
-        let mut placed = Placed { shortcuts: to.links(&files::name(&self.shop.name, "Shop details")), ..Placed::default() };
-        win::shortcuts(&card, (&icon.0, icon.1), &placed.shortcuts).map_err(|t| Trouble { what: WHAT.into(), ..t })?;
+        let shortcuts = to.links(&files::name(&self.shop.name, "Shop details"));
+        win::shortcuts(&card, (&icon.0, icon.1), &shortcuts).map_err(|t| Trouble { what: WHAT.into(), ..t })?;
 
         // A laptop's maker fills these in for its own warranty. Those stay.
         let support = to.support(KEY_READ | KEY_WRITE).and_then(|key| {
@@ -316,11 +375,10 @@ impl Card {
             }
             Ok(true)
         });
-        if matches!(support, Ok(true)) {
-            placed.support = self.shop.name.clone();
-        }
-        let note = to.note();
-        fs::write(&note, toml::to_string(&placed).unwrap_or_default()).map_err(|e| failed(&note, e))?;
+        to.note_down(|placed| {
+            placed.shortcuts = shortcuts;
+            placed.support = if matches!(support, Ok(true)) { self.shop.name.clone() } else { String::new() };
+        })?;
         support.map(drop).map_err(|e| Trouble::io("Couldn't fill in Windows' support lines", &e).fact("Registry key", &to.key))
     }
 
@@ -447,5 +505,6 @@ mod tests {
         assert_eq!(files::name("...", "Shop details"), "Shop details");
         assert_eq!(Shop { website: "HTTP://x.y".into(), ..Shop::default() }.link(), "HTTP://x.y");
         assert_eq!(Shop::default().link(), "");
+        assert!(!Shop { paused: true, ..Shop::default() }.nameless() && Shop { phone: "1".into(), ..Shop::default() }.nameless());
     }
 }

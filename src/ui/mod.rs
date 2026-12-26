@@ -4,6 +4,7 @@ mod bookmarks;
 pub mod kit;
 mod links;
 mod pages;
+mod shop;
 #[cfg(feature = "dev")]
 pub mod shots;
 mod starters;
@@ -18,7 +19,8 @@ use crate::{
     guard, icons, installer, logs,
     pc::Pc,
     queue::{Item, Job, Queue, Setup, State},
-    shop::{self, Card, Logo, Places, Shop},
+    shop::{Card, Logo, Places, Shop},
+    sites::Site,
     source::{self, Got, Offer, Step},
     specs::{self, Block},
     starter::{self, Starter},
@@ -27,11 +29,14 @@ use crate::{
     taskbar,
     tasks::{self, Problem},
     trouble::Trouble,
-    update, win, zips,
+    update,
+    walls::{Pair, Wall, Wallpaper},
+    win, zips,
 };
 use egui::{ColorImage, Context, Key, Modifiers, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use kit::{Look, Toasts};
 use links::{Fetch, Updates};
+use shop::{Behind, SiteRow};
 use starters::Shelf;
 use sync::Sync;
 use std::{
@@ -62,6 +67,7 @@ pub enum View {
     Updates,
     EditCommand,
     EditShop,
+    Wallpapers,
     Bookmarks,
     Specs,
     Logs,
@@ -72,10 +78,12 @@ pub enum View {
 }
 
 /// A Windows file dialog the window has to open for us.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask {
     Installer,
     Logo,
+    /// Which pair, and which of its two places.
+    Wallpaper(usize, usize),
     Bookmarks,
     MainFolder,
 }
@@ -103,6 +111,12 @@ enum Msg {
     Restored(Result<usize, Trouble>, Vec<Problem>),
     Update(Update),
     Logo(Result<(Logo, Option<ColorImage>), Trouble>),
+    /// The icon of the website at this address, if it has one.
+    SiteIcon(String, Option<(ColorImage, Vec<u8>)>),
+    /// A small version of a wallpaper.
+    Thumb(PathBuf, Option<ColorImage>),
+    /// The wallpapers, once their pictures are on the drive.
+    Walls(Result<Vec<Wallpaper>, Trouble>),
     /// Whether the shop's details are on this PC now.
     Placed(Result<bool, Trouble>),
     Specs(Result<Vec<Block>, Trouble>),
@@ -144,6 +158,8 @@ enum Dialog {
     CantClear(Trouble),
     /// These files, all from before this date.
     DeleteLogs(Vec<PathBuf>, String),
+    /// What was typed so far, whether something else was wrong before, and what it opens.
+    Password { typed: String, wrong: bool, then: Behind },
     /// Something went wrong.
     Trouble(Trouble),
 }
@@ -221,12 +237,26 @@ struct EditCommand {
     preset: String,
 }
 
+#[derive(Default)]
 struct EditShop {
     shop: Shop,
     /// One that was just picked.
     logo: Option<Logo>,
-    /// The details are on this PC already.
+    sites: Vec<SiteRow>,
+    /// The website that was just added, to put the cursor in it.
+    fresh: Option<usize>,
+    password: String,
+    /// Something was put on this PC or changed on it already.
     here: bool,
+    busy: bool,
+}
+
+#[derive(Default)]
+struct EditWalls {
+    pairs: Vec<Pair>,
+    /// Small versions of the pictures. None for one that can't be read.
+    thumbs: HashMap<PathBuf, Option<TextureHandle>>,
+    /// They're on their way to the drive.
     busy: bool,
 }
 
@@ -269,6 +299,9 @@ pub struct App {
     shelf: Option<Shelf>,
     edit_command: Option<EditCommand>,
     edit_shop: Option<EditShop>,
+    edit_walls: Option<EditWalls>,
+    /// Someone knew the password. It isn't asked for again until the app closes.
+    unlocked: bool,
     edit_bookmarks: Option<EditBookmarks>,
     queue: Option<Queue>,
     settled: bool,
@@ -370,6 +403,8 @@ impl App {
             shelf: None,
             edit_command: None,
             edit_shop: None,
+            edit_walls: None,
+            unlocked: false,
             edit_bookmarks: None,
             queue: None,
             settled: true,
@@ -792,6 +827,9 @@ impl App {
                         Err(why) => self.complain(why),
                     }
                 }
+                Msg::SiteIcon(address, found) => self.site_icon(address, found),
+                Msg::Thumb(file, picture) => self.thumb_read(file, picture),
+                Msg::Walls(result) => self.walls_kept(result),
                 Msg::Placed(result) => {
                     let Some(edit) = &mut self.edit_shop else { continue };
                     edit.busy = false;
@@ -1012,10 +1050,14 @@ impl App {
         let ctx = self.ctx.clone();
         // A test of one app, most likely on the shop's own PC, is only about that app.
         let whole = has_apps && !self.testing;
-        let shop = &self.book.shop;
+        let (shop, settings) = (&self.book.shop, &self.book.settings);
         let extras = Extras {
-            bookmarks: if whole && !self.book.settings.no_bookmarks { self.book.bookmarks.clone() } else { Vec::new() },
+            bookmarks: if whole && !settings.no_bookmarks { self.book.bookmarks.clone() } else { Vec::new() },
             card: (whole && !shop.paused && !shop.is_empty()).then(|| Card::new(shop, &self.folders)),
+            sites: if whole && !shop.paused { self.book.websites.iter().map(|w| Site::load(w, &self.folders)).collect() } else { Vec::new() },
+            clock: whole && !settings.no_time_zone,
+            icons: whole && !settings.no_desktop_icons,
+            wall: if whole && settings.wallpapers { Wall::any(&self.book.wallpapers, &self.folders) } else { None },
             order: if whole { self.book.apps.iter().map(|a| a.id.clone()).collect() } else { Vec::new() },
             no_guard: self.no_guard.take(),
             session: self.session.clone(),
@@ -1207,6 +1249,7 @@ impl App {
                     })));
                 });
             }
+            Ask::Wallpaper(pair, place) => self.wall_picked(pair, place, path),
             Ask::Bookmarks => self.import_bookmarks(&path),
             Ask::MainFolder => {
                 let Check::Over(problems) = std::mem::replace(&mut self.check, Check::Copying) else { return };
@@ -1265,6 +1308,7 @@ impl App {
             View::Updates => self.updates_page(ui, area),
             View::EditCommand => self.edit_command_page(ui, area),
             View::EditShop => self.edit_shop_page(ui, area),
+            View::Wallpapers => self.walls_page(ui, area),
             View::Bookmarks => self.bookmarks_page(ui, area),
             View::Specs => self.specs_page(ui, area),
             View::Logs => self.logs_page(ui, area),
@@ -1286,6 +1330,7 @@ impl App {
         let explained = |t: &Trouble| [t.why.as_str(), t.fix.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
         // The answer that does it is always the right one.
         let mut detail = String::new();
+        let mut secret = None;
         let (title, body, other, yes, look) = match dialog {
             Dialog::DeleteApp(id) => (format!("Delete {}?", name(id)), "Its files are deleted from the drive too.".into(), "Cancel", "Delete", Look::Danger),
             Dialog::DeleteCommand(id) => (format!("Delete {}?", name(id)), String::new(), "Cancel", "Delete", Look::Danger),
@@ -1303,6 +1348,10 @@ impl App {
                 detail = t.detail.clone();
                 ("The exclusion is still in Windows Defender".into(), explained(t), "Close anyway", "Try again", Look::Primary)
             }
+            Dialog::Password { typed, wrong, .. } => {
+                secret = Some(typed.clone());
+                (if *wrong { "That's not the password" } else { "Password" }.to_owned(), String::new(), "Cancel", "Unlock", Look::Primary)
+            }
             Dialog::Trouble(t) => {
                 detail = t.detail.clone();
                 (t.what.clone(), explained(t), "Copy details", "OK", Look::Primary)
@@ -1313,7 +1362,9 @@ impl App {
         let mut refuse = false;
         let mut away = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let now = ctx_time(ctx);
-        let since = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::unique(("dialog", &title)), || now));
+        // Its title changes while it's open.
+        let id = egui::Id::unique(("dialog", if secret.is_some() { "password" } else { &title }));
+        let since = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
         egui::Area::new(egui::Id::unique("dialog")).order(egui::Order::Foreground).fixed_pos(full.min).show(ctx, |ui| {
             const PAD: f32 = 24.0;
             ui.set_clip_rect(full);
@@ -1329,7 +1380,8 @@ impl App {
             let head_h = kit::height(ui, &title, kit::semi(18.0), inner);
             let text_h = if body.is_empty() { 0.0 } else { kit::height(ui, &body, kit::body(14.0), inner) + 10.0 };
             let detail_h = if detail.is_empty() { 0.0 } else { (kit::height(ui, &detail, kit::mono(13.0), inner - 28.0) + 22.0).min(150.0) + 16.0 };
-            let card = Rect::from_center_size(full.center(), vec2(width, PAD + head_h + text_h + detail_h + 22.0 + kit::PILL_H + PAD));
+            let secret_h = if secret.is_some() { kit::FIELD_H + 16.0 } else { 0.0 };
+            let card = Rect::from_center_size(full.center(), vec2(width, PAD + head_h + text_h + detail_h + secret_h + 22.0 + kit::PILL_H + PAD));
             kit::floating(ui.painter(), card, 26);
             let at = card.min + vec2(PAD, PAD);
             kit::words(ui, at, &title, kit::semi(18.0), kit::TEXT, inner);
@@ -1337,6 +1389,9 @@ impl App {
             if !detail.is_empty() {
                 let top = at.y + head_h + text_h + 16.0;
                 kit::text_box(ui, Rect::from_min_size(pos2(at.x, top), vec2(inner, detail_h - 16.0)), "detail", &mut detail.clone(), false);
+            }
+            if let Some(typed) = &mut secret {
+                kit::secret(ui, Rect::from_min_size(at + vec2(0.0, head_h + 16.0), vec2(inner, kit::FIELD_H)), "password", typed).request_focus();
             }
             let row = Rect::from_min_max(pos2(at.x, card.bottom() - PAD - kit::PILL_H), card.max - vec2(PAD, PAD));
             let clicked = kit::share(ui, row, &[(other, Look::Glass, true), (yes, look, true)]);
@@ -1349,10 +1404,18 @@ impl App {
         }
         // A click outside is only ever the harmless answer.
         refuse |= away;
+        if let (Some(now), Some(Dialog::Password { typed, wrong, .. })) = (secret, &mut self.dialog) {
+            accept |= !refuse && ctx.input(|i| i.key_pressed(Key::Enter));
+            *typed = now;
+            if accept && typed.trim() != self.book.settings.password {
+                (*typed, *wrong) = (String::new(), true);
+                return ctx.request_repaint();
+            }
+        }
         if !(accept || refuse) {
             return;
         }
-        ctx.data_mut(|d| d.remove::<f64>(egui::Id::unique(("dialog", &title))));
+        ctx.data_mut(|d| d.remove::<f64>(id));
         ctx.request_repaint();
         match (self.dialog.take().unwrap(), accept) {
             (Dialog::DeleteApp(id), true) => self.delete_app(&id),
@@ -1378,6 +1441,10 @@ impl App {
                 }
             }
             (Dialog::DeleteLogs(which, _), true) => self.delete_logs(which),
+            (Dialog::Password { then, .. }, true) => {
+                self.unlocked = true;
+                self.enter(then);
+            }
             (Dialog::CantClear(_), true) => self.leave(),
             (Dialog::CantClear(_), false) => self.quit = true,
             _ => {}
@@ -1392,55 +1459,6 @@ impl App {
         }
         self.relaunch = true;
         self.close();
-    }
-
-    fn open_shop(&mut self) {
-        // One that was left for another page still has what was typed.
-        if self.unsaved_shop() {
-            return self.go(View::EditShop);
-        }
-        let logo = shop::logo_file(&self.folders);
-        self.icons.remove(LOGO);
-        if logo.exists() {
-            self.read_icons(vec![(LOGO.into(), logo)]);
-        } else {
-            self.icons.insert(LOGO.into(), None);
-        }
-        self.edit_shop = Some(EditShop { shop: self.book.shop.clone(), logo: None, here: Places::here().used(), busy: false });
-        self.go(View::EditShop);
-    }
-
-    /// Saves what was typed. False if the drive refused.
-    fn save_shop(&mut self) -> bool {
-        let Some(edit) = &mut self.edit_shop else { return false };
-        if let Some(Err(why)) = edit.logo.as_ref().map(|logo| logo.save(&self.folders)) {
-            self.complain(why);
-            return false;
-        }
-        let shop = Shop { paused: self.book.shop.paused, ..edit.shop.clone().trimmed() };
-        let was = std::mem::replace(&mut self.book.shop, shop);
-        let saved = self.save();
-        if !saved {
-            // It still has to be saved, so the page has to know that.
-            self.book.shop = was;
-        }
-        saved
-    }
-
-    /// Puts what's typed on this very PC and shows the card, or takes it away again.
-    fn try_shop(&mut self, put: bool) {
-        let Some(edit) = &mut self.edit_shop else { return };
-        edit.busy = true;
-        let card = Card::new(&edit.shop, &self.folders).with(edit.logo.clone());
-        self.spawn(move |send| {
-            let places = Places::here();
-            let result = if put { card.put(&places) } else { places.clear() };
-            if put && result.is_ok() {
-                // Explorer opens it without this app's administrator rights.
-                let _ = std::process::Command::new("explorer.exe").arg(places.card()).spawn();
-            }
-            send(Msg::Placed(result.map(|()| put)));
-        });
     }
 
     fn delete_app(&mut self, id: &str) {

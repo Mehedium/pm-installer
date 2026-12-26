@@ -37,19 +37,27 @@ pub struct Bookmark {
 impl Bookmark {
     /// Without spaces around it, with a full address, and with a name. An empty row is None.
     pub fn tidy(&self) -> Result<Option<Bookmark>, Trouble> {
-        let line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (name, typed) = (line(&self.name), self.address.trim());
-        if typed.is_empty() && name.is_empty() {
-            return Ok(None);
-        }
-        let Some(address) = address(typed) else {
-            let which = if name.is_empty() { typed } else { &name };
-            return Err(Trouble::new(format!("{which} needs an address"), if typed.is_empty() { "The address is empty." } else { "Only addresses of websites work, such as example.com." }, "Correct the address, or remove the bookmark.").fact("Address", typed));
-        };
-        let name = if name.is_empty() { host(&address).trim_start_matches("www.").to_owned() } else { name };
         let folder = self.folder.split('/').map(line).filter(|f| !f.is_empty()).collect::<Vec<_>>().join("/");
-        Ok(Some(Bookmark { name, address, folder }))
+        Ok(complete(&self.name, &self.address)?.map(|(name, address)| Bookmark { name, address, folder }))
     }
+}
+
+fn line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A website's name and its full address, however they were typed. None if both are empty.
+pub fn complete(name: &str, typed: &str) -> Result<Option<(String, String)>, Trouble> {
+    let (name, typed) = (line(name), typed.trim());
+    if typed.is_empty() && name.is_empty() {
+        return Ok(None);
+    }
+    let Some(address) = address(typed) else {
+        let which = if name.is_empty() { typed } else { &name };
+        return Err(Trouble::new(format!("{which} needs an address"), if typed.is_empty() { "The address is empty." } else { "Only addresses of websites work, such as example.com." }, "Correct the address, or remove the row.").fact("Address", typed));
+    };
+    let name = if name.is_empty() { host(&address).trim_start_matches("www.").to_owned() } else { name };
+    Ok(Some((name, address)))
 }
 
 /// A full web address, however it was typed.
@@ -189,7 +197,7 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     tag[at..].split('"').next().map(str::to_owned)
 }
 
-fn unescape(text: &str) -> String {
+pub fn unescape(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find('&') {

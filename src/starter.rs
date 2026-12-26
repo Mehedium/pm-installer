@@ -97,7 +97,8 @@ impl Starter {
     }
 }
 
-fn fetch(url: &str, most: usize) -> Option<Vec<u8>> {
+/// All of a small file, if it can be had.
+pub fn fetch(url: &str, most: usize) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     let read = net::get(url, &mut |piece| {
         data.extend_from_slice(piece);

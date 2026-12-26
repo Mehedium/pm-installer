@@ -1,12 +1,16 @@
-//! What a run does besides installing: the bookmarks, the shop's details and the taskbar, each on
-//! its own. One that fails says why, and never changes how an install went.
+//! What a run does besides installing: the bookmarks, what the shop leaves behind, what's put right
+//! about Windows, and the taskbar, each on its own. One that fails says why, and never changes how
+//! an install went.
 
 use crate::{
     book::{App, Folders},
     bookmarks::{self, Bookmark, Browser},
+    setup,
     shop::{Card, Places},
+    sites::{self, Site},
     taskbar,
     trouble::Trouble,
+    walls::Wall,
 };
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +19,10 @@ pub enum Which {
     Defender,
     Bookmarks,
     Shop,
+    Websites,
+    Clock,
+    Icons,
+    Wallpaper,
     Pins,
 }
 
@@ -24,6 +32,10 @@ impl Which {
             Which::Defender => "Windows Defender",
             Which::Bookmarks => "Bookmarks",
             Which::Shop => "Shop details",
+            Which::Websites => "Desktop websites",
+            Which::Clock => "Time zone and clock",
+            Which::Icons => "Desktop icons",
+            Which::Wallpaper => "Wallpaper",
             Which::Pins => "Taskbar pins",
         }
     }
@@ -33,6 +45,10 @@ impl Which {
             Which::Defender => "",
             Which::Bookmarks => "Adding them",
             Which::Shop => "Leaving them on this PC",
+            Which::Websites => "Adding their shortcuts",
+            Which::Clock => "Setting them",
+            Which::Icons => "Showing them",
+            Which::Wallpaper => "Setting it",
             Which::Pins => "Pinning the apps",
         }
     }
@@ -70,10 +86,10 @@ impl Step {
         matches!(self.how, How::Done | How::Skipped | How::Failed)
     }
 
-    /// Whether it has a row in its run. Nobody waits for the bookmarks and the shop's details, so
-    /// they only get one when something went wrong with them.
+    /// Whether it has a row in its run. Nobody waits for what isn't about an app, so that only gets
+    /// one when something went wrong with it.
     pub fn shown(&self) -> bool {
-        !matches!(self.which, Which::Bookmarks | Which::Shop) || self.how == How::Failed || self.retried
+        matches!(self.which, Which::Defender | Which::Pins) || self.how == How::Failed || self.retried
     }
 
     fn ended(self, how: How, said: impl Into<String>, trouble: Option<Trouble>, again: bool) -> Step {
@@ -88,6 +104,13 @@ impl Step {
 
     pub fn cancelled(self) -> Step {
         self.ended(How::Skipped, "Cancelled before it started", None, true)
+    }
+
+    fn came(self, result: Result<Came, Trouble>) -> Step {
+        match result {
+            Ok(Came { done, said }) => self.ended(if done { How::Done } else { How::Skipped }, said, None, false),
+            Err(why) => self.failed(why),
+        }
     }
 
     fn nothing_installed(self) -> Step {
@@ -110,6 +133,25 @@ impl Step {
     }
 }
 
+/// What came of a step that didn't fail.
+#[derive(Debug)]
+pub struct Came {
+    /// It changed something.
+    pub done: bool,
+    pub said: String,
+}
+
+impl Came {
+    pub fn done(said: impl Into<String>) -> Came {
+        Came { done: true, said: said.into() }
+    }
+
+    /// There was nothing to do.
+    pub fn left(said: impl Into<String>) -> Came {
+        Came { done: false, said: said.into() }
+    }
+}
+
 /// What PM Installer did on this PC since it was opened.
 #[derive(Default)]
 pub struct Session {
@@ -127,6 +169,13 @@ pub struct Extras {
     /// Empty when nobody gets any.
     pub bookmarks: Vec<Bookmark>,
     pub card: Option<Card>,
+    /// Those with a shortcut on the desktop.
+    pub sites: Vec<Site>,
+    /// The time zone and the clock are put right.
+    pub clock: bool,
+    /// This PC and Recycle Bin are shown on the desktop.
+    pub icons: bool,
+    pub wall: Option<Arc<Wall>>,
     /// Every app's id in the order of the list. Empty when nothing gets pinned.
     pub order: Vec<String>,
     /// Why Windows Defender still scans the installer folders.
@@ -142,7 +191,16 @@ impl Extras {
         }
         let mut all: Vec<Step> = self.no_guard.iter().map(|t| Step::new(Which::Defender).failed(t.clone())).collect();
         let pins = !self.order.is_empty() && apps.iter().any(|a| a.pin);
-        for (which, wanted) in [(Which::Bookmarks, !self.bookmarks.is_empty()), (Which::Shop, self.card.is_some()), (Which::Pins, pins)] {
+        let wanted = [
+            (Which::Bookmarks, !self.bookmarks.is_empty()),
+            (Which::Shop, self.card.is_some()),
+            (Which::Websites, !self.sites.is_empty()),
+            (Which::Clock, self.clock),
+            (Which::Icons, self.icons),
+            (Which::Wallpaper, self.wall.is_some()),
+            (Which::Pins, pins),
+        ];
+        for (which, wanted) in wanted {
             if wanted {
                 all.push(Step::new(which));
             }
@@ -152,6 +210,8 @@ impl Extras {
 
     /// Before anything is installed.
     pub fn look(&self, places: &Places) {
+        // The drive may be gone by the time it's needed. If this fails, its step says so.
+        _ = self.wall.as_ref().map(|wall| wall.read());
         if !self.bookmarks.is_empty() {
             self.session.lock().unwrap().others.get_or_insert_with(|| bookmarks::others(places));
         }
@@ -167,11 +227,12 @@ impl Extras {
     }
 
     /// Does one step after a run that installed `apps`. If it was `cut_short` by someone, the PC
-    /// gets the bookmarks and the shop's details even without any.
+    /// gets everything that isn't about them even without any.
     pub fn go(&self, step: Step, apps: &[App], cut_short: bool, folders: &Folders, places: &Places) -> Step {
         match step.which {
             Which::Defender => step,
-            Which::Bookmarks | Which::Shop if apps.is_empty() && !cut_short => step.nothing_installed(),
+            Which::Pins => self.pin(step, apps, folders, places),
+            _ if apps.is_empty() && !cut_short => step.nothing_installed(),
             Which::Bookmarks => self.bookmark(step, apps, folders, places),
             Which::Shop => match &self.card {
                 Some(card) => match card.put(places) {
@@ -180,19 +241,27 @@ impl Extras {
                 },
                 None => step,
             },
-            Which::Pins => {
-                let mut session = self.session.lock().unwrap();
-                let place = |app: &App| self.order.iter().position(|id| *id == app.id);
-                let mut wanted: Vec<App> = session.installed.iter().filter(|a| a.pin).cloned().collect();
-                wanted.sort_by_key(place);
-                if !apps.iter().any(|a| a.pin) {
-                    return step.ended(How::Skipped, "No app to pin was installed", None, false);
-                }
-                match taskbar::arrange(&wanted, &mut session.pinned, places, &folders.work) {
-                    Ok(said) => step.ended(How::Done, said, None, false),
-                    Err(why) => step.failed(why),
-                }
-            }
+            Which::Websites => step.came(sites::leave(&self.sites, places).map(|()| Came::done(format!("{} on the desktop", self.sites.len())))),
+            Which::Clock => step.came(setup::clock(places)),
+            Which::Icons => step.came(setup::icons(places)),
+            Which::Wallpaper => match &self.wall {
+                Some(wall) => step.came(wall.put(places)),
+                None => step,
+            },
+        }
+    }
+
+    fn pin(&self, step: Step, apps: &[App], folders: &Folders, places: &Places) -> Step {
+        let mut session = self.session.lock().unwrap();
+        let place = |app: &App| self.order.iter().position(|id| *id == app.id);
+        let mut wanted: Vec<App> = session.installed.iter().filter(|a| a.pin).cloned().collect();
+        wanted.sort_by_key(place);
+        if !apps.iter().any(|a| a.pin) {
+            return step.ended(How::Skipped, "No app to pin was installed", None, false);
+        }
+        match taskbar::arrange(&wanted, &mut session.pinned, places, &folders.work) {
+            Ok(said) => step.ended(How::Done, said, None, false),
+            Err(why) => step.failed(why),
         }
     }
 
@@ -273,7 +342,7 @@ mod tests {
         extras.look(&places);
         let go = |which: Which, apps: &[App]| extras.go(Step::new(which), apps, false, &folders, &places);
         // Nothing of it makes sense when every install failed.
-        for which in [Which::Bookmarks, Which::Shop, Which::Pins] {
+        for which in [Which::Bookmarks, Which::Shop, Which::Websites, Which::Clock, Which::Icons, Which::Pins] {
             let step = go(which, &[]);
             assert!(step.how == How::Skipped && !step.said.is_empty() && !step.again, "{step:?}");
         }
@@ -313,7 +382,7 @@ mod tests {
 
         // Only pins have a row without a reason. Another try keeps the row it was asked for on.
         let row = |which: Which, how: How, retried: bool| Step { how, retried, ..Step::new(which) }.shown();
-        for which in [Which::Bookmarks, Which::Shop] {
+        for which in [Which::Bookmarks, Which::Shop, Which::Websites, Which::Clock, Which::Icons, Which::Wallpaper] {
             assert_eq!([How::Waiting, How::Working, How::Done, How::Skipped, How::Failed].map(|how| row(which, how, false)), [false, false, false, false, true]);
             assert!(row(which, How::Working, true) && row(which, How::Done, true));
         }
@@ -326,6 +395,17 @@ mod tests {
         assert_eq!(logs::count(&text), logs::Count::default());
         assert!(text.contains("Taskbar pins: not done. Chrome couldn't be pinned\r\n    Why: ") && text.contains("Shop details: done. Left on this PC"));
         places.clear().unwrap();
+
+        // The websites and what's put right about Windows, all from one note.
+        let site = |name: &str| Site { website: sites::Website { id: name.to_lowercase(), name: name.into(), address: format!("https://{name}.example/") }, ico: None };
+        let more = Extras { sites: vec![site("One"), site("Two")], clock: true, icons: true, ..extras.clone() };
+        assert_eq!(which(&[&zip], &more), [Which::Bookmarks, Which::Shop, Which::Websites, Which::Clock, Which::Icons]);
+        let said: Vec<String> = [Which::Websites, Which::Clock, Which::Icons, Which::Shop].iter().map(|which| more.go(Step::new(*which), &all, false, &folders, &places).said).collect();
+        assert!(said[0] == "2 on the desktop" && said[1].starts_with("Set to Dhaka, it was ") && said[2..] == ["This PC and Recycle Bin are on the desktop", "Left on this PC"], "{said:?}");
+        let links = ["A shop.lnk", "One.url", "Two.url"].map(|name| base.join("pc\\Desktop").join(name));
+        assert!(links.iter().all(|link| link.exists()));
+        places.clear().unwrap();
+        assert!(!links.iter().any(|link| link.exists()) && !places.used());
         fs::remove_dir_all(&base).unwrap();
         let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all(&key);
     }

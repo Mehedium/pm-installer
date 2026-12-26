@@ -26,6 +26,9 @@ pub enum Glyph {
     Sliders,
     Folder,
     Prompt,
+    Globe,
+    Clock,
+    Picture,
 }
 
 #[derive(Clone, Debug, PartialEq)]

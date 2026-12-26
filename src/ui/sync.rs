@@ -102,6 +102,8 @@ fn picture(item: &Item) -> Picture {
         (_, "command") => Picture::Drawn(Glyph::Prompt),
         (_, "shop") => Picture::Drawn(Glyph::Card),
         (_, "bookmark") => Picture::Drawn(Glyph::Bookmark),
+        (_, "website") => Picture::Drawn(Glyph::Globe),
+        (_, "wallpaper") => Picture::Drawn(Glyph::Picture),
         (_, "settings") => Picture::Drawn(Glyph::Sliders),
         _ => Picture::Drawn(Glyph::Folder),
     }
@@ -229,6 +231,8 @@ impl App {
             "the shop details".to_owned()
         } else if self.unsaved_bookmarks() {
             "the bookmarks".to_owned()
+        } else if self.unsaved_walls() {
+            "the wallpapers".to_owned()
         } else {
             return false;
         };
@@ -380,7 +384,7 @@ impl App {
         let known: Vec<String> = self.book.apps.iter().map(|a| format!("a:{}", a.id)).chain(self.book.commands.iter().map(|c| format!("c:{}", c.id))).collect();
         self.ticked.retain(|t| known.contains(t));
         (self.edit_app, self.edit_command, self.edit_shop, self.edit_bookmarks) = (None, None, None, None);
-        (self.updates, self.shelf) = (None, None);
+        (self.updates, self.shelf, self.edit_walls) = (None, None, None);
         if matches!(self.check, Check::Over(_)) {
             (self.check, self.unseen) = (Check::Never, false);
         }

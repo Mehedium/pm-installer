@@ -26,13 +26,17 @@ use windows_sys::Win32::{
         LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         RemoteDesktop::ProcessIdToSessionId,
-        SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        SystemInformation::{GetLocalTime, GetSystemTimePreciseAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX, SetSystemTime},
         Threading::*,
+        Time::{FileTimeToSystemTime, GetDynamicTimeZoneInformation},
         TpmBaseServices::{TPM_DEVICE_INFO, Tbsi_GetDeviceInfo},
     },
     UI::{
-        Shell::{DefSubclassProc, SetWindowSubclass},
-        WindowsAndMessaging::{EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_SETWORKAREA, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
+        Shell::{DefSubclassProc, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify, SetWindowSubclass},
+        WindowsAndMessaging::{
+            EnumWindows, GetShellWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW, WM_DEVICECHANGE,
+            WM_DISPLAYCHANGE, WM_SETTINGCHANGE,
+        },
     },
 };
 use windows_sys::core::{BOOL, GUID};
@@ -568,6 +572,49 @@ pub fn now() -> (String, String) {
         t
     };
     (format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay), format!("{:02}-{:02}-{:02}", t.wHour, t.wMinute, t.wSecond))
+}
+
+/// What Windows calls this PC's time zone, whatever its language.
+pub fn zone() -> String {
+    let info = unsafe {
+        let mut info = mem::zeroed();
+        GetDynamicTimeZoneInformation(&mut info);
+        info
+    };
+    let name = info.TimeZoneKeyName;
+    String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default())
+}
+
+/// Moves the clock by this many seconds.
+pub fn move_clock(seconds: f64) -> io::Result<()> {
+    unsafe {
+        let mut now: FILETIME = mem::zeroed();
+        GetSystemTimePreciseAsFileTime(&mut now);
+        let there = ((now.dwHighDateTime as i64) << 32 | now.dwLowDateTime as i64) + (seconds * 1e7) as i64;
+        let there = FILETIME { dwHighDateTime: (there >> 32) as u32, dwLowDateTime: there as u32 };
+        let mut time: SYSTEMTIME = mem::zeroed();
+        if FileTimeToSystemTime(&there, &mut time) == 0 || SetSystemTime(&time) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// The icons on the desktop have changed.
+pub fn redraw_desktop() {
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST | SHCNF_FLUSH, ptr::null(), ptr::null()) };
+}
+
+/// The picture on the desktop. Empty for a plain colour.
+pub fn wallpaper() -> String {
+    let mut name = [0u16; 1024];
+    unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, name.len() as u32, name.as_mut_ptr().cast(), 0) };
+    String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default())
+}
+
+pub fn set_wallpaper(picture: &str) -> io::Result<()> {
+    let set = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, wide(picture).as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+    if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Such as 19045. Windows 11 still calls itself 10, but its builds start at 22000.

@@ -78,7 +78,7 @@ fn ending(name: &str) -> Option<String> {
 }
 
 /// What an address can't hold as it is.
-fn encode(path: &str) -> String {
+pub fn encode(path: &str) -> String {
     let mut out = String::new();
     for b in path.bytes() {
         if b.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&b) { out.push(b as char) } else { out += &format!("%{b:02X}") }
@@ -389,7 +389,7 @@ fn find(repo: &str, wanted: &str) -> Result<Found, Trouble> {
 
 /// All of an answer, if it's a web page. A few servers call every file one, so what it starts with
 /// counts too.
-fn web_page(answer: &Answer) -> Result<Option<String>, Trouble> {
+pub fn web_page(answer: &Answer) -> Result<Option<String>, Trouble> {
     if !answer.header("Content-Type").contains("text/html") {
         return Ok(None);
     }
@@ -427,7 +427,7 @@ fn links(html: &str, page: &str) -> Vec<String> {
 }
 
 /// The full address of a link on a page. Only encrypted ones count.
-fn join(page: &str, link: &str) -> Option<String> {
+pub fn join(page: &str, link: &str) -> Option<String> {
     let link = link.split('#').next().filter(|l| !l.is_empty())?;
     let (scheme, rest) = page.split_once("://")?;
     let rest = rest.split(['?', '#']).next()?;

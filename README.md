@@ -21,7 +21,7 @@ Windows asks for administrator rights each time, because installers need them. T
 
 ## What it does
 
-- **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details and taskbar pins.
+- **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details, the time zone, desktop icons, a wallpaper and taskbar pins.
 - **Ready-made apps.** Tick them in a list and they're downloaded with the link and the silent switches filled in.
 - **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window.
 - **License numbers.** An app can have one. It's on its row during an install, with a button that copies it.
@@ -75,7 +75,7 @@ Keep one copy of the folder on your own PC, where adding and changing apps is qu
 
 Before anything happens it shows what goes where, what will be deleted and how large it is. Then:
 
-- **Apps, commands, bookmarks, shop details and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
+- **Apps, commands, bookmarks, shop details, wallpapers and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
 - **Logs and install data** end up on both. A log you deleted on one side goes on the other as well.
 - **PM Installer itself** goes to the drive if your PC has a newer version. If the drive has the newer one, your PC takes that first.
 
@@ -117,9 +117,9 @@ Newer versions of Windows only let their own programs change pins directly. On W
 
 ## When something goes wrong
 
-Pins have a row of their own at the end of a run: done, skipped or failed, with the reason, what to do and a button to try just that again. Bookmarks and shop details only get one if they fail. It's all in the log. None of it changes whether an app counts as installed.
+Pins have a row of their own at the end of a run: done, skipped or failed, with the reason, what to do and a button to try just that again. Everything else that comes after the apps only gets one if it fails. It's all in the log. None of it changes whether an app counts as installed.
 
-Cancel all stops the installs and still leaves the bookmarks and your shop's details on the PC. So does closing the window during a run. Pins are skipped then.
+Cancel all stops the installs and still does the rest, such as the bookmarks and your shop's details. So does closing the window during a run. Only pins are skipped then.
 
 ## Your shop's details
 
@@ -130,7 +130,24 @@ Fill in the name, phone, website and logo under Maintenance, Shop details. After
 - a contact card with your logo, on the desktop and in the Start menu. It's one web page in `C:\ProgramData\Shop details` that opens without internet.
 - your name, phone, hours and website in Windows, under Settings, System, About. If the PC's maker already filled those in, theirs stay.
 
-Nothing runs in the background. "Try on this PC" shows what a customer gets, and "Remove from this PC" takes all of it away.
+- a shortcut on the desktop for each website you add on the same page. It opens in the customer's usual browser and has the site's own icon, which is kept on the drive so it works offline.
+
+Nothing runs in the background. "Try on this PC" shows what a customer gets. "Remove from this PC" takes all of it away, and also puts back the time zone, the desktop icons and the wallpaper from the next two sections.
+
+A password at the bottom of that page keeps it and the wallpapers closed until someone types it. It's a light lock against curious hands: it's plain text in `apps.toml` on the drive. If you forget it, delete the line that starts with `password` there.
+
+## Windows setup
+
+After an install each PC also gets, unless you turn it off under Maintenance:
+
+- the time zone of Dhaka, and the right time if it's online. Without internet the clock stays as it is, and the log says what it shows.
+- This PC and Recycle Bin on the desktop.
+
+If you aren't in Bangladesh, turn off "Set the time zone to Dhaka and check the clock".
+
+## Wallpapers
+
+Under Maintenance, Wallpapers, add pairs of pictures: one for the desktop, one for the lock screen. Turn on "Give each PC one after an install" and every PC gets one of the pairs, picked at random. The customer can change both afterwards. A Windows that isn't activated may refuse the lock screen picture. The run then says so.
 
 ## Install data
 
@@ -148,9 +165,9 @@ Antivirus programs sometimes delete installers from the drive or in the middle o
 
 ## Updates
 
-It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; `apps`, `apps.toml`, `logs`, `shop` and `stats` are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
+It looks for a newer release when it opens, downloads it quietly and starts using it the next time it opens. Only the exe is replaced; your apps, lists, pictures, logs and settings are never touched. It waits while anything is installing, and without internet it carries on as it is. This can be turned off under Maintenance.
 
-It goes online for that, for the ready-made list when you press Add app, and for the downloads you start yourself. It sends nothing about you or the PC.
+It goes online for that, for the ready-made list when you press Add app, for the downloads you start yourself, for the icon of a website you add to your shop's details, and to ask a time server what time it is on a PC it sets up. It sends nothing about you or the PC.
 
 ## What's in the folder
 
@@ -160,6 +177,8 @@ It goes online for that, for the ready-made list when you press Add app, and for
     apps\          your installers
     logs\          one file per run, and a backup of apps.toml
     shop\          your logo, if you added one
+    websites\      the icons of your desktop websites
+    wallpapers\    your pictures for the desktop and the lock screen
     stats\         a line for every install
     sync.toml      how things were at the last sync
 

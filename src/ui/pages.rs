@@ -1,7 +1,7 @@
 //! The screens. Everything spans the whole window, and the button that does it is on the right.
 
 use super::{
-    App, Area, Ask, Check, Dialog, EditApp, EditCommand, LOGO, MARGIN, PICKED, Update, View, key,
+    App, Area, Ask, Check, Dialog, EditApp, EditCommand, MARGIN, PICKED, Update, View, key,
     kit::{self, ACCENT, DANGER, DIM, FAINT, Look, TEXT, body, line, mono, semi},
     links::{named, progress_row, two_lines, words},
 };
@@ -34,9 +34,9 @@ const SMALL: Vec2 = vec2(108.0, kit::SMALL_H);
 pub(super) const PAD: f32 = 16.0;
 const GAP: f32 = 10.0;
 /// A label with its field, and the space to the next.
-const BLOCK: f32 = 80.0;
+pub(super) const BLOCK: f32 = 80.0;
 /// That space, which nothing needs after the last one.
-const LAST: f32 = BLOCK - 22.0 - kit::FIELD_H;
+pub(super) const LAST: f32 = BLOCK - 22.0 - kit::FIELD_H;
 /// From one line in a part of Maintenance to the next.
 const LINE: f32 = 34.0;
 
@@ -106,7 +106,7 @@ pub(super) fn heading(ui: &Ui, area: Area, text: &str) -> bool {
     kit::back(ui, pos2(area.left, HEAD)).clicked()
 }
 
-fn small(ui: &Ui, right: Pos2, text: &str, look: Look, enabled: bool) -> egui::Response {
+pub(super) fn small(ui: &Ui, right: Pos2, text: &str, look: Look, enabled: bool) -> egui::Response {
     kit::button(ui, Rect::from_min_size(right - vec2(SMALL.x, SMALL.y / 2.0), SMALL), (text, look, enabled))
 }
 
@@ -803,7 +803,7 @@ impl App {
         self.tabs(ui, area);
         let opened = self.opened;
         scroll(ui, area, "maintenance", TOP, area.foot + kit::PILL_H, |ui| {
-            for part in 0..9 {
+            for part in 0..11 {
                 ui.scope(|ui| {
                     let drop = kit::arrive(ui, opened, part * 2);
                     match part {
@@ -812,9 +812,11 @@ impl App {
                         2 => self.integrity_part(ui, area, drop),
                         3 => self.updates_part(ui, area, drop),
                         4 => self.shop_part(ui, area, drop),
-                        5 => self.bookmarks_part(ui, area, drop),
-                        6 => self.logs_part(ui, area, drop),
-                        7 => self.records_part(ui, area, drop),
+                        5 => self.walls_part(ui, area, drop),
+                        6 => self.windows_part(ui, area, drop),
+                        7 => self.bookmarks_part(ui, area, drop),
+                        8 => self.logs_part(ui, area, drop),
+                        9 => self.records_part(ui, area, drop),
                         _ => self.update_part(ui, area, drop),
                     }
                 });
@@ -937,76 +939,6 @@ impl App {
                 self.dialog = Some(Dialog::Trouble(Trouble { what, ..p.trouble.clone() }));
             }
             y += tall;
-        }
-    }
-
-    fn shop_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
-        let shop = &self.book.shop;
-        let empty = shop.is_empty();
-        let text = if empty { "Not filled in".to_owned() } else { [&shop.name, &shop.phone, &shop.website].into_iter().filter(|t| !t.is_empty()).map(String::as_str).collect::<Vec<_>>().join(", ") };
-        let mut part = Part::new(ui, area, drop, "Shop details", &text, None, Part::room(!empty as usize), 1);
-        if part.button(ui, if empty { "Fill in" } else { "Edit" }, Look::Glass, true) {
-            self.open_shop();
-        }
-        if !empty && part.switch(ui, "Leave them on each PC after an install", !self.book.shop.paused) {
-            self.book.shop.paused ^= true;
-            self.save();
-        }
-    }
-
-    pub(super) fn edit_shop_page(&mut self, ui: &mut Ui, area: Area) {
-        let changed = self.unsaved_shop();
-        let Some(edit) = &mut self.edit_shop else { return self.go(View::Maintenance) };
-        let back = heading(ui, area, "Shop details");
-        let opened = self.opened;
-        let (l, r) = (area.left, area.right);
-        let half = (r - l - 20.0) / 2.0;
-        let picture = self.icons.get(LOGO);
-        let mut pick = false;
-        scroll(ui, area, "edit-shop", TOP, area.foot - 12.0, |ui| {
-            ui.scope(|ui| {
-                let drop = kit::arrive(ui, opened, 0);
-                let space = row(ui, area, 84.0 + 3.0 * BLOCK).translate(vec2(0.0, drop));
-                kit::tile(ui, Rect::from_min_size(space.min, vec2(space.width(), 64.0)), 0.0);
-                let mid = space.top() + 32.0;
-                // One that isn't read yet counts too.
-                let have = !matches!(picture, Some(None));
-                let b = small(ui, pos2(r - PAD, mid), if have { "Replace" } else { "Choose file" }, Look::Glass, !edit.busy);
-                pick = b.clicked();
-                if have {
-                    kit::icon(ui, pos2(l + PAD + 16.0, mid), picture, "");
-                }
-                let x = l + PAD + if have { 46.0 } else { 0.0 };
-                line(ui, pos2(x, mid), Align2::LEFT_CENTER, if have { "Logo" } else { "No logo chosen" }, body(15.0), if have { TEXT } else { DIM }, b.rect.left() - x - 16.0);
-
-                let shop = &mut edit.shop;
-                let fields = [("Name", &mut shop.name), ("Phone", &mut shop.phone), ("Website", &mut shop.website), ("Email", &mut shop.email), ("Address", &mut shop.address), ("Opening hours", &mut shop.hours)];
-                for (i, (name, value)) in fields.into_iter().enumerate() {
-                    let left = if i % 2 == 0 { l } else { r - half };
-                    let y = space.top() + 84.0 + BLOCK * (i / 2) as f32;
-                    kit::label(ui, pos2(left, y), name);
-                    kit::field(ui, Rect::from_min_size(pos2(left, y + 22.0), vec2(half, kit::FIELD_H)), name, value, "", body(15.0));
-                }
-            });
-        });
-        let ready = !edit.shop.is_empty() && !edit.busy;
-        let here = edit.here;
-        let clicked = kit::spread(ui, l, r, area.foot, &[(if here { "Remove from this PC" } else { "Try on this PC" }, Look::Glass, if here { !edit.busy } else { ready }), ("Cancel", Look::Glass, true), ("Save", Look::Primary, ready && changed)]);
-        if pick {
-            self.asks.push(Ask::Logo);
-        }
-        if clicked[2] {
-            if self.save_shop() {
-                self.edit_shop = None;
-                self.go(View::Maintenance);
-            }
-        } else if clicked[0] {
-            if !(self.busy() && self.wait()) {
-                self.try_shop(!here);
-            }
-        } else if back || clicked[1] || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
-            self.edit_shop = None;
-            self.go(View::Maintenance);
         }
     }
 
@@ -1415,13 +1347,13 @@ impl Part {
 
     /// How much taller a part gets with this many lines under its head. There's as much space
     /// between them and the button as there is around all of it.
-    fn room(lines: usize) -> f32 {
+    pub(super) fn room(lines: usize) -> f32 {
         if lines == 0 { 0.0 } else { 38.0 + LINE * (lines - 1) as f32 }
     }
 
     /// The next line under the head, with a switch in the middle below the button. True when it's
     /// clicked.
-    fn switch(&mut self, ui: &Ui, name: &str, on: bool) -> bool {
+    pub(super) fn switch(&mut self, ui: &Ui, name: &str, on: bool) -> bool {
         let at = self.below;
         self.below.y += LINE;
         line(ui, at, Align2::LEFT_CENTER, name, body(14.0), TEXT, self.axis - 36.0 - at.x);
@@ -1590,6 +1522,10 @@ impl<'a> Entry<'a> {
                 Which::Defender => Glyph::Shield,
                 Which::Bookmarks => Glyph::Bookmark,
                 Which::Shop => Glyph::Card,
+                Which::Websites => Glyph::Globe,
+                Which::Clock => Glyph::Clock,
+                Which::Icons => Glyph::Screen,
+                Which::Wallpaper => Glyph::Picture,
                 Which::Pins => Glyph::Pin,
             }),
             key: format!("s:{}", step.which.name()),

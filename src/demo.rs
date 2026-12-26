@@ -10,7 +10,10 @@ use crate::{
     installer::Kind,
     logs, profiles,
     shop::Shop,
-    stats, sync, when, win,
+    sites::Website,
+    stats, sync,
+    walls::{self, Pair},
+    when, win,
 };
 use std::{
     env, fs, io,
@@ -330,6 +333,29 @@ fn zipped(to: &Path, programs: &[&str]) -> io::Result<files::Record> {
     Ok(files::Record { path: to.file_name().unwrap().to_string_lossy().into_owned(), size, sha256 })
 }
 
+/// A picture of hills under a sky of these colours, as large as a usual screen.
+pub fn scenery(to: &Path, sky: [u8; 3], ground: [u8; 3]) -> io::Result<()> {
+    const SIZE: (u32, u32) = (1920, 1080);
+    fs::create_dir_all(to.parent().unwrap())?;
+    let mut rows = Vec::with_capacity((SIZE.0 * SIZE.1 * 3) as usize);
+    for y in 0..SIZE.1 {
+        let down = y as f32 / SIZE.1 as f32;
+        for x in 0..SIZE.0 {
+            let across = x as f32 / SIZE.0 as f32;
+            // Three rows of hills, each darker than the one behind it.
+            let hill = |n: f32| 0.48 + 0.15 * n + 0.07 * ((across * (4.0 + 2.0 * n) + n * 1.7).sin() + 0.4 * (across * 13.0 + n * 3.1).sin());
+            let before = [0.0, 1.0, 2.0].into_iter().filter(|n| down > hill(*n)).count();
+            let (colour, light) = if before == 0 { (sky, 0.55 + 0.75 * down) } else { (ground, 1.15 - 0.27 * before as f32) };
+            rows.extend(colour.map(|c| (c as f32 * light).min(255.0) as u8));
+        }
+    }
+    let mut png = png::Encoder::new(io::BufWriter::new(fs::File::create(to)?), SIZE.0, SIZE.1);
+    png.set_color(png::ColorType::Rgb);
+    png.set_depth(png::BitDepth::Eight);
+    png.set_compression(png::Compression::Fast);
+    png.write_header().and_then(|mut w| w.write_image_data(&rows)).map_err(io::Error::other)
+}
+
 /// Logs of runs that never were, `ago` days back.
 fn old_logs(folders: &Folders) -> io::Result<()> {
     let today = logs::day(&win::now().0).unwrap_or_default();
@@ -478,8 +504,21 @@ pub fn set_up() -> io::Result<()> {
         mark("Google Drive", "https://drive.google.com/", "Office"),
     ];
     fs::write(folders.root.join(bookmarks::FILE), bookmarks::html(&bookmarks))?;
-    Book { settings: Settings { main_folder: main.to_string_lossy().into_owned(), ..Settings::default() }, shop, apps, commands, bookmarks }.save(&folders)?;
-    fs::create_dir_all(downloads())?;
+    let site = |name: &str, address: &str, picture: &str| {
+        let site = Website { id: new_id(name, [].into_iter()), name: name.into(), address: address.into() };
+        site.keep(&fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("branding\\ico").join(picture))?, &folders)?;
+        Ok::<Website, io::Error>(site)
+    };
+    let websites = vec![site("Your shop", "https://example.com/", "pm-installer-round.ico")?, site("Warranty check", "https://example.com/warranty", "pm-installer-done.ico")?];
+    let pictures = [("Blue hills.png", [96, 150, 214], [52, 96, 92]), ("Blue night.png", [28, 40, 84], [20, 34, 48]), ("Red evening.png", [214, 112, 84], [92, 44, 52]), ("Green morning.png", [170, 206, 190], [58, 116, 70])];
+    for (name, sky, ground) in pictures {
+        scenery(&downloads().join(name), sky, ground)?;
+    }
+    fs::write(downloads().join("Not really a picture.jpg"), "Only here to try the app with.")?;
+    let pair = Pair { pictures: [0, 1].map(|i: usize| Some(downloads().join(pictures[i].0))), ..Pair::default() };
+    let wallpapers = walls::keep(&[pair], &[], &folders).map_err(|t| io::Error::other(t.what))?;
+    let settings = Settings { main_folder: main.to_string_lossy().into_owned(), password: "1234".into(), ..Settings::default() };
+    Book { settings, shop, apps, commands, bookmarks, websites, wallpapers }.save(&folders)?;
     fs::write(downloads().join("Bookmarks to import.html"), bookmarks::html(&[mark("YouTube", "https://www.youtube.com/", ""), mark("Wikipedia", "https://www.wikipedia.org/", ""), mark("Speed test", "https://fast.com/", "Tools")]))?;
     // The pretend PC comes with Edge. Its owner saved a bookmark in Brave, and pinned something.
     // Firefox's installer has been at work, but nobody opened it.
@@ -492,6 +531,8 @@ pub fn set_up() -> io::Result<()> {
     fs::create_dir_all(home.join("Roaming\\Mozilla\\Firefox"))?;
     fs::write(home.join("Roaming\\Mozilla\\Firefox\\profiles.ini"), "[BackgroundTasksProfiles]\nMozillaBackgroundTask-308046B0AF4A39CB-defaultagent=ab.MozillaBackgroundTask\n")?;
     fs::write(pc.join("taskbar.txt"), "File Explorer.lnk|Microsoft.Windows.Explorer|w|\nMicrosoft Edge.lnk|MSEdge|w|\n|Microsoft.WindowsStore_8wekyb3d8bbwe!App|w|\nCalculator.lnk||p|\n")?;
+    // Its clock is as wrong as one on a real shop PC was.
+    fs::write(pc.join("clock.txt"), "50400")?;
     installer(&downloads().join("Paint Tool setup.exe"), 12)?;
     zipped(&downloads().join("Sketch pad.zip"), &["Sketch pad/Sketch pad portable.exe", "Sketch pad/tools/Converter portable.exe"])?;
     old_logs(&folders)?;

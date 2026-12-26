@@ -18,6 +18,8 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
     apps\          one folder per app
     logs\          one file per run, plus a backup of apps.toml
     shop\          the shop's logo
+    websites\      the icon of each website that goes on the desktop
+    wallpapers\    one folder per pair of pictures
     stats\         installs.csv, one line per install
     sync.toml      how both sides were at the last sync
 
@@ -83,11 +85,11 @@ One folder, copied anywhere, on any drive letter.
 
 ## One click
 
-1. Install does everything without a question: apps, commands, bookmarks, shop details, then taskbar pins.
-2. Pins have a row that ends as done, skipped or failed, with the reason and what to do. Bookmarks and shop details only get a row if they fail. While they're at work, the run says it's almost done. One that could end differently can be tried again alone.
+1. Install does everything without a question: apps, commands, bookmarks, shop details, desktop websites, Windows setup, wallpaper, then taskbar pins.
+2. Pins have a row that ends as done, skipped or failed, with the reason and what to do. Everything else on that list only gets a row if it fails. While they're at work, the run says it's almost done. One that could end differently can be tried again alone.
 3. All of it is in the log. None of it changes how an install is counted.
 4. A run with only commands and a test install do none of it.
-5. Cancel all stops the installs, then still does the bookmarks and the shop details, even if no app was installed yet. Pins are skipped. Without a cancel, a run in which every install failed leaves neither.
+5. Cancel all stops the installs, then still does all of it apart from the pins, even if no app was installed yet. Without a cancel, a run in which every install failed does none of it.
 6. An installed app without a shortcut in the Start menu gets one before the pins, also in a test install: the one from the desktop, or one to its program if it's clear which that is. The log says which got one and which didn't.
 
 ## Bookmarks
@@ -172,7 +174,23 @@ One folder, copied anywhere, on any drive letter.
 1. The shop's name, phone, website, email, address, hours and logo are filled in once and kept on the drive.
 2. After a run that installed an app, or that was cancelled, the PC gets a contact card that works offline, with a shortcut on the desktop and in the Start menu, and the support lines under Settings, System, About. One switch turns this off.
 3. Support lines filled in by the PC's maker are never replaced.
-4. Nothing runs in the background, and all of it can be removed from the same page. A test install leaves nothing.
+4. Websites on the same page, each with a name and an address, get a shortcut on the desktop that opens them in the default browser. A site's own icon is fetched when it's added and kept on the drive. Without one the shortcut has a plain icon. The switch for the shop's details counts for these too.
+5. A password can keep the shop's details, the websites and the wallpapers closed, with the switches that belong to them. It's typed once and unlocks them until the app closes. Empty means none. It's kept as plain text on the drive and never in the program, because it only has to stop a curious hand.
+6. Nothing runs in the background. All of it can be removed from the same page, and so can Windows setup and the wallpaper. What was there before comes back, unless someone changed it since. Only the clock stays right. A test install leaves nothing.
+
+## Windows setup
+
+1. The time zone is set to Dhaka. The clock is compared with a time server and put right if the PC is online, however far off it is. The log says what the zone was, what the clock shows, and whether it could be checked.
+2. This PC and Recycle Bin are shown on the desktop. One that someone hid again after an earlier visit stays hidden.
+3. Each has a switch, and both start on.
+4. If the PC is used by another account than the administrator's, its desktop is left alone.
+
+## Wallpapers
+
+1. A pair is a picture for the desktop and one for the lock screen. One of the two is enough. The pictures come from the user and are kept on the drive.
+2. With the switch on, each PC gets one pair, picked at random, and only once. The switch starts off.
+3. The lock screen is set the way Settings does it, for the account that's signed in. The policy that would stop the customer from choosing another picture is never used. If Windows refuses, the row says so and where the picture is.
+4. Windows' own picture of the day is turned off for the lock screen, because it would cover the new one.
 
 ## File protection
 
@@ -192,7 +210,7 @@ An exclusion doesn't protect files an installer unpacks elsewhere, and it lets a
 2. Without internet it carries on: no message, no wait.
 3. A new version is downloaded beside the exe and its SHA-256 is checked. It takes over when the app closes, or right away with Update now.
 4. Only the exe is ever replaced. Nothing is downloaded or replaced during an install.
-5. Apart from this, the ready-made list and the download links, the app never goes online.
+5. Apart from this, the app only goes online for the ready-made list, the download links, the icon of a website that's added to the shop's details, and to ask a time server on a PC it sets up.
 
 ## Trying it out
 

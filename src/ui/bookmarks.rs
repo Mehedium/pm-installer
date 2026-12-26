@@ -4,12 +4,13 @@ use super::{
     App, Area, Ask, EditBookmarks, View,
     kit::{self, DIM, Look, TEXT, body, line},
     pages::{PAD, Part, TOP, heading, plural, row, scroll},
+    shop::remove,
 };
 use crate::{
     bookmarks::{self, Bookmark},
     trouble::Trouble,
 };
-use egui::{Align, Align2, Id, Key, Rect, Ui, pos2, vec2};
+use egui::{Align, Align2, Key, Rect, Ui, pos2, vec2};
 use std::{fs, path::Path};
 
 /// One bookmark with the gap to the next.
@@ -124,11 +125,7 @@ impl App {
                         field.request_focus();
                     }
                 }
-                let cross = Rect::from_center_size(pos2(r - 14.0, space.top() + kit::FIELD_H / 2.0), vec2(28.0, 28.0));
-                let (remove, h) = kit::touch(ui, Id::unique(("remove bookmark", i)), cross, "Remove", true);
-                ui.painter().rect_filled(cross, 14.0, kit::glass(0.10 * h));
-                kit::cross(ui.painter(), cross.center(), kit::mix(DIM, TEXT, h));
-                if remove.clicked() {
+                if remove(ui, pos2(r - 14.0, space.top() + kit::FIELD_H / 2.0), ("remove bookmark", i)) {
                     gone = Some(i);
                 }
             }

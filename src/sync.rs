@@ -543,6 +543,7 @@ fn differences(key: &Key, a: &State, b: &State) -> String {
         let names: Vec<&String> = names.iter().filter(other).copied().collect();
         // These come with an installer or a link.
         let with = |n: &&&String| !["version", "mark"].contains(&n.as_str());
+        let called = |name: &str| if key.0 == "wallpaper" && name != "name" { "pictures".to_owned() } else { called(name) };
         parts = if names.iter().any(|n| with(&n)) { names.iter().filter(with).map(|n| called(n)).collect() } else { names.iter().map(|_| "version".to_owned()).collect() };
     }
     if a.beside != b.beside {
@@ -1058,6 +1059,9 @@ fn name((list, id): &Key, value: &Value) -> Option<String> {
         (SETTINGS, "scan") => "Exclude during installs".to_owned(),
         (SETTINGS, "no_bookmarks") => "Bookmarks on or off".to_owned(),
         (SETTINGS, "no_auto_update") => "Look for updates".to_owned(),
+        (SETTINGS, "no_time_zone") => "Time zone and clock".to_owned(),
+        (SETTINGS, "no_desktop_icons") => "Icons on the desktop".to_owned(),
+        (SETTINGS, "wallpapers") => "Wallpapers on or off".to_owned(),
         (SETTINGS, other) => capital(&other.replace('_', " ")),
         (other, "") => capital(&other.replace('_', " ")),
         _ => value.get("name")?.as_str()?.to_owned(),
@@ -1261,6 +1265,48 @@ mod tests {
         let file = stats::file(pair.at(side));
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, format!("\u{feff}{HEAD}\r\n{}\r\n", lines.join("\r\n"))).unwrap();
+    }
+
+    #[test]
+    fn what_the_shop_leaves_behind_goes_along() {
+        use crate::{
+            sites::Website,
+            walls::{self, Wall},
+        };
+        let p = Pair::new("shop");
+        p.put(Side::Pc, "alpha", &[("a.exe", "one")]);
+        assert!(p.sync().trouble.is_none());
+        let (picture, site) = (p.base.join("Hills.jpg"), Website { id: "shop".into(), name: "Shop".into(), address: "https://a.example/".into() });
+        fs::write(&picture, "hills").unwrap();
+        site.keep(b"icon", &p.ours).unwrap();
+        let keep = |had: &[walls::Wallpaper], picture: &Path| walls::keep(&[walls::Pair { id: had.first().map_or(String::new(), |w| w.id.clone()), pictures: [Some(picture.to_owned()), None] }], had, &p.ours).unwrap();
+        let first = keep(&[], &picture);
+        p.edit(Side::Pc, |b| {
+            (b.websites, b.wallpapers) = (vec![site], first.clone());
+            (b.settings.password, b.settings.wallpapers) = ("secret word".into(), true);
+        });
+        let plan = p.look();
+        let mut names: Vec<&str> = plan.items.iter().map(|i| i.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Hills", "Password", "Shop", "Wallpapers on or off"]);
+        assert!(!said(&plan).iter().any(|line| format!("{line:?}").contains("secret word")), "nobody reads the password there");
+        assert!(p.sync().trouble.is_none());
+        p.same();
+        assert_eq!((p.text(Side::Drive, "websites\\shop\\icon.ico").as_deref(), p.text(Side::Drive, "wallpapers\\hills\\desktop.jpg").as_deref()), (Some("icon"), Some("hills")));
+        assert_eq!(p.book(Side::Drive).settings.password, "secret word");
+        assert!(Wall::any(&p.book(Side::Drive).wallpapers, &p.theirs).unwrap().read().is_ok());
+
+        fs::write(&picture, "other hills").unwrap();
+        let second = keep(&first, &picture);
+        p.edit(Side::Pc, |b| (b.wallpapers, b.websites) = (second.clone(), Vec::new()));
+        walls::tidy(&second, &p.ours);
+        crate::sites::tidy(&[], &p.ours);
+        assert!(p.look().items.iter().any(|i| i.name == "Hills" && i.said().starts_with("Pictures")), "{:?}", said(&p.look()));
+        assert!(p.sync().trouble.is_none());
+        assert_eq!((p.text(Side::Drive, "wallpapers\\hills\\desktop-2.jpg").as_deref(), p.text(Side::Drive, "wallpapers\\hills\\desktop.jpg")), (Some("other hills"), None));
+        assert!(!p.theirs.website("shop").exists());
+        p.same();
+        fs::remove_dir_all(&p.base).unwrap();
     }
 
     #[test]
@@ -1593,28 +1639,28 @@ mod tests {
     #[test]
     fn what_later_versions_add_comes_along() {
         let p = Pair::new("later");
-        let text = |model: &str| format!("[wallpaper]\nrandom = true\n\n[[driver]]\nid = \"{model}\"\nname = \"Laptop {model}\"\nusual = 3\nfiles = [{{ path = \"net\\\\a.inf\", size = 3, sha256 = \"{}\" }}]\n", files::hash_text("inf"));
+        let text = |model: &str| format!("[background]\nrandom = true\n\n[[driver]]\nid = \"{model}\"\nname = \"Laptop {model}\"\nusual = 3\nfiles = [{{ path = \"net\\\\a.inf\", size = 3, sha256 = \"{}\" }}]\n", files::hash_text("inf"));
         let write = |f: &Folders, path: &str, text: &str| {
             fs::create_dir_all(f.root.join(path).parent().unwrap()).unwrap();
             fs::write(f.root.join(path), text).unwrap();
         };
         write(&p.ours, "drivers\\e14\\net\\a.inf", "inf");
-        write(&p.ours, "wallpaper\\pair 1\\desktop.jpg", "picture");
+        write(&p.ours, "background\\pair 1\\desktop.jpg", "picture");
         write(&p.ours, "someone else's.txt", "private");
         let copy = |f: &Folders, text: &str| Copy::read(f.clone(), toml::from_str(text).unwrap()).unwrap();
         let plan = Plan::new([copy(&p.ours, &text("e14")), copy(&p.theirs, "")], None);
-        assert_eq!(said(&plan), ["Laptop e14 Clear Some(Pc) New, 1 KB", "Wallpaper Clear Some(Pc) New, 1 KB"]);
+        assert_eq!(said(&plan), ["Background Clear Some(Pc) New, 1 KB", "Laptop e14 Clear Some(Pc) New, 1 KB"]);
         whole(plan.run(&mut |_, _| true));
         assert_eq!(p.text(Side::Drive, "drivers\\e14\\net\\a.inf").as_deref(), Some("inf"));
-        assert_eq!(p.text(Side::Drive, "wallpaper\\pair 1\\desktop.jpg").as_deref(), Some("picture"));
+        assert_eq!(p.text(Side::Drive, "background\\pair 1\\desktop.jpg").as_deref(), Some("picture"));
         assert!(p.text(Side::Drive, "someone else's.txt").is_none(), "nothing else is touched");
         let list = p.text(Side::Drive, "apps.toml").unwrap();
         assert!(list.contains("[[driver]]") && list.contains("random = true") && list.contains("usual = 3"));
 
         // From then on they're compared like everything else.
-        write(&p.theirs, "wallpaper\\pair 2\\desktop.jpg", "second");
+        write(&p.theirs, "background\\pair 2\\desktop.jpg", "second");
         let plan = Plan::new([copy(&p.ours, &text("e14")), copy(&p.theirs, &list)], None);
-        assert_eq!(said(&plan), ["Wallpaper Clear Some(Drive) Files, 1 KB"]);
+        assert_eq!(said(&plan), ["Background Clear Some(Drive) Files, 1 KB"]);
     }
 
     #[test]

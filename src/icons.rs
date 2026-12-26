@@ -1,6 +1,6 @@
 //! An installer's own icon. Exe files carry one, and MSI packages keep theirs in a table.
 
-use crate::win::wide;
+use crate::{pictures, win::wide};
 use egui::{Color32, ColorImage};
 use std::{fs, mem, path::Path, ptr};
 use windows_sys::{
@@ -32,8 +32,17 @@ pub fn read(file: &Path, side: usize, scratch: &Path) -> Option<ColorImage> {
 
 /// The icon of `file` as an .ico of its own, in the sizes Windows uses.
 pub fn ico(file: &Path, scratch: &Path) -> Option<Vec<u8>> {
+    made_of(|side| read(file, side, scratch))
+}
+
+/// The same made from any picture Windows can open.
+pub fn from_picture(file: &Path) -> Option<Vec<u8>> {
+    made_of(|side| pictures::read(file, [side, side], pictures::Fit::Inside))
+}
+
+fn made_of(picture: impl Fn(usize) -> Option<ColorImage>) -> Option<Vec<u8>> {
     const SIDES: [u32; 4] = [256, 48, 32, 16];
-    let pictures = SIDES.iter().map(|side| read(file, *side as usize, scratch).map(|p| plain(&p))).collect::<Option<Vec<_>>>()?;
+    let pictures = SIDES.iter().map(|side| picture(*side as usize).map(|p| plain(&p))).collect::<Option<Vec<_>>>()?;
     Some(crate::shop::ico(&SIDES, &pictures))
 }
 

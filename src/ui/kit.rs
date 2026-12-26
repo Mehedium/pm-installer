@@ -528,6 +528,20 @@ pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
             path(&[(-6.0, -3.0), (-3.0, 0.0), (-6.0, 3.0)]);
             path(&[(-0.5, 3.5), (5.0, 3.5)]);
         }
+        Glyph::Globe => {
+            p.circle_stroke(centre, 8.5, pen);
+            p.add(egui::epaint::EllipseShape::stroke(centre, vec2(3.8, 8.5), pen));
+            path(&[(-8.5, 0.0), (8.5, 0.0)]);
+        }
+        Glyph::Clock => {
+            p.circle_stroke(centre, 8.5, pen);
+            path(&[(0.0, -5.0), (0.0, 0.0), (3.5, 2.5)]);
+        }
+        Glyph::Picture => {
+            frame(19.0, 14.0, 0.0, 2.0);
+            path(&[(-9.0, 4.0), (-4.0, -1.0), (0.5, 3.5), (3.5, 0.5), (9.0, 5.0)]);
+            dot(4.5, -3.5);
+        }
         Glyph::Pin => {
             path(&[(-4.0, -8.0), (4.0, -8.0)]);
             path(&[(-2.5, -8.0), (-3.0, -1.5), (-6.0, 2.0), (6.0, 2.0), (3.0, -1.5), (2.5, -8.0)]);
@@ -611,6 +625,15 @@ pub fn switch(ui: &Ui, right: Pos2, name: &str, on: bool) -> Response {
 }
 
 pub fn field(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, hint: &str, font: FontId) -> Response {
+    entry(ui, rect, id, value, hint, font, false)
+}
+
+/// One that shows dots for what's typed.
+pub fn secret(ui: &mut Ui, rect: Rect, id: &str, value: &mut String) -> Response {
+    entry(ui, rect, id, value, "", body(15.0), true)
+}
+
+fn entry(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, hint: &str, font: FontId, hidden: bool) -> Response {
     let edit = ui.scope_id().with(("field", id));
     let live = ui.memory(|m| m.has_focus(edit));
     let t = ui.ctx().animate_value_with_time(edit.with("f"), if live { 1.0 } else { 0.0 }, HOVER);
@@ -623,6 +646,7 @@ pub fn field(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, hint: &str, 
     child.add(
         egui::TextEdit::singleline(value)
             .id(edit)
+            .password(hidden)
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 0)))
             .min_size(rect.size())
             .align(Align2::LEFT_CENTER)

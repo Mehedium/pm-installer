@@ -18,13 +18,16 @@ mod installer;
 mod logs;
 mod net;
 mod pc;
+mod pictures;
 mod portable;
 mod profiles;
 mod queue;
 mod raster;
 mod screen;
+mod setup;
 mod shell;
 mod shop;
+mod sites;
 mod source;
 mod specs;
 mod starter;
@@ -37,6 +40,7 @@ mod tasks;
 mod trouble;
 mod ui;
 mod update;
+mod walls;
 mod when;
 mod win;
 mod zips;
@@ -216,6 +220,7 @@ impl Host {
             let path = match ask {
                 ui::Ask::Installer => dialog.add_filter("Installers", &["exe", "msi", "msix", "appx", "msixbundle", "appxbundle", "bat", "cmd", "zip"]).pick_file(),
                 ui::Ask::Logo => dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "gif", "ico"]).pick_file(),
+                ui::Ask::Wallpaper(_, place) => dialog.set_title(["Picture for the desktop", "Picture for the lock screen"][place]).add_filter("Pictures", &pictures::KINDS).pick_file(),
                 ui::Ask::Bookmarks => dialog.add_filter("Bookmarks", &["html", "htm"]).pick_file(),
                 ui::Ask::MainFolder => dialog.set_title("PM Installer folder on the main PC").set_directory(self.app.main_folder()).pick_folder(),
             };

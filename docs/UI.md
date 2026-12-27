@@ -73,8 +73,9 @@ The user decided these. They count more than taste.
 | To say something worked, or what to wait for | `self.say` | [Toasts](#toasts) |
 | To say something failed | `self.complain` with a `Trouble` | [Errors](#errors) |
 | To ask before something can't be undone | a `Dialog` | [Questions](#questions) |
-| Busy, nobody knows for how long | `kit::wave` | [Progress](#progress-and-waiting) |
-| Busy, and how much is done is known | `kit::dots` | [Progress](#progress-and-waiting) |
+| Something goes on that has the bottom of the page | `kit::bar` | [Progress](#progress-and-waiting) |
+| Busy, in a row or a tile | `kit::wave`, or `kit::dots` when the share is known | [Progress](#progress-and-waiting) |
+| Something waits for the user on another page | `kit::notice` | [Progress](#progress-and-waiting) |
 
 ## Colours, sizes and fonts
 
@@ -88,7 +89,7 @@ All from `kit.rs`:
 | `ACCENT` | `#47C6FF` | switched on, ticked, focus, progress |
 | `ON_ACCENT` | `#08090C` | ink on top of `ACCENT` |
 | `DANGER` | `#FF867C` | what went wrong. Text and marks, not surfaces |
-| `CAUTION` | `#FFCB70` | the middle zone of the health bars |
+| `CAUTION` | `#FFCB70` | the middle zone of the health bars, and a test that ended with Caution |
 
 - `glass(a)` is white at the opacity `a`. A quiet fill under a glyph is `glass(0.10)`, a hovered row `glass(0.07 * h)`.
 - `mix(a, b, t)` blends two colours. Use it for hovers: `mix(DIM, TEXT, h)`.
@@ -118,7 +119,7 @@ Corners: tile 12, field and text box 10, icon 8, checkbox 6, question 26, toast 
 | `body(13.0)` | the second line of a tile or row, labels |
 | `mono(13.0)` | scripts, output, paths, the details of an error, license numbers |
 
-`semi` and `body` are Inter with Segoe UI for letters it lacks, `mono` is Consolas. Nothing is smaller than 12, apart from the keys in the keyboard test.
+`semi` and `body` are Inter with Segoe UI for letters it lacks, `mono` is Consolas. Nothing is smaller than 12.
 
 **Writing text on the screen.** There are no egui labels in here. Text goes to a place:
 
@@ -196,6 +197,10 @@ if let Some(i) = kit::choice(ui, rect, "view", &["Simple", "Detailed"], detailed
 let head = row(ui, area, if first { 28.0 } else { 42.0 });
 line(ui, pos2(area.left, head.bottom() - 18.0), Align2::LEFT_CENTER, "To this PC", semi(14.0), DIM, area.right - area.left);
 ```
+
+From three tiles on that ask for the same two answers, the heading has a link for each answer at its right end, such as "Keep for all" (`sync_tiles` in `src/ui/sync.rs`). In a narrow window they go under it.
+
+Two answers are only worth asking for if the user can tell which one is right. So each has a few words under it: what it is there, or how it changed.
 
 ## Buttons
 
@@ -276,7 +281,7 @@ if r.lost_focus() { /* they're done typing */ }
 
 `kit::secret` is the same with dots. `r.request_focus()` puts the cursor in it.
 
-**Text box.** `kit::text_box(ui, rect, id, &mut text, true)` for a script. With `false` it can only be selected and copied. `kit::live_box` is for output that's still growing: it stays at the end unless someone scrolls up.
+**Text box.** `kit::text_box(ui, rect, id, &mut text, true)` for a script. With `false` it can only be selected and copied. `kit::text_box_height` says how tall one has to be, so a few lines don't lie in a box as large as the page. `kit::live_box` is for output that's still growing: it stays at the end unless someone scrolls up.
 
 **Anything else that can be clicked** goes through `kit::touch`. It gives the hand, the hover from 0 to 1, and the name for screen readers:
 
@@ -285,6 +290,8 @@ let (r, h) = kit::touch(ui, Id::unique(("thing", id)), rect, name, true);
 ```
 
 **Marks:** `kit::tick` (worked, `ACCENT`), `kit::dash` (neither, `DIM`), `kit::cross` (failed, `DANGER`).
+
+**How a test ended:** `parts::verdict` in `src/ui/parts.rs` draws the whole card (`L0-disk`). The first line says how good it is and what was found, in the colour for it. The second says what that means and what to do, in full sentences. What was measured is in the box under it, and isn't said again above.
 
 **Health:** `kit::zones` with a marker in one of three zones (`44-specs`).
 
@@ -355,9 +362,11 @@ pub(super) fn thing_part(&mut self, ui: &mut Ui, area: Area, drop: f32) {
 
 | | |
 |---|---|
-| `kit::wave(ui, left, width, seed)` | Busy, and nobody knows how much is left |
-| `kit::dots(ui, left, width, share)` | A share from 0 to 1 that's really known |
-| `links::progress_row(ui, area, said, share, stopping)` | The whole row at the bottom while a page works: Cancel, the dots, and what's going on. True when Cancel was pressed |
+| `kit::bar(ui, rect, share, said, hover, room)` | The solid bar at the bottom of a page. It fills up in blue, and without a share a piece of it wanders. `room` is what stays free on the right |
+| `links::progress_row(ui, area, said, share, stopping)` | The whole row at the bottom while a page works: Cancel and the bar. True when Cancel was pressed |
+| `kit::wave(ui, left, width, seed)` | Busy, in a row or a tile, or on a page that waits for its content |
+| `kit::dots(ui, left, width, share)` | The same with a share from 0 to 1 that's really known |
+| `kit::notice(ui, rect, said, act, hover)` | A bright blue line over the whole width, for something that waits for the user (`EE-apps-notice`) |
 
 A page that still waits for its content (`47-specs-reading`):
 
@@ -366,7 +375,11 @@ line(ui, centre - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Comparing", body(15.0
 kit::wave(ui, centre + vec2(-99.0, 16.0), 198.0, 0);
 ```
 
-There are no spinners and no bars. While a page works, `progress_row` takes the place of its buttons. Cancel is disabled once it's pressed, until the work has stopped.
+There are no spinners. What goes on at the bottom has to be seen from a step away, so it's solid, 40 or 44 tall and has `TEXT` in it. The user found the dots there too faint on 27-12-2026. They stay in rows and tiles.
+
+The line on the other pages (`strip` in `src/ui/work.rs`) shows one thing: what's going on, or else what ended or isn't saved, or else that a sync is needed. Only the first is a bar and only the last is a notice. Nothing else may use the notice, or it stops being noticed.
+
+While a page works, `progress_row` takes the place of its buttons. Its text is never empty. Cancel is disabled once it's pressed, until the work has stopped.
 
 ## Errors
 

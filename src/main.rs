@@ -61,12 +61,11 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
-    event::{MouseButton, StartCause, WindowEvent},
+    event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    keyboard::PhysicalKey,
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     platform::windows::{Color, IconExtWindows, WindowAttributesExtWindows, WindowExtWindows},
-    window::{Fullscreen, Icon, Theme, UserAttentionType, Window, WindowId, WindowLevel},
+    window::{Icon, Theme, UserAttentionType, Window, WindowId, WindowLevel},
 };
 
 /// 60 frames a second at most, since nothing else paces a CPU-drawn window.
@@ -266,15 +265,6 @@ impl Host {
         window.request_redraw();
     }
 
-    /// Fills the whole screen while the app wants that.
-    fn fill(&self) {
-        let Some(Shown { window, .. }) = &self.window else { return };
-        if self.app.fills_screen() != window.fullscreen().is_some() {
-            window.set_fullscreen(self.app.fills_screen().then_some(Fullscreen::Borderless(None)));
-            window.request_redraw();
-        }
-    }
-
     /// The taskbar icon says how a run ended, and flashes if nobody is looking at the window.
     fn show_outcome(&mut self) {
         let (Some(shown), now) = (&self.window, self.app.icon()) else { return };
@@ -373,24 +363,6 @@ impl ApplicationHandler<Nudge> for Host {
             WindowEvent::CursorEntered { device_id } => {
                 let _ = shown.input.on_window_event(&shown.window, &WindowEvent::CursorMoved { device_id, position: self.mouse });
             }
-            // Every key does nothing but light up while they're tested.
-            WindowEvent::KeyboardInput { ref event, is_synthetic, .. } if self.app.wants_keys() => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    self.app.key(code, event.state.is_pressed(), event.repeat, is_synthetic, win::message_time());
-                }
-                return;
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let number = match button {
-                    MouseButton::Left => 0,
-                    MouseButton::Right => 1,
-                    MouseButton::Middle => 2,
-                    MouseButton::Back => 3,
-                    MouseButton::Forward => 4,
-                    MouseButton::Other(_) => usize::MAX,
-                };
-                self.app.button(number, state.is_pressed(), win::message_time());
-            }
             WindowEvent::CloseRequested => {
                 self.app.close();
                 return self.wake_at(Some(Instant::now()));
@@ -424,7 +396,6 @@ impl ApplicationHandler<Nudge> for Host {
             let _ = shown.window.drag_window();
         }
         self.reshape();
-        self.fill();
         if std::mem::take(&mut self.unsettled) {
             self.settle(false);
         }

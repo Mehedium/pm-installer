@@ -127,7 +127,7 @@ impl Now {
     }
 
     /// Many makers stop here on purpose, so the battery lasts longer.
-    fn limited(&self) -> bool {
+    pub fn limited(&self) -> bool {
         self.state == State::Held && matches!(self.percent, 55..=63 | 77..=86)
     }
 

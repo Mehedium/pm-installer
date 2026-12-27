@@ -23,24 +23,24 @@ Windows asks for administrator rights each time, because installers need them. T
 
 - **One click.** Install does everything without questions: the apps, then bookmarks, your shop's details, the time zone, desktop icons, a wallpaper and taskbar pins. It only asks first if the PC runs on a battery that's nearly empty.
 - **Ready-made apps.** Tick them in a list and they're downloaded with the link and the silent switches filled in.
-- **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window, and so do older InstallShield setups without a recorded `setup.iss`.
+- **Silent installs.** It recognises Inno Setup, NSIS, MSI, WiX Burn, InstallShield, Squirrel and MSIX, and fills in the silent switches. Anything else opens its own window, and so do older InstallShield setups without a recorded `setup.iss`. When a silent install fails, Own window on its row tries it that way.
 - **License numbers.** An app can have one. It's on its row during an install, with a button that copies it, whole or block by block.
 - **Zips.** An app can also be a zip, with an installer or a portable app inside. It's unpacked while it's copied.
 - **Download links.** An app can have a link to its GitHub project or its installer. Update then puts the newest installer on the drive, without installing anything.
 - **A queue that knows Windows.** Installers that are safe together run side by side, the rest take turns. How many depends on the PC's memory and disk. Apps that open their own window come last.
 - **Elapsed and estimated time,** shown before you press Install as well. Estimates come from how long each app took before, adjusted to the PC's processor, memory and disk. Any install can be cancelled.
-- **Nothing keeps you waiting.** Installs and downloads go on while you use the rest of the app. A line at the bottom shows how far they are and opens their page.
+- **Nothing keeps you waiting.** Installs and downloads go on while you use the rest of the app. A bar at the bottom shows how far they are and opens their page.
 - **Errors with reasons.** Exit codes are turned into what happened, why, and what to do, with the command, Windows' own message and the end of the installer's log ready to copy.
 - **Proof that it worked.** An app counts as installed when Windows lists it, not only when its installer says so.
 - **Presets** such as Home and Office tick a set of apps. Select all ticks the whole list.
 - **Commands** for PowerShell or cmd can be saved and run after the apps. What they print is shown while they run.
 - **PC specs** on one page, in the same order on every PC: processor, memory, disks, graphics, screen, Windows, serial number, battery and network. Simple shows what matters, Detailed shows everything. Problems such as a missing driver stand out. Copy puts all the details on the clipboard as text.
-- **Troubleshooting.** 23 parts of a PC, from the keyboard to the internet, each with a test and a fix. The report can be copied and is saved on the drive.
+- **Troubleshooting.** 12 parts of a PC, from the disk to the internet, each with a test and a fix. Each result says how good it is, what that means and what to do. The report can be copied and is saved on the drive.
 - **Clean up.** Tick preinstalled apps and trial antivirus programs to remove them, and make a weak PC faster with a few switches that can all be turned back.
 - **Disk and battery health** as a bar with three zones: bad, caution and good. It comes from the wear of an SSD, the bad sectors of a hard disk, and what a battery still holds.
 - **Charging.** PC specs shows live whether the battery really charges, with how many watts, and whether that's slow.
 - **File checks.** Every file's SHA-256 is stored when you add it and checked again right before it runs. A file that changed doesn't run. To change one yourself, press Open folder on the app's edit page, then Save.
-- **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back.
+- **Sync.** Keep a copy on your own PC, plug in the flash drive and press Sync. Apps you changed go to the drive, logs and install data come back. A blue line on every page tells you when one is needed.
 - **Logs** of every run can be read under Maintenance. Ones older than the number of days you type can be deleted there.
 - **Any screen.** On a small one everything gets smaller to fit, and the window follows when the resolution or scaling changes.
 
@@ -75,17 +75,20 @@ Maintenance, App updates lists every app that has a link and updates one or all 
 
 ## Your PC and the flash drive
 
-Keep one copy of the folder on your own PC, where adding and changing apps is quick, and one on the flash drive. When the drive is plugged in, Maintenance on your PC has a Sync button. It finds the drive by itself, right on it or one folder deep.
+Keep one copy of the folder on your own PC, where adding and changing apps is quick, and one on the flash drive. When the drive is plugged in, Maintenance on your PC has a Sync button. It finds the drive by itself, right on it or one folder deep. If something isn't the same, a blue line on every page says so. After the first sync the copy on the drive does the same while it runs on your PC. On other PCs it says nothing.
 
 Before anything happens it shows what goes where, what will be deleted and how large it is. Then:
 
 - **Apps, commands, bookmarks, shop details, wallpapers and settings** that changed on one side go to the other, deleted ones too. If the same thing changed on both, you pick the one that counts.
-- **Logs and install data** end up on both. A log you deleted on one side goes on the other as well.
+- **Logs and install data** end up on both. A log you deleted on one side goes on the other as well. If all of them are gone from one side, it asks first.
+- **Missing or cut-off installers** are copied over from the side that still has them.
 - **PM Installer itself** goes to the drive if your PC has a newer version. If the drive has the newer one, your PC takes that first.
 
-The first time there's nothing to compare with, so your PC's version counts, and you decide about each thing that's only on the drive.
+The first time there's nothing to compare with, so you pick which one counts for each thing that isn't the same, and decide about each thing that's only on the drive.
 
-Clocks don't matter, since both sides remember how things were at the last sync. Files are copied beside the old ones and checked before they take their place, so pulling out the drive halfway breaks nothing. Sync again and it goes on from there.
+Clocks don't matter, since both sides remember how things were at the last sync. Files are copied beside the old ones and read back before they take their place, so pulling out the drive halfway breaks nothing. Sync again and it goes on from there. A file that's in use or too large for the drive is left out and named, and the rest is synced. Each sync leaves a log on both sides.
+
+You can use several drives. Each has its own record, and with two plugged in you choose one.
 
 The main folder for copying files back, and how fast the drive is, stay different on each side.
 
@@ -97,11 +100,11 @@ To choose on the spot, set the app to install "In its own window". Its normal wi
 
 ### License numbers
 
-A silent install can't ask for a license number. Depending on its maker, the app installs without it and asks when it's first opened, or the install fails. So set such an app to install "In its own window", switch on License number and type it in. Copy license on the app's row then copies it, to paste into the installer or the app.
+A silent install can't ask for a license number. Depending on its maker, the app installs without it and asks when it's first opened, or the install fails. So switch on License number and type it in. That also sets the app to install "In its own window". Copy license on the app's row then copies it, to paste into the installer or the app.
 
 If the installer has a separate box for each part of the number, turn on Copy in blocks. `1234-5678-9012` becomes three blocks, and each copy takes the next one. PM Installer shrinks to a small bar at the top of the screen meanwhile, which stays above the installer. Click a block to copy it again, and Full window to go back.
 
-Some installers take the number as a silent switch instead. Its maker's site says so.
+Some installers take the number as a silent switch instead. Its maker's site says so. Pick "Silently" again for those.
 
 The number is kept as plain text in `apps.toml` and its backup on the drive, so whoever has the drive can read it. One that's in the silent switches also ends up in the log if that install fails.
 
@@ -115,18 +118,17 @@ What a command prints also goes into the log on the drive.
 
 ## Troubleshooting
 
-Press Test or Fix beside a part, or Test everything. The parts that can be tested without you are done in the background, while you go through the others one by one. Each ends as working, a problem, or not tested. A part without its driver says "No driver", because that doesn't mean it's broken.
+Press Test or Fix beside a part, or Test everything. Nobody has to do anything while it runs. There are 12 parts: drivers, internet, Wi-Fi, network cable, Bluetooth, battery and charging, disk, memory, slow PC, Windows, Windows Update and shutting down.
 
-- **By itself:** drivers, internet, Wi-Fi, network cable, Bluetooth, battery and charging, disk, memory, Windows, Windows Update, slowdowns under load, and sudden shutdowns
-- **With you:** sound, microphone, camera, screen, HDMI, keyboard, touchpad, mouse, USB, headphone jack and card reader
+Each ends as Good, Caution, Bad or Not tested, with what that means and what to do about it. Slow PC looks for the reason: heat, the disk, free space, memory, or too many apps that start with Windows. A part without its driver says "No driver", because that doesn't mean it's broken.
 
-**Fix** starts with the gentlest step, tests again and stops as soon as it works. Where only a person can tell, it asks. Each step can also be run alone, such as Repair Windows files under Windows. Whatever restarts the PC or deletes something asks first. A disk that's failing is never repaired, since that can finish it off. Copy the files first.
+**Fix** starts with the gentlest step, tests again and stops as soon as it works. Each step can also be run alone, such as Repair Windows files under Windows. Whatever restarts the PC or deletes something asks first. A disk that's failing is never repaired, since that can finish it off. Copy the files first.
 
 Drivers come from Windows Update only. For a device it has no driver for, the page shows the number to search for. Without Wi-Fi and cable, it says how to get online with an Android phone and a USB cable.
 
 On Windows 11 24H2 and later, Windows hides the list of Wi-Fi networks until Location is on. The page says so and has a button that opens that setting.
 
-It can't show the temperature of the processor or the speed of the fan, because that needs a driver of its own. The test under load says instead whether the PC slows down.
+It can't show the temperature of the processor or the speed of the fan, because that needs a driver of its own. Slow PC says instead whether it slows down under load.
 
 ## Clean up
 
@@ -206,7 +208,7 @@ It's there to make estimates and installs better later. Only a sync copies it, b
 
 ## Antivirus
 
-Antivirus programs sometimes delete installers from the drive or in the middle of a copy. PM Installer can exclude its own `apps` folder and its copy folder from Windows Defender. It does that by itself when you press Install, and takes the exclusion out again when it closes, unless you choose to keep it. Files in an excluded folder aren't scanned at all, so only add installers you trust. To have them scanned, turn off "Exclude during installs" under Maintenance, Antivirus. That's kept on the drive, so it counts for every PC.
+Antivirus programs sometimes delete installers from the drive or in the middle of a copy. PM Installer can exclude its own `apps` folder and its copy folder from Windows Defender. It does that by itself when you press Install, and takes the exclusion out again when it closes, unless you choose to keep it. A sync does the same for as long as it copies installers. Files in an excluded folder aren't scanned at all, so only add installers you trust. To have them scanned, turn off "Exclude during installs" under Maintenance, Antivirus. That's kept on the drive, so it counts for every PC.
 
 ## Updates
 
@@ -220,7 +222,7 @@ It goes online for that, for the ready-made list when you press Add app, for the
     apps.toml      your apps, commands, bookmarks and settings
     bookmarks.html your bookmarks, to import by hand
     apps\          your installers
-    logs\          one file per run, the reports of tests, and a backup of apps.toml
+    logs\          one file per run and sync, the reports of tests, and backups of apps.toml and sync.toml
     shop\          your logo, if you added one
     websites\      the icons of your desktop websites
     wallpapers\    your pictures for the desktop and the lock screen

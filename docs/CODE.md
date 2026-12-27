@@ -48,10 +48,10 @@ Each file begins with a few lines about itself. Read those before changing one.
 | `work.rs` | What goes on in the background, the line at the bottom, going from page to page |
 | `links.rs` | Download links and the page App updates |
 | `starters.rs`, `commands.rs` | Add app, Add command |
-| `parts.rs`, `hands.rs`, `drivers.rs` | Troubleshooting: the list and the fixes, the tests that need someone, drivers |
+| `parts.rs`, `drivers.rs` | Troubleshooting: the list, the tests and fixes, drivers |
 | `cleanup.rs` | Clean up and speed |
 | `shop.rs`, `bookmarks.rs` | Shop details with websites, wallpapers and the password, and bookmarks |
-| `sync.rs` | The Sync card and its page |
+| `sync.rs` | The Sync card, its page, and what the line on the other pages says |
 | `license.rs` | License numbers in blocks, and the small bar |
 | `shots.rs` | Pictures of every screen, and the tests that click through the app |
 
@@ -64,7 +64,7 @@ Each file begins with a few lines about itself. Read those before changing one.
 | `steps.rs` | What comes after the installs |
 | `installer.rs` | Kinds of installers, silent switches, exit codes, Windows' list of apps |
 | `tasks.rs` | Adds an app, checks all files, copies them back |
-| `files.rs`, `zips.rs`, `folder.rs` | Copying with SHA-256, zips, files that were changed by hand |
+| `files.rs`, `zips.rs`, `folder.rs` | Copying with SHA-256 and reading back, zips, files that were changed by hand |
 | `portable.rs`, `startmenu.rs`, `taskbar.rs` | Portable apps, shortcuts, pins |
 | `eta.rs`, `pc.rs`, `stats.rs` | How long it takes, how strong the PC is, `installs.csv` |
 | `guard.rs` | Antivirus and the exclusion in Windows Defender |
@@ -82,7 +82,7 @@ Each file begins with a few lines about itself. Read those before changing one.
 | `bloat.rs`, `speed.rs` | What can be removed, and the switches for speed |
 | `specs.rs`, `specs.ps1`, `health.rs`, `power.rs` | PC specs, health of disks and batteries, charging |
 | `devices.rs`, `drivers.rs` | Devices without a driver, and Windows Update |
-| `check/` | Troubleshooting: `mod.rs` has the parts and tests, `fix.rs` the steps, the others one kind of hardware each |
+| `check/` | Troubleshooting: `mod.rs` has the parts, the tests and what a result means, `slow.rs` why a PC is slow, `fix.rs` the steps, the others one kind of hardware each |
 | `win.rs`, `icons.rs`, `pictures.rs` | Calls to Windows, icons of installers, pictures |
 
 **Beside the code**
@@ -116,7 +116,7 @@ App::spawn(|send| …)  →  send(Msg::Thing(result))  →  App::receive  →  c
 - `Msg` in `src/ui/mod.rs` has one variant for each kind of news. `send` also asks for a new frame.
 - What can fail sends a `Result<_, Trouble>`.
 - What can be cancelled gets an `Arc<AtomicBool>`, looks at it often, and stops.
-- If an old answer could arrive after a new question, send a number along and compare it. `Msg::Compared` and `Msg::Hands` do.
+- If an old answer could arrive after a new question, send a number along and compare it. `Msg::Compared` and `Msg::Glanced` do.
 - A run is the exception. It has its own thread and a `Run` behind a lock that the page reads. Hold that lock only for a moment, or the page stutters.
 
 ## What's kept on the drive
@@ -128,6 +128,22 @@ App::spawn(|send| …)  →  send(Msg::Thing(result))  →  App::receive  →  c
 - A switch that's usually on is stored by its opposite, such as `no_auto_update` and `scan`. So a list without it means the usual thing.
 - Something that's shown to people has the day first. File names and `installs.csv` have the year first, so they sort.
 - Sync reads `apps.toml` as plain TOML, and takes along whatever is in there. Another file beside it isn't synced. The rules are at the top of `src/sync.rs`.
+- `sync.toml` is `Past`: the list as it was, the logs both had, the order of each list, and where the main PC keeps its folder. A second copy is in `logs\sync.toml.bak`.
+
+## How a sync goes
+
+1. `sync::others` finds the other side: flash drives, or the main PC for a copy that runs from a drive. `Msg::Drives` brings them.
+2. `App::glance` compares the two in the background with `sync::look(…, touch: false)`, which must not change anything on either side. `Msg::Glanced` brings a `Waiting`. It runs again when a page opens after a `save()`.
+3. The page compares with `touch: true`. That puts right what an earlier sync left halfway and a list that can't be read, and writes the records if there's nothing to do.
+4. `Plan` has one `Item` for each thing that isn't the same. `why` says whether someone has to pick, `from` is the side that counts, and `trouble()` why it can't be copied.
+5. `Plan::run` first makes sure that both lists are still the ones that were compared. Then it does one item after another. `Halt::Failed` ends it, and what only concerns one item goes into `left_out`.
+6. `write_log` and `record` come last. What isn't the same on both sides by then stays in the record as it was before, so the next sync still sees who changed it.
+
+Traps:
+
+- Windows keeps what it just wrote in memory, so reading a file again proves nothing about the drive. `files::reread` goes past that.
+- An item with a trouble still counts in `items`. `Plan::waits` leaves it out, or the blue line would ask for a sync that can't help.
+- Exclusions for a sync go through `guard::exclude_too` and `include_these`, which leave alone what the user or a run has excluded.
 
 ## How a run goes
 
@@ -177,11 +193,11 @@ This is the part where mistakes hurt a customer.
 6. How it's undone, in `Places::clear`.
 
 **A part of the PC in Troubleshooting.**
-1. A variant of `Part` in `src/check/mod.rs`, in `ALL` and in either `ALONE` or `TOGETHER`, with its name, icon and `owns`, which tells its devices.
-2. If it runs by itself, its test in `check::run`. It gives back an `Outcome` and only looks.
-3. If it needs someone, its page in `hands_side` in `src/ui/hands.rs`.
+1. A variant of `Part` in `src/check/mod.rs`, in `ALL` and `ORDER`, with its name, icon and `owns`, which tells its devices. It has to work without anyone doing something.
+2. Its test in `check::run`. It only looks, and gives back `Outcome::good`, `caution`, `bad` or `untested` with what was found, in a few words that fit a tile. `.so(means, todo)` adds what that means and what to do, without a full stop at the end. `.with(lines)` adds what was measured.
+3. Judge in a function of its own that gets the numbers, such as `one_disk`, so a test can try all of them. `explains` in the tests checks that none is left unexplained.
 4. What helps in `fix::steps`, gentlest first. A step that loses something has a question in `ask`. Then `after` and `hopeless`.
-5. What it says on the pretend PC, in `src/check/pretend.rs`.
+5. What it says on the pretend PC, in `src/check/pretend.rs`, and in `check::sample` for the pictures.
 
 **An app that Clean up can remove.** Its exact package name in the list in `src/bloat.rs`. What's never on it is in [REQUIREMENTS.md](REQUIREMENTS.md#clean-up).
 
@@ -249,7 +265,7 @@ PM_INSTALLER_SHOTS=target/shots PM_INSTALLER_ONLY=01,25 ./target/debug/PMInstall
 | G | Commands |
 | I | Drivers |
 | J | Clean up and speed |
-| K, L | Troubleshooting, and the tests that need someone |
+| K, L | Troubleshooting: the list and the fixes, and what results look like |
 
 A new screen gets its own, in `save_all`. Give each state that looks different one, and one at 760 x 560 and at 456 x 900:
 
@@ -278,7 +294,7 @@ Only a build with `dev` looks at these.
 | `PM_INSTALLER_ONLY`, `PM_INSTALLER_SIZE` | Which pictures, and how large |
 | `PM_INSTALLER_ROOT` and `PM_INSTALLER_WORK` | Both together: the folder with `apps.toml`, and the one for copies |
 | `PM_INSTALLER_PC` | The folder that stands in for the PC |
-| `PM_INSTALLER_FLASH` | The folder that stands in for the flash drive |
+| `PM_INSTALLER_FLASH` | The folder that stands in for the flash drive. Several are split by `;` |
 | `PM_INSTALLER_UNINSTALL_KEY` | The registry key that stands in for Windows' list of apps |
 | `PM_INSTALLER_UPDATE_FROM` | Another address for new versions |
 | `PM_INSTALLER_SCREEN` | Pretend the screen has this size, such as `800x560` |

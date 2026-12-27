@@ -4,7 +4,6 @@ mod bookmarks;
 mod cleanup;
 mod commands;
 mod drivers;
-mod hands;
 pub mod kit;
 mod license;
 mod links;
@@ -147,7 +146,9 @@ enum Msg {
     Log(PathBuf, std::io::Result<String>),
     LogsDeleted(Result<usize, Trouble>, Vec<logs::Entry>),
     /// The flash drive with PM Installer on it, if there's one now.
-    Drive(Option<crate::sync::Found>),
+    Drives(Vec<crate::sync::Found>),
+    /// What waits for a sync, for the look with this number.
+    Glanced(u32, sync::Waiting),
     /// How it compares. The number tells which comparison it was.
     Compared(u32, Result<crate::sync::Look, Trouble>),
     /// What a sync is at, and how much is done.
@@ -166,7 +167,6 @@ enum Msg {
     /// Which step of the fix of a part that was, and how it went.
     Stepped(check::Part, usize, Box<Result<check::fix::Did, Trouble>>),
     /// From a test that needs someone. The number tells which visit to its page it's from.
-    Hands(u32, hands::News),
     /// What the batteries do right now.
     Batteries(Vec<Block>),
     Wrong(Box<Trouble>),
@@ -234,6 +234,8 @@ struct EditApp {
     preset: String,
     /// It has a license number. Without this the one that was typed isn't saved.
     licensed: bool,
+    /// Turning that on switched it to its own window, and turning it off goes back.
+    windowed: bool,
     /// How far the download is, or the copying.
     step: Option<Step>,
     /// It was saved, and is being copied. Nothing on the page can be changed any more.
@@ -247,7 +249,7 @@ struct EditApp {
 
 impl EditApp {
     fn new(app: book::App, new: bool) -> EditApp {
-        EditApp { licensed: !app.license.is_empty(), app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, offers: Vec::new(), got: None, preset: String::new(), step: None, saving: false, stop: Arc::default(), folder: Folder::default(), watch: Watch::default() }
+        EditApp { licensed: !app.license.is_empty(), windowed: false, app, new, source: None, whole_folder: false, programs: Vec::new(), ico: None, reading: false, offers: Vec::new(), got: None, preset: String::new(), step: None, saving: false, stop: Arc::default(), folder: Folder::default(), watch: Watch::default() }
     }
 
     /// What to call the app in a sentence.
@@ -583,9 +585,8 @@ impl App {
         self.unseen &= view != View::Maintenance;
         if view == View::Maintenance {
             self.look_for_drive();
-        }
-        if view != View::Part {
-            self.checkup.hands.stop();
+        } else if self.sync.stale {
+            self.glance();
         }
         if view == View::Cleanup {
             self.look_at_bloat();
@@ -732,6 +733,7 @@ impl App {
 
     fn save(&mut self) -> bool {
         self.estimate = None;
+        self.sync.stale = true;
         match self.book.save(&self.folders) {
             Ok(()) => true,
             Err(e) => {
@@ -1023,7 +1025,8 @@ impl App {
                         Err(why) => self.complain(why),
                     }
                 }
-                Msg::Drive(found) => self.drive_found(found),
+                Msg::Drives(found) => self.drives_found(found),
+                Msg::Glanced(turn, waiting) => self.glanced(turn, waiting),
                 Msg::Compared(turn, result) => self.compared(turn, result),
                 Msg::Syncing(name, share) => self.sync_step(name, share),
                 Msg::Synced(out) => self.synced(*out),
@@ -1035,7 +1038,6 @@ impl App {
                 Msg::Testing(said, share) => self.testing_on(said, share),
                 Msg::Tested(part, outcome) => self.tested(part, *outcome),
                 Msg::Stepped(part, index, result) => self.stepped(part, index, *result),
-                Msg::Hands(visit, news) => self.hands_heard(visit, news),
                 Msg::Batteries(now) => specs::put_batteries(&mut self.specs, now),
                 Msg::Wrong(why) => self.complain(*why),
                 Msg::Bloat(list, trouble) => self.bloat_seen(list, trouble),
@@ -1453,11 +1455,6 @@ impl App {
         if self.dialog.is_some() {
             // The page behind a question stays where it is.
             ui.input_mut(|i| [Key::Home, Key::End, Key::PageUp, Key::PageDown].map(|key| i.consume_key(Modifiers::NONE, key)));
-        }
-        if self.dialog.is_some() || !self.troubles.is_empty() {
-            self.checkup.hands.full = None;
-        } else if self.fills_screen() {
-            return self.full_page(ui);
         }
         // Questions, errors and the end need the whole window.
         if self.dialog.is_some() || !self.troubles.is_empty() || self.closing || self.ending {

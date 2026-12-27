@@ -663,9 +663,14 @@ impl Shared {
         let app = ready.app.clone();
         ready.clean();
 
+        // Someone may get further in its own window. Not if they stopped it themselves.
+        let windowed = app.silent && app.kind != Kind::Msix;
         let restart = match result {
             Ok(restart) => restart,
-            Err(trouble) => return self.fail(index, trouble.fact("Ran for", clock(started.elapsed()))),
+            Err(trouble) => {
+                self.learn(index, |f| f.try_window = windowed && !stop.load(Ordering::Relaxed));
+                return self.fail(index, trouble.fact("Ran for", clock(started.elapsed())));
+            }
         };
         if restart {
             self.run.lock().unwrap().restart = true;
@@ -691,6 +696,7 @@ impl Shared {
                 }
                 if patience.elapsed() > Duration::from_secs(if app.listed_as.is_empty() { 3 } else { 10 }) {
                     let fresh: Vec<&str> = after.iter().filter(|a| !before.contains(a)).map(String::as_str).collect();
+                    self.learn(index, |f| f.try_window = windowed && fresh.is_empty());
                     let facts = |t: Trouble| {
                         let look_for = if app.listed_as.is_empty() { &app.name } else { &app.listed_as };
                         this_pc(t.fact("Exit code", "0, which means success").fact("Looked for", look_for).fact("New in Windows' app list", if fresh.is_empty() { "nothing".into() } else { fresh.join(", ") }).fact("Ran for", clock(started.elapsed())))
@@ -1254,6 +1260,7 @@ pub mod tests {
             }
             let run = queue.run.lock().unwrap();
             assert!(run.good() == 0 && matches!(run.items[0].state, State::Failed | State::Skipped), "{how}");
+            assert!(!run.items[0].facts.try_window, "someone wanted it to stop");
             let steps: Vec<_> = run.steps.iter().map(|s| (s.which, s.how, s.said.as_str(), s.shown())).collect();
             let pins = if how == 2 { "No app to pin was installed" } else { "Cancelled before it started" };
             assert_eq!(steps, [(Which::Bookmarks, How::Done, "1 added to Brave", false), (Which::Shop, How::Done, "Left on this PC", false), (Which::Pins, How::Skipped, pins, true)], "{how}");
@@ -1265,6 +1272,36 @@ pub mod tests {
             drop(run);
             places.clear().unwrap();
         }
+    }
+
+    /// Its own window is offered when that may get further.
+    #[test]
+    fn knows_when_its_own_window_may_help() {
+        let key = format!("Software\\PM Installer Test window-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("pm installer window-{}", std::process::id()));
+        let _clean = Clean(root.clone(), key.clone());
+        let folders = Folders { root: root.clone(), work: root.join("pc\\work") };
+        let app = |id: &str, text: &str, silent: bool| {
+            fs::create_dir_all(folders.app(id)).unwrap();
+            fs::write(folders.app(id).join("setup.bat"), text).unwrap();
+            let record = files::Record { path: "setup.bat".into(), size: text.len() as u64, sha256: files::hash_text(text) };
+            Job::App(App { id: id.into(), name: format!("{id} that nobody has"), file: "setup.bat".into(), kind: Kind::Nsis, silent, files: vec![record], ..App::default() })
+        };
+        let changed = match app("altered", "@exit 0", true) {
+            Job::App(app) => Job::App(App { files: vec![files::Record { sha256: "other".into(), ..app.files[0].clone() }], ..app }),
+            job => job,
+        };
+        let jobs = vec![app("failing", "@exit 5", true), app("asking", "@exit 5", false), app("quiet", "@exit 0", true), changed];
+        let queue = Queue::start(jobs, folders.clone(), setup(&folders, pretend_pc(&root, &key)), || {});
+        let started = Instant::now();
+        while !queue.run.lock().unwrap().over {
+            assert!(started.elapsed() < Duration::from_secs(60), "never finished");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let run = queue.run.lock().unwrap();
+        // They don't always end in the order they were started in.
+        let how = |id: &str| run.items.iter().find(|i| i.job.name().starts_with(id)).map(|i| (i.facts.try_window, matches!(i.state, State::Done { sure: false, .. }))).unwrap();
+        assert_eq!(["failing", "asking", "quiet", "altered"].map(how), [(true, false), (false, false), (true, true), (false, false)]);
     }
 
     /// Leaves nothing behind, even when the test fails.

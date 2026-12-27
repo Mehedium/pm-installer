@@ -14,6 +14,9 @@
 //! Files are copied beside the old ones, checked and then swapped, and `apps.toml` follows right
 //! after. What a pulled drive leaves halfway is put back by [`mend`]. The records come last, so a
 //! sync that was cut short just goes on the next time.
+//!
+//! Either copy can do it. The one on the drive finds the main PC by what the record says, and only
+//! if that has the same record. So it stays quiet at customers.
 
 use crate::{
     book::{Book, Folders},
@@ -23,7 +26,7 @@ use crate::{
     steps::listed,
     tasks,
     trouble::Trouble,
-    update, win,
+    update, when, win,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +39,8 @@ use toml::{Table, Value};
 
 /// The record, beside `apps.toml`.
 const RECORD: &str = "sync.toml";
+/// The same once more, in case that one gets damaged.
+const SPARE: &str = "logs\\sync.toml.bak";
 /// What a run finds out by itself. It never counts as a change.
 const LEARNED: [&str; 2] = ["usual", "listed_as"];
 /// Settings about the very place they're in.
@@ -43,6 +48,10 @@ const OWN: [&str; 2] = ["main_folder", "drive_speed"];
 const SETTINGS: &str = "settings";
 /// An app's picture. The list doesn't mention it.
 const ICON: &str = "icon.ico";
+/// What an item is called that isn't in `apps.toml`: the logs, if all of them are gone on one side,
+/// and the order of a list.
+const LOGS: &str = "logs";
+const ORDER: &str = "order";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -55,6 +64,10 @@ impl Side {
 
     pub fn other(self) -> Side {
         if self == Side::Pc { Side::Drive } else { Side::Pc }
+    }
+
+    pub fn name(self) -> &'static str {
+        if self == Side::Pc { "this PC" } else { "the flash drive" }
     }
 }
 
@@ -132,6 +145,28 @@ fn states(book: &Table, beside: &[Record]) -> BTreeMap<Key, State> {
     all.filter(|(_, state)| !(blank(&state.value) && state.beside.is_empty())).collect()
 }
 
+/// The names of the lists whose entries have an id.
+fn lists(book: &Table) -> impl Iterator<Item = &String> {
+    book.iter().filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|e| id_of(e).is_some()))).map(|(name, _)| name)
+}
+
+/// The order of one of them.
+fn ids(book: &Table, name: &str) -> Vec<String> {
+    book.get(name).and_then(Value::as_array).into_iter().flatten().filter_map(|e| id_of(e).map(str::to_owned)).collect()
+}
+
+/// The order of `lead`, with what only `other` has behind what it's behind there.
+fn woven(lead: &[String], other: &[String]) -> Vec<String> {
+    let mut all = lead.to_vec();
+    for (n, id) in other.iter().enumerate() {
+        if !all.contains(id) {
+            let before = other[..n].iter().rev().find_map(|b| all.iter().position(|a| a == b));
+            all.insert(before.map_or(0, |at| at + 1), id.clone());
+        }
+    }
+    all
+}
+
 fn find<'a>(book: &'a Table, (name, id): &Key) -> Option<&'a Value> {
     book.get(name)?.as_array()?.iter().find(|e| id_of(e) == Some(id))
 }
@@ -201,20 +236,31 @@ struct Past {
     turn: u32,
     /// Only to show it.
     date: String,
+    /// Where the copy on the main PC is.
+    pc: String,
     logs: Vec<String>,
+    /// The ids of each list, since `book` has them in no order.
+    order: BTreeMap<String, Vec<String>>,
     beside: Vec<Record>,
     book: Table,
 }
 
 impl Past {
     fn read(root: &Path) -> Option<Past> {
-        let past: Past = toml::from_str(&fs::read_to_string(root.join(RECORD)).ok()?).ok()?;
-        let book = normal(&past.book).ok()?;
-        (!past.id.is_empty()).then_some(Past { book, ..past })
+        let one = |path: &str| {
+            let past: Past = toml::from_str(&fs::read_to_string(root.join(path)).ok()?).ok()?;
+            let book = normal(&past.book).ok()?;
+            (!past.id.is_empty()).then_some(Past { book, ..past })
+        };
+        one(RECORD).or_else(|| one(SPARE))
     }
 
     fn write(&self, root: &Path) -> io::Result<()> {
-        put_text(&root.join(RECORD), &toml::to_string_pretty(self).map_err(io::Error::other)?)
+        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        put_text(&root.join(RECORD), &text)?;
+        // The first one is what counts.
+        let _ = put_text(&root.join(SPARE), &text);
+        Ok(())
     }
 
     /// What both sides have in common. With several drives, or after a backup was put back, the
@@ -223,7 +269,8 @@ impl Past {
         let [ours, theirs] = roots.map(Past::read);
         let last = [&ours, &theirs].into_iter().flatten().map(|p| p.turn).max().unwrap_or(0);
         let past = match (ours, theirs) {
-            (Some(a), Some(b)) if a.id == b.id => Some(if a.turn < b.turn { a } else { b }),
+            // Two that are as old and not the same come from syncs with two other copies.
+            (Some(a), Some(b)) if a.id == b.id && (a.turn != b.turn || a == b) => Some(if a.turn < b.turn { a } else { b }),
             _ => None,
         };
         (past, last)
@@ -241,44 +288,110 @@ fn put_text(to: &Path, text: &str) -> io::Result<()> {
     files::rename(&fresh, to)
 }
 
+/// The list of the other copy, and what to say if it had to be put right. A damaged or missing one
+/// comes from its backup. Nothing is written without `touch`.
+fn list_of(f: &Folders, side: Side, touch: bool) -> Result<(Table, Option<String>), Trouble> {
+    let (path, spare) = (f.root.join("apps.toml"), f.logs().join("apps.toml.bak"));
+    let read = |path: &Path| -> io::Result<Table> {
+        let text = fs::read_to_string(path)?;
+        let odd = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+        // What's left of a file when a drive was pulled out.
+        if text.trim().is_empty() {
+            return Err(odd("It's empty".into()));
+        }
+        toml::from_str::<Table>(&text).map_err(|e| e.message().to_owned()).and_then(|t| normal(&t)).map_err(odd)
+    };
+    let how = match read(&path) {
+        Ok(list) => return Ok((list, None)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "missing",
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => "damaged",
+        Err(e) => return Err(Trouble::io(format!("Couldn't read the app list on {}", side.name()), &e).path("File", &path)),
+    };
+    let list = read(&spare).ok();
+    if list.is_none() && how == "missing" {
+        // Only the program is on it so far.
+        return Ok((Table::try_from(Book::default()).unwrap_or_default(), None));
+    }
+    if touch {
+        let failed = |e: io::Error| Trouble::io(format!("Couldn't put the app list on {} right", side.name()), &e).path("File", &path);
+        if how == "damaged" {
+            files::rename(&path, &f.logs().join("apps.damaged.toml")).or_else(|_| fs::remove_file(&path)).map_err(failed)?;
+        }
+        if list.is_some() {
+            fs::read_to_string(&spare).and_then(|text| put_text(&path, &text)).map_err(failed)?;
+        }
+    }
+    let rest = if list.is_some() { "Its backup is back in place" } else { "Its backup was too, so it starts empty" };
+    let list = list.unwrap_or_else(|| Table::try_from(Book::default()).unwrap_or_default());
+    Ok((list, Some(format!("The app list on {} was {how}. {rest}", side.name()))))
+}
+
+/// The files of a thing that the list doesn't mention, with paths that start at the root.
+fn unlisted(folders: &Folders, key: &Key) -> Result<Vec<Record>, Trouble> {
+    let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let dir = folder(key);
+    let failed = |path: &Path, e: &io::Error| Trouble::io(format!("Couldn't read {}", path.file_name().unwrap_or_default().display()), e).path("File", path);
+    let list = match files::list(&folders.root.join(&dir)) {
+        _ if !key.1.is_empty() => vec![PathBuf::from(ICON)],
+        Err(e) if !missing(&e) => return Err(failed(&folders.root.join(&dir), &e)),
+        list => list.unwrap_or_default(),
+    };
+    let mut all = Vec::new();
+    for path in list {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        if name == "desktop.ini" || name == "thumbs.db" || name.ends_with(".new") {
+            continue;
+        }
+        let path = format!("{dir}\\{}", path.display());
+        let file = folders.root.join(&path);
+        match files::lock(&file).and_then(|f| files::hash(f, None, &mut |_| true)) {
+            Ok((sha256, size)) => all.push(Record { path, size, sha256 }),
+            Err(e) if missing(&e) => {}
+            Err(e) => return Err(failed(&file, &e)),
+        }
+    }
+    Ok(all)
+}
+
 /// One of the two copies.
 #[derive(Clone)]
 struct Copy {
+    side: Side,
     folders: Folders,
     book: Table,
     items: BTreeMap<Key, State>,
     /// Their names and sizes.
     logs: BTreeMap<String, u64>,
-    /// The lines of the install data, with the names of the columns first.
-    installs: Vec<String>,
+    /// The lines of the install data, with the names of the columns first. None if something else
+    /// has the file.
+    installs: Option<Vec<String>>,
+    /// What can't be compared, by its key, with its name and why.
+    unread: BTreeMap<Key, (String, Trouble)>,
+    /// The hash of `apps.toml` when it was read.
+    seen: Option<String>,
+    /// How large a file can be on this drive, if there's a limit.
+    largest: Option<u64>,
+}
+
+/// Why something can't be taken from a side.
+#[derive(Clone, Debug, PartialEq)]
+struct Flaw {
+    said: String,
+    fix: String,
 }
 
 impl Copy {
     /// Only what's really not there counts as missing. A drive that stops answering for a moment must
     /// not look like one where everything was deleted.
-    fn read(folders: Folders, book: Table) -> Result<Copy, Trouble> {
+    fn read(side: Side, folders: Folders, book: Table) -> Result<Copy, Trouble> {
         let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
         let failed = |path: &Path, e: &io::Error| Trouble::io("Couldn't compare the two", e).path("Reading", path);
-        let mut beside = Vec::new();
-        for (key, _) in entries(&book).iter().filter(|(key, _)| key.0 != SETTINGS) {
-            let dir = folder(key);
-            let list = match files::list(&folders.root.join(&dir)) {
-                _ if !key.1.is_empty() => vec![PathBuf::from(ICON)],
-                Err(e) if !missing(&e) => return Err(failed(&folders.root.join(&dir), &e)),
-                list => list.unwrap_or_default(),
-            };
-            for path in list {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-                if name == "desktop.ini" || name == "thumbs.db" || name.ends_with(".new") {
-                    continue;
-                }
-                let path = format!("{dir}\\{}", path.display());
-                let file = folders.root.join(&path);
-                match files::lock(&file).and_then(|f| files::hash(f, None, &mut |_| true)) {
-                    Ok((sha256, size)) => beside.push(Record { path, size, sha256 }),
-                    Err(e) if missing(&e) => {}
-                    Err(e) => return Err(failed(&file, &e)),
-                }
+        let (mut beside, mut unread) = (Vec::new(), BTreeMap::new());
+        for (key, value) in entries(&book).iter().filter(|(key, _)| key.0 != SETTINGS) {
+            match unlisted(&folders, key) {
+                Ok(files) => beside.extend(files),
+                // One file that's in use doesn't hold up the others.
+                Err(why) => _ = unread.insert(key.clone(), (name(key, value).unwrap_or_default(), why)),
             }
         }
         let mut logs = BTreeMap::new();
@@ -292,31 +405,58 @@ impl Copy {
             }
         }
         let installs = match fs::read(stats::file(&folders)) {
-            Ok(data) => String::from_utf8_lossy(&data).trim_start_matches('\u{feff}').lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect(),
-            Err(e) if missing(&e) => Vec::new(),
-            Err(e) => return Err(failed(&stats::file(&folders), &e)),
+            Ok(data) => Some(String::from_utf8_lossy(&data).trim_start_matches('\u{feff}').lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect()),
+            Err(e) if missing(&e) => Some(Vec::new()),
+            Err(e) => {
+                let why = Trouble::io("Couldn't read the install data", &e).path("File", &stats::file(&folders));
+                unread.insert(("installs".into(), String::new()), ("Install data".to_owned(), why));
+                None
+            }
         };
-        let copy = Copy { items: states(&book, &beside), folders, book, logs, installs };
+        let (seen, largest) = (Copy::stamp(&folders), win::largest_file(&folders.root));
+        let copy = Copy { side, items: states(&book, &beside), folders, book, logs, installs, unread, seen, largest };
         // Everything seems missing on a drive that's gone.
         copy.there()?;
         Ok(copy)
+    }
+
+    fn stamp(folders: &Folders) -> Option<String> {
+        fs::read_to_string(folders.root.join("apps.toml")).ok().map(|text| files::hash_text(&text))
     }
 
     fn has_apps(&self) -> bool {
         self.book.get("app").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
     }
 
-    /// What's wrong with the files something should be copied from.
-    fn broken(&self, key: &Key, state: &State, there: &[Record]) -> Option<String> {
+    /// What's wrong with a file of something here, going by its size. Reading all of them takes
+    /// minutes, and the check in Maintenance does that.
+    fn lacks(&self, key: &Key, file: &Record) -> Option<String> {
+        match fs::metadata(self.folders.root.join(folder(key)).join(&file.path)) {
+            Ok(m) if m.len() == file.size => None,
+            Ok(_) => Some(format!("{} {}", file.path, tasks::ALTERED)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(format!("{} is missing", file.path)),
+            Err(_) => Some(format!("{} can't be read", file.path)),
+        }
+    }
+
+    /// Why something can't be copied from here to `to`, which has the files `held` already.
+    fn flaw(&self, key: &Key, state: &State, to: &Copy, held: &[Record]) -> Option<Flaw> {
         if key.0 == "command" {
             let text = |name| state.value.get(name).and_then(Value::as_str).unwrap_or_default();
-            return (files::hash_text(text("script")) != text("sha256")).then(|| "Its text was changed outside PM Installer".to_owned());
+            return (files::hash_text(text("script")) != text("sha256")).then(|| Flaw {
+                said: format!("its text was changed outside PM Installer on {}", self.side.name()),
+                fix: "Edit the command there, read it through and save it again. Then sync again.".into(),
+            });
         }
-        let dir = self.folders.root.join(folder(key));
-        state.files().iter().filter(|r| !has(there, r)).find_map(|r| match fs::metadata(dir.join(&r.path)) {
-            Ok(m) if m.len() == r.size => None,
-            Ok(_) => Some(format!("{} {}", r.path, tasks::ALTERED)),
-            Err(_) => Some(format!("{} is missing", r.path)),
+        let all = state.files();
+        let wanted: Vec<&Record> = all.iter().filter(|r| !has(held, r)).collect();
+        let lacks = wanted.iter().find_map(|r| self.lacks(key, r)).map(|said| Flaw { said: format!("{said} on {}", self.side.name()), fix: "Put that file back there, or edit it there and pick the file again. Then sync again.".into() });
+        lacks.or_else(|| {
+            let large = wanted.iter().find(|r| to.largest.is_some_and(|most| r.size > most))?;
+            Some(Flaw {
+                said: format!("{} is larger than 4 GB, and {} is formatted as FAT32", large.path, to.side.name()),
+                fix: "FAT32 can't hold files that large. Copy what's on the drive somewhere else, format it as exFAT, copy everything back and sync again.".into(),
+            })
         })
     }
 
@@ -383,14 +523,27 @@ impl From<Trouble> for Halt {
     }
 }
 
-/// Copies one file next to where it should be and checks it.
+/// Copies one file next to where it should be, and reads it back from the drive itself.
 fn fetch(from: &Path, to: &Path, record: &Record, step: &mut dyn FnMut(u64) -> bool) -> Result<(), Halt> {
-    match files::copy(from, to, step) {
-        Ok((sha256, _)) if sha256 == record.sha256 => Ok(()),
-        Ok((sha256, size)) => Err(Trouble { what: format!("{} {}", record.path, tasks::ALTERED), ..tasks::changed(from, record, &sha256, size) }.into()),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(Halt::Stopped),
-        Err(e) => Err(Trouble::io(format!("Couldn't copy {}", record.path), &e).path("From", from).path("To", to).into()),
+    let failed = |e: io::Error| match e.kind() {
+        io::ErrorKind::Interrupted => Halt::Stopped,
+        _ => Halt::Failed(Trouble::io(format!("Couldn't copy {}", record.path), &e).path("From", from).path("To", to)),
+    };
+    let mut arrived = String::new();
+    // A second try costs little, and a loose plug is over by then.
+    for _ in 0..2 {
+        let (sha256, size) = files::copy(from, to, step).map_err(failed)?;
+        if sha256 != record.sha256 {
+            return Err(Trouble { what: format!("{} {}", record.path, tasks::ALTERED), ..tasks::changed(from, record, &sha256, size) }.into());
+        }
+        arrived = files::reread(to, step).map_err(failed)?;
+        if arrived == record.sha256 {
+            return Ok(());
+        }
     }
+    let drive = win::drive_of(to).map_or("The drive".to_owned(), |d| format!("Drive {d}"));
+    let why = format!("What was read back isn't what was written. {drive} is probably wearing out.");
+    Err(Trouble::new(format!("{} didn't arrive undamaged", record.path), why, "Sync again. If it keeps happening, use another drive.").path("File", to).fact("SHA-256", arrived).fact("Should be", &record.sha256).into())
 }
 
 /// Moves a file to a folder that may not be there yet.
@@ -507,7 +660,14 @@ pub struct Item {
     pub from: Option<Side>,
     is: [Option<State>; 2],
     was: Option<State>,
-    broken: [Option<String>; 2],
+    /// Why it can't be taken from this side.
+    flaws: [Option<Flaw>; 2],
+    /// Those of its files that are really there.
+    held: [Vec<Record>; 2],
+    /// What's wrong with its files on the other side, if nothing else about it is different.
+    repair: Option<String>,
+    /// How many days ago its installer was put there, if someone has to pick one.
+    ages: [Option<u64>; 2],
 }
 
 /// What a part of an entry is called on the pages.
@@ -532,16 +692,31 @@ fn capital(text: &str) -> String {
     chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
 }
 
+/// The settings of an entry that aren't the same in both.
+fn unlike<'a>(x: &'a Table, y: &'a Table) -> Vec<&'a String> {
+    let of = |t: &'a Table, name: &str| t.get(name).filter(|v| !blank(v));
+    x.keys().chain(y.keys()).collect::<BTreeSet<_>>().into_iter().filter(|name| of(x, name) != of(y, name)).collect()
+}
+
+/// What only one setting is on each side, if that's all that's different and it can be read.
+fn only_one(a: &State, b: &State) -> Option<[String; 2]> {
+    let (Value::Table(x), Value::Table(y)) = (&a.value, &b.value) else { return None };
+    let [name] = unlike(x, y)[..] else { return None };
+    let text = |t: &Table| match t.get(name).filter(|v| !blank(v)) {
+        None => Some("None".to_owned()),
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(all)) => all.iter().map(Value::as_str).collect::<Option<Vec<_>>>().map(|all| all.join(", ")),
+        _ => None,
+    };
+    let all = [text(x)?, text(y)?];
+    (a.beside == b.beside && all.iter().all(|text| !text.contains('\n'))).then_some(all)
+}
+
 /// What's different between two states, in a few words. Empty when there's nothing to name.
 fn differences(key: &Key, a: &State, b: &State) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let (Value::Table(x), Value::Table(y)) = (&a.value, &b.value) {
-        let names: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
-        let other = |name: &&&String| {
-            let of = |t: &Table| t.get(**name).filter(|v| !blank(v)).cloned();
-            of(x) != of(y)
-        };
-        let names: Vec<&String> = names.iter().filter(other).copied().collect();
+        let names = unlike(x, y);
         // These come with an installer or a link.
         let with = |n: &&&String| !["version", "mark"].contains(&n.as_str());
         let called = |name: &str| match key.0.as_str() {
@@ -585,8 +760,34 @@ impl Item {
         self.at(side).is_some()
     }
 
-    /// What happened to it on this side since the last sync.
-    pub fn happened(&self, side: Side) -> String {
+    /// What helps to pick between the two: what happened on this side since the last sync, or what's
+    /// here if there was none.
+    pub fn note(&self, side: Side) -> String {
+        if self.key.0 == LOGS {
+            return self.at(side).and_then(|s| s.value.as_array()).map_or("All deleted".to_owned(), |all| format!("{} there", all.len()));
+        }
+        if let ([Some(ours), Some(theirs)], None) = (&self.is, &self.was) {
+            let version = |s: &State| s.value.get("version").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let size = |s: &State| s.files().iter().map(|r| r.size).sum::<u64>();
+            let own = if side == Side::Pc { ours } else { theirs };
+            if let Some(texts) = only_one(ours, theirs) {
+                return texts[side as usize].clone();
+            }
+            let sizes = [ours, theirs].map(|s| files::size_text(size(s)));
+            let what = if version(ours) != version(theirs) && !version(own).is_empty() {
+                format!("Version {}", version(own))
+            } else if sizes[0] != sizes[1] {
+                sizes[side as usize].clone()
+            } else {
+                String::new()
+            };
+            let age = match self.ages[side as usize] {
+                _ if self.ages[0] == self.ages[1] || ours.files() == theirs.files() => None,
+                Some(0) => Some("from today".to_owned()),
+                days => days.map(|n| format!("{n} day{} old", if n == 1 { "" } else { "s" })),
+            };
+            return capital(&[Some(what).filter(|t| !t.is_empty()), age].into_iter().flatten().collect::<Vec<_>>().join(", "));
+        }
         match (self.at(side), &self.was) {
             (None, _) => "Deleted".to_owned(),
             (_, None) => "Added".to_owned(),
@@ -598,13 +799,16 @@ impl Item {
     pub fn said(&self) -> String {
         let Some(from) = self.from else { return String::new() };
         // Without a value it's only turned off.
-        if self.key.0 == SETTINGS {
+        if [SETTINGS, ORDER].contains(&self.key.0.as_str()) {
             return "Changed".to_owned();
         }
         let size = match self.weight() {
             0 => String::new(),
             n => format!(", {}", files::size_text(n)),
         };
+        if let Some(repair) = &self.repair {
+            return format!("{repair}{size}");
+        }
         match (self.at(from), self.at(from.other())) {
             (None, _) => "Will be deleted".to_owned(),
             (_, None) => format!("New{size}"),
@@ -612,9 +816,26 @@ impl Item {
         }
     }
 
+    /// What isn't the same, while nobody has picked a side and there's nothing it was before.
+    pub fn differs(&self) -> String {
+        match (&self.is, &self.was) {
+            ([Some(a), Some(b)], None) => differences(&self.key, a, b),
+            _ => String::new(),
+        }
+    }
+
     /// Why it stays as it is on both sides.
     pub fn trouble(&self) -> Option<&str> {
-        self.broken[self.from? as usize].as_deref()
+        self.flaw().map(|f| f.said.as_str())
+    }
+
+    fn flaw(&self) -> Option<&Flaw> {
+        self.flaws[self.from? as usize].as_ref()
+    }
+
+    /// Only a line in the plan. What it's about isn't in `apps.toml`.
+    fn apart(&self) -> bool {
+        [LOGS, ORDER].contains(&self.key.0.as_str())
     }
 
     /// It's deleted.
@@ -629,7 +850,8 @@ impl Item {
 
     /// How many bytes are copied for it.
     fn weight(&self) -> u64 {
-        self.records().map_or(0, |[new, old]| new.iter().filter(|r| !has(&old, r)).map(|r| r.size).sum())
+        let Some(from) = self.from else { return 0 };
+        self.records().map_or(0, |[new, _]| new.iter().filter(|r| !has(&self.held[from.other() as usize], r)).map(|r| r.size).sum())
     }
 
     /// How many are freed by it.
@@ -650,10 +872,11 @@ pub struct Logs {
     pub gone: Vec<String>,
 }
 
-/// PM Installer itself, for the drive.
+/// PM Installer itself, for the side where it's older or missing.
 pub struct Program {
     from: PathBuf,
     to: PathBuf,
+    pub side: Side,
     /// The version that's there now, if any.
     pub was: Option<String>,
 }
@@ -668,6 +891,12 @@ pub struct Plan {
     pub program: Option<Program>,
     /// Something was learned that the other side doesn't know.
     pub quiet: bool,
+    /// What couldn't be compared, and why. It stays as it is.
+    pub unread: Vec<(String, Trouble)>,
+    /// What was put right on the other side before they were compared.
+    pub told: Option<String>,
+    /// The order each list gets, by ids. Some of them may be deleted by then.
+    orders: BTreeMap<String, Vec<String>>,
     copies: [Copy; 2],
     learned: BTreeMap<Key, [Option<Value>; 2]>,
     past: Option<Past>,
@@ -676,17 +905,19 @@ pub struct Plan {
 }
 
 pub enum Look {
-    /// The drive has a newer PM Installer, whose list this one might not understand.
+    /// The other side has a newer PM Installer, whose list this one might not understand.
     Newer(String, PathBuf),
     Plan(Box<Plan>),
 }
 
 /// What a sync did.
 pub struct Outcome {
-    /// The list on this PC now.
-    pub book: Option<Book>,
+    /// The list of each side now.
+    pub books: [Option<Book>; 2],
     /// What isn't the same on both sides after all.
     pub left_out: Vec<(String, Trouble)>,
+    /// How much of what there was to do is done, and all of it.
+    pub done: [usize; 2],
     pub stopped: bool,
     /// Why it ended early.
     pub trouble: Option<Trouble>,
@@ -701,33 +932,33 @@ fn program(dir: &Path) -> Option<(PathBuf, String)> {
     all.pop()
 }
 
-/// Compares the two. `exe` is this program. The drive isn't changed, apart from what an earlier sync
-/// left halfway, and the records if everything is the same.
-pub fn look(ours: &Folders, book: &Book, drive: &Path, exe: Option<&Path>) -> Result<Look, Trouble> {
-    let theirs = Folders { root: drive.to_owned(), work: ours.work.clone() };
-    let there = program(drive);
-    if let Some((path, version)) = there.as_ref().filter(|(_, v)| update::newer(v, update::VERSION)) {
+/// Compares this copy, whose list is `book`, with the one that was found. `exe` is this program.
+/// With `touch`, what an earlier sync left halfway is put right first, and the records are written
+/// if everything is the same. Otherwise nothing is changed on either side.
+pub fn look(ours: &Folders, book: &Book, found: &Found, exe: Option<&Path>, touch: bool) -> Result<Look, Trouble> {
+    let (here, there) = (found.here, found.here.other());
+    let theirs = Folders { root: found.root.clone(), work: ours.work.clone() };
+    let other = program(&found.root);
+    if let Some((path, version)) = other.as_ref().filter(|(_, v)| update::newer(v, update::VERSION)) {
         return Ok(Look::Newer(version.clone(), path.clone()));
     }
-    let program = exe.filter(|_| there.as_ref().is_none_or(|(_, v)| update::newer(update::VERSION, v))).map(|exe| {
-        let to = there.as_ref().map_or_else(|| drive.join(exe.file_name().unwrap_or_default()), |(path, _)| path.clone());
-        Program { from: exe.to_owned(), to, was: there.map(|(_, v)| v) }
+    let program = exe.filter(|_| other.as_ref().is_none_or(|(_, v)| update::newer(update::VERSION, v))).map(|exe| {
+        let to = other.as_ref().map_or_else(|| found.root.join(exe.file_name().unwrap_or_default()), |(path, _)| path.clone());
+        Program { from: exe.to_owned(), to, side: there, was: other.map(|(_, v)| v) }
     });
-    let odd = |e: String| Trouble::new("The app list on the flash drive is damaged", "It may have been cut short when the drive was pulled out.", "Open PM Installer on the flash drive once. It puts the last backup back.").path("File", &drive.join("apps.toml")).fact("Problem", e);
-    let list = match fs::read_to_string(drive.join("apps.toml")) {
-        Ok(text) => toml::from_str::<Table>(&text).map_err(|e| e.message().to_owned()).and_then(|t| normal(&t)).map_err(odd)?,
-        // Only the program is on it so far.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Table::try_from(Book::default()).unwrap_or_default(),
-        Err(e) => return Err(Trouble::io("Couldn't read the flash drive", &e).path("File", &drive.join("apps.toml"))),
-    };
+    let (list, told) = list_of(&theirs, there, touch)?;
     let own = Table::try_from(book).map_err(|e| Trouble::new("Couldn't read the app list", e.to_string(), "Restart PM Installer and try again."))?;
-    mend_book(&ours.root, &own);
-    mend_book(drive, &list);
-    let plan = Plan::new([Copy::read(ours.clone(), own)?, Copy::read(theirs, list)?], program);
-    if plan.empty() && !plan.quiet {
+    if touch {
+        mend_book(&ours.root, &own);
+        mend_book(&theirs.root, &list);
+    }
+    let (mine, other) = (Copy::read(here, ours.clone(), own)?, Copy::read(there, theirs, list)?);
+    let mut plan = Plan::new(if here == Side::Pc { [mine, other] } else { [other, mine] }, program);
+    plan.told = told;
+    if touch && plan.empty() && !plan.quiet {
         // The next one has something to compare with, even if this one had nothing to do.
         let now = plan.record();
-        if plan.past.as_ref().is_none_or(|p| (&p.logs, &p.beside, &p.book) != (&now.logs, &now.beside, &now.book)) {
+        if plan.past.as_ref().is_none_or(|p| Past { id: now.id.clone(), turn: now.turn, date: now.date.clone(), ..p.clone() } != now) {
             let _ = plan.write(&now);
         }
     }
@@ -753,34 +984,79 @@ fn merged(a: &[String], b: &[String]) -> Vec<String> {
 
 impl Plan {
     fn new(copies: [Copy; 2], program: Option<Program>) -> Plan {
-        let (past, last) = Past::of([&copies[0].folders.root, &copies[1].folders.root]);
+        let roots = [&copies[0].folders.root, &copies[1].folders.root].map(PathBuf::as_path);
+        let (past, last) = Past::of(roots);
         // A list that was lost isn't one where someone deleted everything.
-        let lost = |past: &Past| past.book.get("app").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) && copies.iter().any(|c| !c.has_apps());
-        let past = past.filter(|p| !lost(p));
+        let had_apps = past.as_ref().is_some_and(|p| p.book.get("app").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
+        let empty = if had_apps { copies.each_ref().map(|c| !c.has_apps()) } else { [false; 2] };
+        let past = past.filter(|_| !empty.contains(&true));
+        // What such a side has left says nothing about what anyone wanted.
+        let whole = if empty[0] == empty[1] { None } else { Some(if empty[0] { Side::Drive } else { Side::Pc }) };
         let before = past.as_ref().map(|p| states(&p.book, &p.beside)).unwrap_or_default();
+        // Without a record both share, what each side was like at some earlier sync still helps.
+        let alone = roots.map(|root| if past.is_none() && whole.is_none() { Past::read(root) } else { None });
+        let hints = alone.each_ref().map(|p| p.as_ref().map(|p| states(&p.book, &p.beside)));
 
-        let keys: BTreeSet<Key> = copies.iter().flat_map(|c| c.items.keys().cloned()).collect();
+        let unread: BTreeMap<Key, (String, Trouble)> = copies.iter().flat_map(|c| c.unread.clone()).collect();
+        let keys: BTreeSet<Key> = copies.iter().flat_map(|c| c.items.keys().cloned()).filter(|k| !unread.contains_key(k)).collect();
         let mut items = Vec::new();
         for key in &keys {
             let is = [0, 1].map(|i| copies[i].items.get(key).cloned());
-            if is[0] == is[1] {
+            let files = is.each_ref().map(|s| s.as_ref().map(State::files).unwrap_or_default());
+            let lacks = [0, 1].map(|i| files[i].iter().map(|r| copies[i].lacks(key, r)).collect::<Vec<_>>());
+            let same = is[0] == is[1];
+            if same && lacks.iter().flatten().all(Option::is_none) {
                 continue;
             }
+            let held = [0, 1].map(|i| files[i].iter().zip(&lacks[i]).filter(|(_, lacks)| lacks.is_none()).map(|(r, _)| r.clone()).collect::<Vec<_>>());
             let was = before.get(key).cloned();
+            // What a side still has from an earlier sync of the other is the older one.
+            let old = |i: usize| hints[1 - i].as_ref().is_some_and(|h| h.get(key) == is[i].as_ref());
+            let gone = |i: usize| lacks[i].iter().flatten().next().cloned();
             let (why, from) = match (&past, &is) {
+                // Its files are gone or damaged on one side, and the other still has them.
+                _ if same => (Why::Clear, Some(if gone(0).is_some() && gone(1).is_none() { Side::Drive } else { Side::Pc })),
                 (Some(_), _) if is[0] == was => (Why::Clear, Some(Side::Drive)),
                 (Some(_), _) if is[1] == was => (Why::Clear, Some(Side::Pc)),
                 (Some(_), _) => (Why::Both, None),
-                (None, [None, Some(_)]) if key.0 != SETTINGS => (Why::Extra, Some(Side::Drive)),
-                // The main PC counts.
-                _ => (Why::Clear, Some(Side::Pc)),
+                (None, [None, Some(_)]) if key.0 != SETTINGS => (if whole == Some(Side::Drive) { Why::Clear } else { Why::Extra }, Some(Side::Drive)),
+                (None, [Some(_), None]) if key.0 != SETTINGS => (Why::Clear, Some(Side::Pc)),
+                _ if whole.is_some() => (Why::Clear, whole),
+                _ if old(0) && !old(1) && is[1].is_some() => (Why::Clear, Some(Side::Drive)),
+                _ if old(1) && !old(0) || is.contains(&None) => (Why::Clear, Some(Side::Pc)),
+                _ => (Why::Both, None),
             };
-            let broken = [0, 1].map(|i| {
-                let there = is[1 - i].as_ref().map(State::files).unwrap_or_default();
-                is[i].as_ref().and_then(|state| copies[i].broken(key, state, &there))
-            });
+            let flaws = [0, 1].map(|i| is[i].as_ref().and_then(|state| copies[i].flaw(key, state, &copies[1 - i], &held[1 - i])));
+            let repair = from.filter(|_| same).and_then(|from| gone(from.other() as usize));
             let name = is.iter().chain([&was]).flatten().find_map(|s| name(key, &s.value)).unwrap_or_default();
-            items.push(Item { key: key.clone(), name, why, from, is, was, broken });
+            let ages = [0, 1].map(|i| {
+                let file = is[i].as_ref().filter(|_| from.is_none() && key.0 == "app")?.value.get("file")?.as_str()?;
+                let put = fs::metadata(copies[i].folders.app(&key.1).join(file)).and_then(|m| m.modified()).ok()?;
+                Some(put.elapsed().unwrap_or_default().as_secs() / (24 * 3600))
+            });
+            items.push(Item { key: key.clone(), name, why, from, is, was, flaws, held, repair, ages });
+        }
+        let apart = |kind: &str, id: &str, name: String, is: [Option<Vec<String>>; 2], from: Option<Side>| {
+            let state = |all: &Vec<String>| State { value: Value::Array(all.iter().cloned().map(Value::String).collect()), beside: Vec::new() };
+            let why = if from.is_some() { Why::Clear } else { Why::Both };
+            Item { key: (kind.to_owned(), id.to_owned()), name, why, from, is: is.each_ref().map(|s| s.as_ref().map(state)), was: None, flaws: [None, None], held: Default::default(), repair: None, ages: [None; 2] }
+        };
+
+        // Only what both have can be in another order. What only one has goes behind what it's behind
+        // there.
+        let mut orders = BTreeMap::new();
+        for list in copies.iter().flat_map(|c| lists(&c.book)).collect::<BTreeSet<_>>() {
+            let all = [0, 1].map(|i| ids(&copies[i].book, list));
+            let [ours, theirs] = [0, 1].map(|i| all[i].iter().filter(|id| all[1 - i].contains(id)).cloned().collect::<Vec<_>>());
+            if ours == theirs {
+                orders.insert(list.clone(), woven(&all[0], &all[1]));
+                continue;
+            }
+            let was: Vec<&String> = past.iter().filter_map(|p| p.order.get(list)).flatten().filter(|id| ours.contains(id)).collect();
+            let now = ours.iter().filter(|id| was.contains(id));
+            let from = if !was.is_empty() && now.eq(was.iter().copied()) { Side::Drive } else { Side::Pc };
+            orders.insert(list.clone(), woven(&all[from as usize], &all[from.other() as usize]));
+            items.push(apart(ORDER, list, format!("Order of the {list}s"), [Some(ours), Some(theirs)], Some(from)));
         }
 
         let (mut learned_all, mut quiet) = (BTreeMap::new(), false);
@@ -796,28 +1072,77 @@ impl Plan {
 
         // Without a folder for them, nobody deleted any.
         let known = past.as_ref().filter(|_| copies.iter().all(|c| c.folders.logs().is_dir())).map(|p| &p.logs);
+        // All of them at once can also be a folder someone emptied by mistake.
+        let mut asked: Vec<String> = Vec::new();
+        for i in [0, 1] {
+            let [here, there] = [&copies[i].logs, &copies[1 - i].logs];
+            let gone: Vec<&String> = known.into_iter().flatten().filter(|name| there.contains_key(*name)).collect();
+            if gone.len() > 1 && !gone.iter().any(|name| here.contains_key(*name)) {
+                asked = gone.into_iter().cloned().collect();
+                let mut is = [Some(asked.clone()), Some(asked.clone())];
+                is[i] = None;
+                items.push(apart(LOGS, "", "Logs".to_owned(), is, None));
+            }
+        }
         let mut moves = [Logs::default(), Logs::default()];
         for name in copies.iter().flat_map(|c| c.logs.keys()).collect::<BTreeSet<_>>() {
             match [copies[0].logs.get(name), copies[1].logs.get(name)] {
                 // It can get longer after the run, when something was tried again.
                 [Some(a), Some(b)] if a != b => moves[(a > b) as usize].new.push(name.clone()),
                 [Some(_), Some(_)] => {}
+                _ if asked.contains(name) => {}
                 [here, _] => {
                     let (has, lacks) = if here.is_some() { (0, 1) } else { (1, 0) };
                     if known.is_some_and(|k| k.contains(name)) { moves[has].gone.push(name.clone()) } else { moves[lacks].new.push(name.clone()) }
                 }
             }
         }
-        let all = merged(&copies[0].installs, &copies[1].installs).len().saturating_sub(1);
-        let installs = [0, 1].map(|i| all - copies[i].installs.len().saturating_sub(1));
+        let installs = match [&copies[0].installs, &copies[1].installs] {
+            [Some(a), Some(b)] => {
+                let all = merged(a, b).len().saturating_sub(1);
+                [a, b].map(|lines| all - lines.len().saturating_sub(1))
+            }
+            _ => [0, 0],
+        };
 
-        let id = past.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| files::hash_text(&format!("{:?} {}", SystemTime::now(), std::process::id()))[..16].to_owned());
-        Plan { items, logs: moves, installs, program, quiet, copies, learned: learned_all, past, id, turn: last + 1 }
+        // Another flash drive keeps the id of this PC, or each of them would take the other's place.
+        let own = if whole.is_some() { Past::read(roots[0]).or_else(|| Past::read(roots[1])) } else { None };
+        let id = past.as_ref().or(alone[0].as_ref()).or(own.as_ref()).map(|p| p.id.clone()).unwrap_or_else(|| files::hash_text(&format!("{:?} {}", SystemTime::now(), std::process::id()))[..16].to_owned());
+        Plan { items, logs: moves, installs, program, quiet, unread: unread.into_values().collect(), told: None, orders, copies, learned: learned_all, past, id, turn: last + 1 }
     }
 
     /// Both sides have the same already.
     pub fn empty(&self) -> bool {
-        self.items.is_empty() && self.logs.iter().all(|l| *l == Logs::default()) && self.installs == [0, 0] && self.program.is_none()
+        !self.useful() && self.stuck() == 0
+    }
+
+    /// How many things a sync can't do anything about right now.
+    pub fn stuck(&self) -> usize {
+        self.unread.len() + self.items.iter().filter(|i| i.trouble().is_some()).count()
+    }
+
+    /// There's something a sync can do.
+    pub fn useful(&self) -> bool {
+        self.waits() != (0, 0)
+    }
+
+    /// How many changes and logs wait for a sync.
+    pub fn waits(&self) -> (usize, usize) {
+        let logs = self.logs.iter().map(|l| l.new.len() + l.gone.len()).sum();
+        let lines = logs == 0 && self.installs != [0, 0];
+        let items = self.items.iter().filter(|i| i.trouble().is_none()).count();
+        (items + self.program.is_some() as usize + lines as usize, logs)
+    }
+
+    /// The folders that get installers. An antivirus can take them away again.
+    pub fn gets_apps(&self) -> Vec<PathBuf> {
+        let to = |side: Side| self.items.iter().any(|i| i.app().is_some() && i.from == Some(side.other()) && i.trouble().is_none() && i.weight() > 0);
+        Side::BOTH.into_iter().filter(|side| to(*side)).map(|side| self.copies[side as usize].folders.apps()).collect()
+    }
+
+    /// There's nothing both sides know to be the same before.
+    pub fn first(&self) -> bool {
+        self.past.is_none()
     }
 
     /// Everything that needs an answer has one.
@@ -868,22 +1193,50 @@ impl Plan {
         Ok(())
     }
 
+    /// What was picked for the logs, as logs that come and go.
+    fn answer(&mut self) {
+        let Some(at) = self.items.iter().position(|i| i.key.0 == LOGS) else { return };
+        let item = self.items.remove(at);
+        let names = item.is.iter().flatten().find_map(|s| s.value.as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned));
+        if let Some(from) = item.from {
+            let logs = &mut self.logs[from.other() as usize];
+            if item.on(from) { logs.new.extend(names) } else { logs.gone.extend(names) }
+        }
+    }
+
+    /// What was compared has to be what's there now. Someone may have used the other copy since, or
+    /// put another drive in.
+    fn as_compared(&self) -> Result<(), Trouble> {
+        self.copies.iter().try_for_each(|copy| {
+            copy.there()?;
+            if copy.seen == Copy::stamp(&copy.folders) {
+                return Ok(());
+            }
+            Err(Trouble::new(format!("The app list on {} isn't the one that was compared", copy.side.name()), "Something changed it since then, so nothing was synced.", "Press Sync again."))
+        })
+    }
+
     /// Does all of it. `tell` gets what it's at and how much is done, and returns false to stop. What
     /// was finished until then stays.
     pub fn run(mut self, tell: &mut dyn FnMut(&str, f32) -> bool) -> Outcome {
-        let mut left_out = Vec::new();
+        self.answer();
+        let mut left_out = std::mem::take(&mut self.unread);
         // Every file costs a little, however small it is.
         const EACH: u64 = 100_000;
         let count = self.items.len() + self.logs.iter().map(|l| l.new.len() + l.gone.len()).sum::<usize>();
-        let total = (self.weight().0 + EACH * count as u64).max(1);
-        let mut done = 0;
-        let end = self.room().map_err(Halt::Failed).and_then(|()| {
+        // Every installer is read back.
+        let twice: u64 = self.items.iter().filter(|i| i.trouble().is_none()).map(Item::weight).sum();
+        let total = (self.weight().0 + twice + EACH * count as u64).max(1);
+        let (mut copied, mut did) = (0, Vec::new());
+        let all = self.items.len() + self.program.is_some() as usize + self.logs.iter().map(|l| l.new.len() + l.gone.len()).sum::<usize>();
+        let end = self.as_compared().and_then(|()| self.room()).map_err(Halt::Failed).and_then(|()| {
             self.work(
                 &mut |name, n| {
-                    done += if n == 0 { EACH } else { n };
-                    tell(name, (done as f32 / total as f32).min(1.0))
+                    copied += if n == 0 { EACH } else { n };
+                    tell(name, (copied as f32 / total as f32).min(1.0))
                 },
                 &mut left_out,
+                &mut did,
             )
         });
         let (stopped, mut trouble) = match end {
@@ -891,12 +1244,59 @@ impl Plan {
             Err(Halt::Stopped) => (true, None),
             Err(Halt::Failed(why)) => (false, Some(why)),
         };
+        let done = [did.len(), all.max(did.len())];
         if trouble.is_some() && self.pulled() {
             let detail = trouble.map(|t| t.text()).unwrap_or_default();
-            trouble = Some(Trouble { detail, ..Trouble::new("The flash drive is gone", "It was unplugged or stopped answering. Both sides still work, and what was copied stays.", "Plug it in again and press Sync. It goes on from there.") });
+            let why = format!("It was unplugged or stopped answering after {} of {} changes. Both sides still work, and what was copied stays.", done[0], done[1]);
+            trouble = Some(Trouble { detail, ..Trouble::new("The flash drive is gone", why, "Plug it in again and press Sync. It goes on from there.") });
             left_out.clear();
         }
-        Outcome { book: self.copies[0].book.clone().try_into().ok(), left_out, stopped, trouble }
+        self.write_log(&did, &left_out, stopped, trouble.as_ref());
+        if !stopped && trouble.is_none() {
+            let now = self.record();
+            trouble = self.write(&now).err().map(|e| Trouble::io("Couldn't write down the sync", &e));
+        }
+        if let Some(why) = &mut trouble {
+            // Nothing that went wrong is kept from anyone.
+            for (name, other) in left_out.drain(..) {
+                why.detail += &format!("\n\n{name}: {}", other.text());
+            }
+        }
+        Outcome { books: [0, 1].map(|i| self.copies[i].book.clone().try_into().ok()), left_out, done, stopped, trouble }
+    }
+
+    /// Writes what was done into a log on both sides, or on this PC if it isn't over yet.
+    fn write_log(&mut self, did: &[(Side, String)], left_out: &[(String, Trouble)], stopped: bool, trouble: Option<&Trouble>) {
+        if did.is_empty() && left_out.is_empty() && trouble.is_none() {
+            return;
+        }
+        let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+        let (date, time) = win::now();
+        let drive = win::drive_of(&self.copies[1].folders.root).unwrap_or_default();
+        let mut text = format!("{pc}, sync with flash drive {drive}, {}\r\n", when::both(&date, &time));
+        for to in [Side::Drive, Side::Pc] {
+            let lines: Vec<&String> = did.iter().filter(|(side, _)| *side == to).map(|(_, line)| line).collect();
+            if !lines.is_empty() {
+                text += &format!("\r\nTo {}\r\n", to.name());
+                lines.iter().for_each(|line| text += &format!("  {line}\r\n"));
+            }
+        }
+        if !left_out.is_empty() {
+            text += "\r\nLeft out\r\n";
+        }
+        let indented = |t: &Trouble| t.text().lines().map(|l| format!("  {l}\r\n")).collect::<String>();
+        left_out.iter().for_each(|(name, why)| text += &format!("{name}\r\n{}", indented(why)));
+        if stopped {
+            text += "\r\nCancelled\r\n";
+        }
+        _ = trouble.map(|why| text += &format!("\r\nEnded early\r\n{}", indented(why)));
+        let name = format!("{pc} {} {date} {time}.txt", logs::SYNC);
+        let sides = if stopped || trouble.is_some() { 1 } else { 2 };
+        for copy in &mut self.copies[..sides] {
+            if fs::create_dir_all(copy.folders.logs()).and_then(|()| fs::write(copy.folders.logs().join(&name), &text)).is_ok() {
+                copy.logs.insert(name.clone(), text.len() as u64);
+            }
+        }
     }
 
     fn pulled(&self) -> bool {
@@ -908,24 +1308,23 @@ impl Plan {
         self.pulled() || !self.copies[0].folders.root.is_dir() || ["(os error 112)", "(os error 39)", "(os error 19)"].iter().any(|code| why.detail.contains(code))
     }
 
-    fn work(&mut self, step: &mut dyn FnMut(&str, u64) -> bool, left_out: &mut Vec<(String, Trouble)>) -> Result<(), Halt> {
+    fn work(&mut self, step: &mut dyn FnMut(&str, u64) -> bool, left_out: &mut Vec<(String, Trouble)>, did: &mut Vec<(Side, String)>) -> Result<(), Halt> {
         // The new program first, since an old one might not understand everything on the new list.
-        if let Some(program) = self.program.take()
-            && let Err(why) = program.put()
-        {
-            if self.hopeless(&why) {
-                return Err(why.into());
+        if let Some(program) = self.program.take() {
+            match program.put() {
+                Ok(()) => did.push((program.side, format!("PM Installer {}", update::VERSION))),
+                Err(why) if self.hopeless(&why) => return Err(why.into()),
+                Err(why) => left_out.push(("PM Installer".to_owned(), why)),
             }
-            left_out.push(("PM Installer".to_owned(), why));
         }
         let mut items = std::mem::take(&mut self.items);
         // What goes makes room for what comes.
         items.sort_by_key(|i| !i.goes());
-        for item in &items {
+        let mut copied: Vec<(&Item, Side)> = Vec::new();
+        for item in items.iter().filter(|i| !i.apart()) {
             let Some(from) = item.from else { continue };
-            if let Some(why) = item.trouble() {
-                let side = if from == Side::Pc { "this PC" } else { "the flash drive" };
-                left_out.push((item.name.clone(), Trouble::new(format!("{} wasn't synced", item.name), format!("{why}. That's on {side}."), "Put it right there and sync again.")));
+            if let Some(flaw) = item.flaw() {
+                left_out.push((item.name.clone(), Trouble::new(format!("{} wasn't synced", item.name), format!("{}.", capital(&flaw.said)), &flaw.fix)));
                 continue;
             }
             if !step(&item.name, 0) {
@@ -934,30 +1333,47 @@ impl Plan {
             let source = self.copies[from as usize].folders.root.clone();
             let taught = self.learned.get(&item.key).cloned().unwrap_or_default();
             match self.copies[from.other() as usize].take(&item.key, item.at(from), &taught, &source, &mut |n| step(&item.name, n)) {
-                Ok(()) => {}
+                Ok(()) => {
+                    did.push((from.other(), format!("{}, {}", item.name, item.said())));
+                    copied.push((item, from));
+                }
                 Err(Halt::Failed(why)) if !self.hopeless(&why) => left_out.push((item.name.clone(), why)),
                 Err(end) => return Err(end),
             }
         }
-        self.move_logs(step, left_out)?;
+        // An antivirus can take an installer away right after it was copied.
+        for (item, from) in copied {
+            let to = &self.copies[from.other() as usize];
+            let files = item.at(from).map(State::files).unwrap_or_default();
+            if let Some(said) = files.iter().find_map(|r| to.lacks(&item.key, r)) {
+                to.there()?;
+                let why = format!("{} on {}, right after it was copied there. An antivirus often removes installers without asking.", capital(&said), to.side.name());
+                left_out.push((item.name.clone(), Trouble::new(format!("{} was taken away again", item.name), why, "Look at the antivirus's quarantine list, exclude the folder there and sync again.").path("Folder", &to.folders.root.join(folder(&item.key)))));
+            }
+        }
+        for item in items.iter().filter(|i| i.key.0 == ORDER) {
+            did.extend(item.from.map(|from| (from.other(), item.name.clone())));
+        }
+        self.move_logs(step, left_out, did)?;
         self.merge_installs(left_out)?;
-        self.share_learned()?;
-        let now = self.record();
-        self.write(&now).map_err(|e| Trouble::io("Couldn't write down the sync", &e))?;
-        Ok(())
+        self.even_out()
     }
 
-    fn move_logs(&mut self, step: &mut dyn FnMut(&str, u64) -> bool, left_out: &mut Vec<(String, Trouble)>) -> Result<(), Halt> {
+    fn move_logs(&mut self, step: &mut dyn FnMut(&str, u64) -> bool, left_out: &mut Vec<(String, Trouble)>, did: &mut Vec<(Side, String)>) -> Result<(), Halt> {
         for to in [0, 1] {
             let Logs { new, gone } = std::mem::take(&mut self.logs[to]);
             let (dir, source) = (self.copies[to].folders.logs(), self.copies[1 - to].folders.logs());
+            let side = Side::BOTH[to];
             for name in gone {
                 if !step("Logs", 0) {
                     return Err(Halt::Stopped);
                 }
                 match fs::remove_file(dir.join(&name)) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => left_out.push(("Logs".to_owned(), Trouble::io("Couldn't delete a log", &e).path("File", &dir.join(&name)))),
-                    _ => _ = self.copies[to].logs.remove(&name),
+                    _ => {
+                        did.push((side, format!("Log {name}, deleted")));
+                        self.copies[to].logs.remove(&name);
+                    }
                 }
             }
             for name in new {
@@ -968,7 +1384,10 @@ impl Plan {
                 let (from, place) = (source.join(&name), dir.join(&name));
                 let fresh = ending(&place, "new");
                 match files::copy(&from, &fresh, &mut |_| true).and_then(|(_, size)| files::rename(&fresh, &place).map(|()| size)) {
-                    Ok(size) => _ = self.copies[to].logs.insert(name, size),
+                    Ok(size) => {
+                        did.push((side, format!("Log {name}")));
+                        self.copies[to].logs.insert(name, size);
+                    }
                     Err(e) => {
                         let _ = fs::remove_file(&fresh);
                         let why = Trouble::io("Couldn't copy a log", &e).path("From", &from).path("To", &place);
@@ -984,13 +1403,14 @@ impl Plan {
     }
 
     fn merge_installs(&mut self, left_out: &mut Vec<(String, Trouble)>) -> Result<(), Halt> {
-        let all = merged(&self.copies[0].installs, &self.copies[1].installs);
-        for copy in self.copies.iter_mut().filter(|c| c.installs.len() != all.len()) {
+        let [Some(ours), Some(theirs)] = [&self.copies[0].installs, &self.copies[1].installs] else { return Ok(()) };
+        let all = merged(ours, theirs);
+        for copy in self.copies.iter_mut().filter(|c| c.installs.as_ref().is_some_and(|lines| lines.len() != all.len())) {
             copy.there()?;
             let file = stats::file(&copy.folders);
             let text = format!("\u{feff}{}\r\n", all.join("\r\n"));
             match fs::create_dir_all(file.parent().unwrap_or(&file)).and_then(|()| put_text(&file, &text)) {
-                Ok(()) => copy.installs.clone_from(&all),
+                Ok(()) => copy.installs = Some(all.clone()),
                 Err(e) => left_out.push(("Install data".to_owned(), Trouble::io("Couldn't save the install data", &e).path("File", &file))),
             }
         }
@@ -998,14 +1418,22 @@ impl Plan {
         failed.map_or(Ok(()), |why| Err(why.into()))
     }
 
-    /// Gives both sides what a run on either has learned.
-    fn share_learned(&mut self) -> Result<(), Halt> {
+    /// Gives both sides what a run on either has learned, and the same order of everything.
+    fn even_out(&mut self) -> Result<(), Halt> {
         for copy in &mut self.copies {
             let mut changed = false;
             for (key, what) in &self.learned {
                 let Some(entry) = find(&copy.book, key).cloned() else { continue };
                 if learned(Some(&entry)) != *what {
                     set(&mut copy.book, key, Some(teach(entry, what)));
+                    changed = true;
+                }
+            }
+            for (list, order) in &self.orders {
+                let Some(Value::Array(entries)) = copy.book.get_mut(list) else { continue };
+                let place = |e: &Value| id_of(e).and_then(|id| order.iter().position(|o| o == id));
+                if !entries.is_sorted_by_key(place) {
+                    entries.sort_by_key(place);
                     changed = true;
                 }
             }
@@ -1022,7 +1450,8 @@ impl Plan {
         let before = self.past.as_ref().map(|p| states(&p.book, &p.beside)).unwrap_or_default();
         let (mut book, mut beside) = (Table::new(), Vec::new());
         for key in ours.items.keys().chain(theirs.items.keys()).collect::<BTreeSet<_>>() {
-            let now = ours.items.get(key).filter(|s| theirs.items.get(key) == Some(s));
+            let read = !ours.unread.contains_key(key) && !theirs.unread.contains_key(key);
+            let now = ours.items.get(key).filter(|s| read && theirs.items.get(key) == Some(s));
             let (state, from) = match (now, before.get(key)) {
                 (Some(state), _) => (state, Some(&ours.book)),
                 (None, Some(state)) => (state, self.past.as_ref().map(|p| &p.book)),
@@ -1034,7 +1463,8 @@ impl Plan {
             beside.extend(state.beside.iter().map(|r| Record { path: format!("{}\\{}", folder(key), r.path), ..r.clone() }));
         }
         let logs = ours.logs.keys().filter(|name| theirs.logs.contains_key(*name)).cloned().collect();
-        Past { id: self.id.clone(), turn: self.turn, date: win::now().0, logs, beside, book: normal(&book).unwrap_or(book) }
+        let order = lists(&ours.book).map(|list| (list.clone(), ids(&ours.book, list))).collect();
+        Past { id: self.id.clone(), turn: self.turn, date: win::now().0, pc: ours.folders.root.display().to_string(), logs, order, beside, book: normal(&book).unwrap_or(book) }
     }
 
     fn write(&self, now: &Past) -> io::Result<()> {
@@ -1071,25 +1501,37 @@ fn name((list, id): &Key, value: &Value) -> Option<String> {
     })
 }
 
-/// A flash drive with PM Installer on it.
+/// Another copy of PM Installer this one can be synced with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
-    /// The folder of PM Installer there.
+    /// Its folder.
     pub root: PathBuf,
-    /// When it was last synced with this copy, such as `2026-12-26`.
+    /// When they were last synced, such as `2026-12-26`.
     pub last: Option<String>,
+    /// The side this copy is on. The other one is on the other side.
+    pub here: Side,
 }
 
 impl Found {
+    /// One on a flash drive, for the copy on the main PC.
     pub fn at(ours: &Path, root: PathBuf) -> Found {
-        let last = match [ours, &root].map(Past::read) {
-            [Some(a), Some(b)] if a.id == b.id => Some(b.date),
-            _ => None,
-        };
-        Found { root, last }
+        Found { last: Past::of([ours, &root]).0.map(|p| p.date), root, here: Side::Pc }
     }
 
-    /// What the drive is called, such as `E:`.
+    /// The one on the main PC, for the copy on a flash drive. At a customer's there's none with the
+    /// same record.
+    pub fn main_pc(ours: &Path) -> Option<Found> {
+        let past = Past::read(ours)?;
+        let root = PathBuf::from(&past.pc);
+        let there = Past::read(&root).filter(|p| !past.pc.is_empty() && root != ours && p.id == past.id)?;
+        Some(Found { root, last: Some(if there.turn < past.turn { there.date } else { past.date }), here: Side::Drive })
+    }
+
+    /// What the other side is called, such as `Flash drive E:`.
+    pub fn name(&self) -> String {
+        if self.here == Side::Drive { "Main PC".to_owned() } else { format!("Flash drive {}", self.letter()).trim_end().to_owned() }
+    }
+
     pub fn letter(&self) -> String {
         win::drive_of(&self.root).unwrap_or_default()
     }
@@ -1107,20 +1549,23 @@ fn search(drives: &[PathBuf]) -> Vec<PathBuf> {
     drives.iter().flat_map(|d| [d.clone()].into_iter().chain(inside(d))).filter(|dir| holds(dir)).collect()
 }
 
-/// The drive that was plugged in, whatever its letter. None if this copy is on one itself. One that
-/// was synced with this copy before goes first.
-pub fn find_drive(ours: &Folders) -> Option<Found> {
-    let drives = if cfg!(feature = "dev") {
-        // Tests and demos only ever get a pretend one.
-        std::env::var_os("PM_INSTALLER_FLASH").map(PathBuf::from).into_iter().collect()
+/// The drives that are plugged in, whatever their letters, or the main PC if this copy is on one
+/// itself. Those that were synced with this copy before go first.
+pub fn others(ours: &Folders) -> Vec<Found> {
+    let drives: Vec<PathBuf> = if cfg!(feature = "dev") {
+        // Tests and demos only ever get pretend ones.
+        std::env::var_os("PM_INSTALLER_FLASH").iter().flat_map(std::env::split_paths).collect()
     } else if win::on_plugged(&ours.root) {
-        return None;
+        return Found::main_pc(&ours.root).into_iter().collect();
     } else {
         win::plugged_drives()
     };
-    let mut all: Vec<Found> = search(&drives).into_iter().map(|root| Found::at(&ours.root, root)).collect();
+    let mut all: Vec<Found> = search(&drives).into_iter().filter(|root| *root != ours.root).map(|root| Found::at(&ours.root, root)).collect();
+    if cfg!(feature = "dev") && all.is_empty() {
+        all.extend(Found::main_pc(&ours.root));
+    }
     all.sort_by_key(|f| f.last.is_none());
-    (!all.is_empty()).then(|| all.remove(0))
+    all
 }
 
 #[cfg(test)]
@@ -1131,6 +1576,7 @@ mod tests {
         bookmarks::Bookmark,
         shop::Shop,
     };
+    use std::os::windows::fs::OpenOptionsExt;
 
     /// A main PC and a flash drive with a few small files.
     struct Pair {
@@ -1153,8 +1599,14 @@ mod tests {
         }
 
         fn look(&self) -> Plan {
-            match look(&self.ours, &self.book(Side::Pc), &self.theirs.root, None).unwrap() {
-                Look::Plan(plan) => *plan,
+            self.look_from(Side::Pc, true).unwrap()
+        }
+
+        /// The same for the copy on either side.
+        fn look_from(&self, here: Side, touch: bool) -> Result<Plan, Trouble> {
+            let found = Found { root: self.at(here.other()).root.clone(), last: None, here };
+            match look(self.at(here), &self.book(here), &found, None, touch)? {
+                Look::Plan(plan) => Ok(*plan),
                 Look::Newer(..) => panic!("there's no program on it"),
             }
         }
@@ -1205,7 +1657,7 @@ mod tests {
         }
 
         fn logs(&self, side: Side) -> Vec<String> {
-            let mut all: Vec<String> = logs::list(self.at(side), false).iter().map(|e| e.file.file_stem().unwrap().to_string_lossy().into_owned()).collect();
+            let mut all: Vec<String> = logs::list(self.at(side), false).iter().filter(|e| e.run()).map(|e| e.file.file_stem().unwrap().to_string_lossy().into_owned()).collect();
             all.sort();
             all
         }
@@ -1228,14 +1680,12 @@ mod tests {
             self.sound();
             let plan = self.look();
             assert!(plan.empty() && !plan.quiet, "{:?}", said(&plan));
-            let sorted = |side| {
+            let list = |side| {
                 let mut book = self.book(side);
                 (book.settings.main_folder, book.settings.drive_speed) = Default::default();
-                book.apps.sort_by(|a, b| a.id.cmp(&b.id));
-                book.commands.sort_by(|a, b| a.id.cmp(&b.id));
                 book
             };
-            assert_eq!(sorted(Side::Pc), sorted(Side::Drive));
+            assert_eq!(list(Side::Pc), list(Side::Drive));
             assert_eq!(self.logs(Side::Pc), self.logs(Side::Drive));
             assert_eq!(self.text(Side::Pc, "stats\\installs.csv"), self.text(Side::Drive, "stats\\installs.csv"));
         }
@@ -1251,6 +1701,17 @@ mod tests {
         assert!(!out.stopped && out.trouble.is_none(), "{:?}", out.trouble);
         assert_eq!(out.left_out, []);
         out
+    }
+
+    fn pc(out: Outcome) -> Book {
+        let [ours, _] = out.books;
+        ours.unwrap()
+    }
+
+    /// What the last sync wrote down.
+    fn last_log(pair: &Pair, side: Side) -> String {
+        let last = logs::list(pair.at(side), false).into_iter().find(|e| e.pc.ends_with(" sync")).expect("there's a log");
+        fs::read_to_string(last.file).unwrap().replace("\r\n", "\n")
     }
 
     /// Each item, whose version counts, and what happens on the other side.
@@ -1313,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn at_first_the_main_pc_counts() {
+    fn at_first_what_differs_is_asked_about() {
         let p = Pair::new("first");
         for side in Side::BOTH {
             p.put(side, "same", &[("same.pkg", "same")]);
@@ -1339,7 +1800,7 @@ mod tests {
         assert_eq!(
             said(&plan),
             [
-                "Alpha Clear Some(Pc) Installer and icon, 1 KB",
+                "Alpha Both None ",
                 "Drop Extra Some(Drive) New, 1 KB",
                 "Keep Extra Some(Drive) New, 1 KB",
                 "Ours Clear Some(Pc) New, 1 KB",
@@ -1348,11 +1809,16 @@ mod tests {
             ]
         );
         assert_eq!((plan.logs[0].new.len(), plan.logs[1].new.len(), plan.installs), (1, 1, [1, 2]));
+        assert_eq!((plan.items[0].differs().as_str(), plan.decided(), plan.first()), ("Installer and icon", false, true));
+        plan.items[0].ages = [Some(1), Some(0)];
+        assert_eq!(Side::BOTH.map(|s| plan.items[0].note(s)), ["1 day old", "From today"]);
+        plan.items[0].from = Some(Side::Pc);
+        assert_eq!(plan.items[0].said(), "Installer and icon, 1 KB");
         plan.items[1].from = Some(Side::Pc);
         assert_eq!(plan.items[1].said(), "Will be deleted");
-        let book = whole(plan.run(&mut |_, _| true)).book.unwrap();
+        let book = pc(whole(plan.run(&mut |_, _| true)));
         assert_eq!(book, p.book(Side::Pc));
-        assert_eq!(book.apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["same", "alpha", "ours", "keep"]);
+        assert_eq!(book.apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["same", "alpha", "keep", "ours"]);
         assert_eq!((book.shop.name.as_str(), book.apps[0].usual, book.settings.drive_speed), ("Shop", 12, 0));
         let there = p.book(Side::Drive).settings;
         assert_eq!((there.scan, there.main_folder.as_str(), there.drive_speed), (false, "D:\\there", 40), "those are about the place they're in");
@@ -1437,7 +1903,7 @@ mod tests {
         assert_eq!(plan.logs[0], Logs { new: vec!["PC 2001-01-01 00-00-00.txt".into(), "PC 2026-12-03 10-00-00.txt".into()], gone: vec!["PC 2026-12-02 10-00-00.txt".into()] });
         assert_eq!(plan.logs[1], Logs { new: vec![], gone: vec!["PC 2026-12-01 10-00-00.txt".into()] });
         assert_eq!((plan.installs, plan.quiet), ([1, 0], true));
-        let book = whole(plan.run(&mut |_, _| true)).book.unwrap();
+        let book = pc(whole(plan.run(&mut |_, _| true)));
         assert_eq!((book.shop.phone.as_str(), book.commands.len(), book.bookmarks.len(), book.settings.drive_speed), ("2", 1, 0, 0));
         let learned = |id: &str| book.apps.iter().find(|a| a.id == id).map(|a| (a.usual, a.listed_as.clone())).unwrap();
         assert_eq!((learned("one"), learned("three"), learned("four")), ((30, "One (x64)".into()), (30, "Three (x64)".into()), (0, String::new())));
@@ -1475,7 +1941,7 @@ mod tests {
             p.edit(side, |b| b.shop.phone = "3".into());
         }
         let mut plan = p.look();
-        let happened: Vec<[String; 2]> = plan.items.iter().map(|i| Side::BOTH.map(|s| i.happened(s))).collect();
+        let happened: Vec<[String; 2]> = plan.items.iter().map(|i| Side::BOTH.map(|s| i.note(s))).collect();
         assert_eq!(happened, [["Installer", "Installer"], ["Deleted", "Presets"], ["Text", "Text"]].map(|h| h.map(str::to_owned)));
         assert!(!plan.decided() && plan.items.iter().all(|i| i.why == Why::Both && i.from.is_none()));
         for (item, from) in plan.items.iter_mut().zip([Side::Drive, Side::Drive, Side::Pc]) {
@@ -1510,7 +1976,7 @@ mod tests {
                 p.same();
                 break;
             }
-            assert_eq!(out.book.unwrap(), p.book(Side::Pc));
+            assert_eq!(pc(out), p.book(Side::Pc));
             assert!(p.look().items.iter().all(|i| i.why == Why::Clear), "what's done already isn't a change");
             p.sync();
             p.same();
@@ -1553,9 +2019,11 @@ mod tests {
             _ = root.take().map(|root| fs::rename(root, &away).unwrap());
             true
         });
-        assert_eq!(out.trouble.unwrap().what, "The flash drive is gone");
+        let gone = out.trouble.unwrap();
+        assert!(gone.what == "The flash drive is gone" && gone.why.contains("after 0 of 1 changes"), "{gone:?}");
+        assert!(last_log(&p, Side::Pc).contains("Ended early"));
         assert!(out.left_out.is_empty() && !out.stopped && !p.theirs.root.exists());
-        let gone = look(&p.ours, &p.book(Side::Pc), &p.theirs.root, None);
+        let gone = p.look_from(Side::Pc, true);
         assert_eq!(gone.err().unwrap().what, "Couldn't reach the folder", "it doesn't look like an empty one");
         fs::rename(&away, &p.theirs.root).unwrap();
         p.sync();
@@ -1568,8 +2036,8 @@ mod tests {
         fs::remove_file(p.theirs.root.join("apps.toml")).unwrap();
         fs::remove_dir_all(p.theirs.logs()).unwrap();
         let plan = p.look();
-        assert!(plan.items.iter().all(|i| i.why == Why::Clear && i.from == Some(Side::Pc)) && plan.items.iter().all(|i| i.on(Side::Pc)));
-        assert_eq!((plan.logs[0].clone(), plan.logs[1].new.len()), (Logs::default(), 3));
+        assert!(plan.items.iter().all(|i| i.why == Why::Clear && i.from == Some(Side::Pc)) && plan.items.iter().all(|i| i.on(Side::Pc)), "{:?}", said(&plan));
+        assert_eq!((plan.logs[0].clone(), plan.logs[1].new.len()), (Logs::default(), 4));
         whole(plan.run(&mut |_, _| true));
         assert_eq!(p.book(Side::Pc).apps.len(), 3);
         p.same();
@@ -1577,14 +2045,286 @@ mod tests {
         // Only the logs.
         fs::remove_dir_all(p.ours.logs()).unwrap();
         let plan = p.look();
-        assert!(plan.items.is_empty() && plan.logs[1] == Logs::default() && plan.logs[0].new.len() == 3);
+        assert!(plan.items.is_empty() && plan.logs[1] == Logs::default() && plan.logs[0].new.len() == logs::list(&p.theirs, false).len());
         whole(plan.run(&mut |_, _| true));
+        p.same();
 
-        // One that can't be read isn't touched.
-        fs::write(p.theirs.root.join("apps.toml"), "half a li").unwrap();
-        let odd = look(&p.ours, &p.book(Side::Pc), &p.theirs.root, None);
-        assert_eq!(odd.err().unwrap().what, "The app list on the flash drive is damaged");
-        assert_eq!(p.text(Side::Drive, "apps.toml").as_deref(), Some("half a li"));
+        // The one on the PC. What was added to it since stays.
+        fs::remove_file(p.ours.root.join("apps.toml")).unwrap();
+        fs::remove_dir_all(p.ours.logs()).unwrap();
+        p.edit(Side::Pc, |b| b.commands.push(command("later", "dir")));
+        let plan = p.look();
+        assert!(plan.items.iter().all(|i| i.from == Some(if i.name == "Later" { Side::Pc } else { Side::Drive })), "{:?}", said(&plan));
+        whole(plan.run(&mut |_, _| true));
+        assert_eq!((p.book(Side::Drive).apps.len(), p.book(Side::Drive).shop.name.is_empty()), (3, false));
+        p.same();
+    }
+
+    #[test]
+    fn a_damaged_list_comes_from_its_backup() {
+        let p = synced("damaged");
+        p.edit(Side::Drive, |b| b.shop.phone = "2".into());
+        let list = p.theirs.root.join("apps.toml");
+        for text in ["half a li", "", "\0\0\0"] {
+            fs::write(&list, text).unwrap();
+            // A look from afar says the same and changes nothing.
+            let glance = p.look_from(Side::Pc, false).unwrap();
+            assert_eq!((said(&glance), fs::read_to_string(&list).unwrap().as_str()), (vec!["Shop details Clear Some(Drive) Phone".to_owned()], text));
+            let plan = p.look();
+            assert_eq!(said(&plan), said(&glance));
+            assert_eq!(plan.told.as_deref(), Some("The app list on the flash drive was damaged. Its backup is back in place"));
+            assert_eq!(p.book(Side::Drive).shop.phone, "2");
+            assert!(p.look().told.is_none());
+        }
+        // Someone deleted it.
+        fs::remove_file(&list).unwrap();
+        assert!(p.look().told.unwrap().starts_with("The app list on the flash drive was missing."));
+        p.sync();
+        p.same();
+        // The backup is of no use either. Nothing on the PC is lost over that.
+        for file in [&list, &p.theirs.logs().join("apps.toml.bak")] {
+            fs::write(file, "half").unwrap();
+        }
+        let plan = p.look();
+        assert!(plan.told.as_ref().unwrap().ends_with("it starts empty") && plan.items.iter().all(|i| i.from == Some(Side::Pc) && i.on(Side::Pc)), "{:?}", said(&plan));
+        assert_eq!(p.text(Side::Drive, "logs\\apps.damaged.toml").as_deref(), Some("half"));
+        whole(plan.run(&mut |_, _| true));
+        assert_eq!(p.book(Side::Pc).apps.len(), 3);
+        p.same();
+    }
+
+    #[test]
+    fn emptied_logs_are_asked_about() {
+        let p = synced("emptied");
+        // Any save makes the folder again, so it's there and empty.
+        fs::remove_dir_all(p.ours.logs()).unwrap();
+        p.edit(Side::Pc, |b| b.settings.drive_speed = 3);
+        p.log(Side::Pc, "PC 2026-12-20 10-00-00", "a later one");
+        let mut plan = p.look();
+        assert!(!plan.decided() && plan.logs[1].gone.is_empty(), "nothing goes by itself");
+        let logs = plan.items.len() - 1;
+        assert_eq!((plan.items[logs].name.as_str(), plan.items[logs].note(Side::Pc).as_str(), plan.items[logs].note(Side::Drive).as_str()), ("Logs", "All deleted", "4 there"));
+        plan.items[logs].from = Some(Side::Drive);
+        whole(plan.run(&mut |_, _| true));
+        assert_eq!(p.logs(Side::Pc).len(), 4);
+        p.same();
+
+        // They were really meant to go.
+        for log in logs::list(&p.ours, false) {
+            fs::remove_file(log.file).unwrap();
+        }
+        let mut plan = p.look();
+        plan.items[0].from = Some(Side::Pc);
+        assert_eq!(plan.items[0].said(), "Will be deleted");
+        whole(plan.run(&mut |_, _| true));
+        assert!(p.logs(Side::Drive).is_empty());
+        p.same();
+        // Some of them are just some of them.
+        for n in 1..4 {
+            p.log(Side::Pc, &format!("PC 2026-12-1{n} 10-00-00"), "text");
+        }
+        p.sync();
+        fs::remove_file(p.ours.logs().join("PC 2026-12-11 10-00-00.txt")).unwrap();
+        let plan = p.look();
+        assert!(plan.items.is_empty() && plan.logs[1].gone.len() == 1);
+    }
+
+    #[test]
+    fn a_missing_installer_is_copied_again() {
+        let p = synced("missing");
+        fs::remove_file(p.theirs.app("one").join("one.pkg")).unwrap();
+        fs::write(p.ours.app("two").join("two.pkg"), "cut sh").unwrap();
+        let plan = p.look();
+        assert_eq!(said(&plan), ["One Clear Some(Pc) one.pkg is missing, 1 KB", "Two Clear Some(Drive) two.pkg has changed since it was added, 1 KB"]);
+        assert_eq!(plan.weight(), (6, 0));
+        whole(plan.run(&mut |_, _| true));
+        assert_eq!((p.text(Side::Drive, "apps\\one\\one.pkg").as_deref(), p.text(Side::Pc, "apps\\two\\two.pkg").as_deref()), (Some("one"), Some("two")));
+        p.same();
+
+        // All of them, such as by an antivirus.
+        fs::remove_dir_all(p.theirs.apps()).unwrap();
+        assert_eq!(p.look().items.len(), 3);
+        p.sync();
+        p.same();
+
+        // Neither side has it.
+        for side in Side::BOTH {
+            fs::remove_file(p.at(side).app("one").join("one.pkg")).unwrap();
+        }
+        let plan = p.look();
+        assert_eq!(plan.items[0].trouble(), Some("one.pkg is missing on this PC"));
+        let out = plan.run(&mut |_, _| true);
+        assert!(out.trouble.is_none() && out.left_out.len() == 1 && out.left_out[0].1.why.starts_with("One.pkg is missing"), "{:?}", out.left_out);
+        let plan = p.look();
+        assert!(!plan.empty() && !plan.useful() && plan.stuck() == 1, "it's said again until it's put right, but nobody is asked to sync");
+    }
+
+    #[test]
+    fn two_drives_take_turns() {
+        let p = synced("turns");
+        let second = Pair { base: p.base.join("none"), ours: p.ours.clone(), theirs: Folders { root: p.base.join("second"), work: p.ours.work.clone() } };
+        fs::create_dir_all(second.theirs.apps()).unwrap();
+        for round in 0..3 {
+            second.sync();
+            second.same();
+            // Each of them still knows what it changed since its own last sync.
+            p.edit(Side::Drive, |b| b.shop.phone = format!("first {round}"));
+            p.edit(Side::Pc, |b| b.commands[0].name = format!("List {round}"));
+            assert_eq!(said(&p.look()), [format!("List {round} Clear Some(Pc) Name"), "Shop details Clear Some(Drive) Phone".to_owned()], "{round}");
+            p.sync();
+            p.same();
+            assert_eq!(said(&second.look()), [format!("List {round} Clear Some(Pc) Name"), "Shop details Clear Some(Pc) Phone".to_owned()], "{round}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_loses_no_change() {
+        let p = synced("record");
+        p.edit(Side::Drive, |b| b.shop.phone = "theirs".into());
+        // There's a second one.
+        fs::write(p.theirs.root.join(RECORD), "half").unwrap();
+        assert_eq!(said(&p.look()), ["Shop details Clear Some(Drive) Phone"]);
+        // Both are gone. The one on the PC still says what the PC has not touched since.
+        for file in [RECORD, SPARE] {
+            let _ = fs::remove_file(p.theirs.root.join(file));
+        }
+        p.edit(Side::Pc, |b| b.commands[0].name = "Ours".into());
+        let mut plan = p.look();
+        assert_eq!(said(&plan), ["Ours Clear Some(Pc) Name", "Shop details Both None "]);
+        assert_eq!((plan.items[1].differs(), Side::BOTH.map(|s| plan.items[1].note(s))), ("Phone".into(), ["1".to_owned(), "theirs".to_owned()]));
+        plan.items[1].from = Some(Side::Drive);
+        whole(plan.run(&mut |_, _| true));
+        assert_eq!(p.book(Side::Pc).shop.phone, "theirs");
+        p.same();
+        // The other way round, the drive's says what the drive changed.
+        for file in [RECORD, SPARE] {
+            fs::remove_file(p.ours.root.join(file)).unwrap();
+        }
+        p.edit(Side::Drive, |b| b.shop.phone = "again".into());
+        assert_eq!(said(&p.look()), ["Shop details Clear Some(Drive) Phone"]);
+    }
+
+    #[test]
+    fn one_file_in_use_holds_up_nothing_else() {
+        let p = synced("in use");
+        p.edit(Side::Pc, |b| b.commands[0].name = "Files".into());
+        p.edit(Side::Pc, |b| b.shop.phone = "2".into());
+        let held = fs::OpenOptions::new().write(true).open(p.theirs.root.join("shop\\logo.png")).unwrap();
+        let plan = p.look();
+        assert_eq!((said(&plan), plan.unread.len(), plan.unread[0].0.as_str()), (vec!["Files Clear Some(Pc) Name".to_owned()], 1, "Shop details"));
+        let out = plan.run(&mut |_, _| true);
+        assert!(out.trouble.is_none() && out.left_out[0].1.what == "Couldn't read logo.png" && out.left_out[0].1.why.contains("using the file"), "{:?}", out.left_out);
+        // With nothing else to do it still doesn't say that both are the same.
+        let plan = p.look();
+        assert!(!plan.empty() && !plan.useful());
+        drop(held);
+        assert_eq!(said(&p.look()), ["Shop details Clear Some(Pc) Phone"], "and it's no conflict later");
+        p.sync();
+        p.same();
+        // The install data is open in another program.
+        installs(&p, Side::Drive, &["1,x"]);
+        let held = fs::OpenOptions::new().write(true).share_mode(0).open(stats::file(&p.theirs)).unwrap();
+        assert_eq!(p.look().unread[0].0, "Install data");
+        drop(held);
+        p.sync();
+        p.same();
+    }
+
+    #[test]
+    fn the_order_comes_along() {
+        let p = synced("order");
+        let order = |side: Side| p.book(side).apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        p.edit(Side::Pc, |b| b.apps.reverse());
+        assert_eq!(said(&p.look()), ["Order of the apps Clear Some(Pc) Changed"]);
+        p.sync();
+        p.same();
+        assert_eq!(order(Side::Drive), ["three", "two", "one"]);
+        // From the drive as well, with a new one in between.
+        p.put(Side::Drive, "four", &[("four.pkg", "four")]);
+        p.edit(Side::Drive, |b| b.apps.sort_by_key(|a| ["two", "four", "one", "three"].iter().position(|id| *id == a.id)));
+        assert_eq!(said(&p.look()), ["Four Clear Some(Drive) New, 1 KB", "Order of the apps Clear Some(Drive) Changed"]);
+        p.sync();
+        p.same();
+        assert_eq!(order(Side::Pc), ["two", "four", "one", "three"]);
+        // Both did, and then the main PC counts.
+        p.edit(Side::Pc, |b| b.apps.swap(0, 1));
+        p.edit(Side::Drive, |b| b.apps.swap(2, 3));
+        p.sync();
+        p.same();
+        assert_eq!(order(Side::Drive), ["four", "two", "one", "three"]);
+        assert_eq!(woven(&["a".into(), "b".into()], &["x".into(), "b".into(), "y".into(), "a".into()]), ["x", "a", "b", "y"]);
+    }
+
+    #[test]
+    fn a_file_the_drive_cant_hold_is_said_before() {
+        let p = synced("fat32");
+        p.put(Side::Pc, "one", &[("one.pkg", "far too large"), ("extra.txt", "extra")]);
+        let copy = |side: Side, largest: Option<u64>| Copy { largest, ..Copy::read(side, p.at(side).clone(), Table::try_from(p.book(side)).unwrap()).unwrap() };
+        let plan = |largest: Option<u64>| Plan::new([copy(Side::Pc, None), copy(Side::Drive, largest)], None);
+        assert!(plan(Some(13)).items[0].trouble().is_none());
+        let small = plan(Some(12));
+        assert_eq!((small.items[0].trouble(), small.weight().0), (Some("one.pkg is larger than 4 GB, and the flash drive is formatted as FAT32"), 0));
+        let out = small.run(&mut |_, _| true);
+        assert!(out.trouble.is_none() && out.left_out[0].1.fix.contains("exFAT"));
+        assert_eq!(p.text(Side::Drive, "apps\\one\\one.pkg").as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn the_copy_on_the_drive_does_the_same() {
+        let p = synced("from the drive");
+        assert_eq!(Found::main_pc(&p.theirs.root), Some(Found { root: p.ours.root.clone(), last: Some(win::now().0), here: Side::Drive }));
+        assert_eq!(Found::main_pc(&p.ours.root), None, "the main PC isn't its own other side");
+        p.edit(Side::Pc, |b| b.shop.phone = "2".into());
+        p.put(Side::Drive, "two", &[("two 2.pkg", "newer")]);
+        p.log(Side::Drive, "LAPTOP 2026-12-20 10-00-00", "a customer");
+        let plan = p.look_from(Side::Drive, true).unwrap();
+        assert_eq!((said(&plan), plan.waits()), (vec!["Two Clear Some(Drive) Installer, 1 KB".to_owned(), "Shop details Clear Some(Pc) Phone".to_owned()], (2, 1)));
+        let [ours, theirs] = whole(plan.run(&mut |_, _| true)).books;
+        assert_eq!((ours.unwrap(), theirs.unwrap()), (p.book(Side::Pc), p.book(Side::Drive)));
+        p.same();
+        // Someone else's PC may have a folder with that name.
+        let mut other = Past::read(&p.ours.root).unwrap();
+        other.id = "another".into();
+        other.write(&p.ours.root).unwrap();
+        assert_eq!(Found::main_pc(&p.theirs.root), None);
+        fs::remove_dir_all(&p.ours.root).unwrap();
+        assert_eq!(Found::main_pc(&p.theirs.root), None, "a customer's PC has none");
+    }
+
+    #[test]
+    fn says_what_was_done_and_what_wasnt() {
+        let p = synced("said");
+        p.put(Side::Pc, "one", &[("one.pkg", "newer one"), ("extra.txt", "extra")]);
+        fs::write(p.ours.app("one").join("one.pkg"), "NEWER one").unwrap();
+        p.put(Side::Pc, "three", &[("three.pkg", "newer three"), ("extra.txt", "extra")]);
+        p.put(Side::Pc, "two", &[("two.pkg", "newer two"), ("extra.txt", "extra")]);
+        // Cancelled after something was left out already.
+        let out = p.look().run(&mut |name, _| name != "Two");
+        assert!(out.stopped && out.left_out.len() == 1 && out.left_out[0].0 == "One");
+        assert_eq!(out.done, [1, 3]);
+        let log = last_log(&p, Side::Pc);
+        assert!(log.contains("\nTo the flash drive\n  Three, Installer, 1 KB\n") && log.contains("\nLeft out\nOne\n") && log.ends_with("Cancelled\n"), "{log}");
+
+        // Something else changed the list after the two were compared.
+        let plan = p.look();
+        p.edit(Side::Drive, |b| b.shop.phone = "later".into());
+        let out = plan.run(&mut |_, _| true);
+        assert_eq!(out.trouble.unwrap().what, "The app list on the flash drive isn't the one that was compared");
+        assert_eq!(p.text(Side::Drive, "apps\\two\\two.pkg").as_deref(), Some("two"));
+
+        // An antivirus takes the first one away while the second is copied.
+        fs::write(p.ours.app("one").join("one.pkg"), "newer one").unwrap();
+        let taken = p.theirs.app("one").join("one.pkg");
+        let out = p.look().run(&mut |name, _| {
+            if name == "Two" && fs::read_to_string(&taken).is_ok_and(|text| text == "newer one") {
+                fs::remove_file(&taken).unwrap();
+            }
+            true
+        });
+        assert!(out.left_out.len() == 1 && out.left_out[0].1.what == "One was taken away again" && out.left_out[0].1.why.contains("on the flash drive"), "{:?}", out.left_out);
+        p.sync();
+        p.same();
+        assert_eq!(last_log(&p, Side::Pc), last_log(&p, Side::Drive), "both have it once it's through");
     }
 
     #[test]
@@ -1619,7 +2359,7 @@ mod tests {
         p.edit(Side::Pc, |b| b.commands[0].script = "format".into());
         let plan = p.look();
         let trouble = |i: usize| plan.items[i].trouble().map(str::to_owned);
-        assert_eq!((trouble(0), trouble(2), trouble(3)), (Some("one.pkg is missing".into()), None, Some("Its text was changed outside PM Installer".into())));
+        assert_eq!((trouble(0), trouble(2), trouble(3)), (Some("one.pkg is missing on this PC".into()), None, Some("its text was changed outside PM Installer on this PC".into())));
         let out = plan.run(&mut |_, _| true);
         assert!(out.trouble.is_none() && !out.stopped);
         let mut left: Vec<&str> = out.left_out.iter().map(|(n, _)| n.as_str()).collect();
@@ -1650,7 +2390,7 @@ mod tests {
         write(&p.ours, "manuals\\e14\\en\\a.pdf", "pdf");
         write(&p.ours, "background\\pair 1\\desktop.jpg", "picture");
         write(&p.ours, "someone else's.txt", "private");
-        let copy = |f: &Folders, text: &str| Copy::read(f.clone(), toml::from_str(text).unwrap()).unwrap();
+        let copy = |f: &Folders, text: &str| Copy::read(if f.root == p.ours.root { Side::Pc } else { Side::Drive }, f.clone(), toml::from_str(text).unwrap()).unwrap();
         let plan = Plan::new([copy(&p.ours, &text("e14")), copy(&p.theirs, "")], None);
         assert_eq!(said(&plan), ["Background Clear Some(Pc) New, 1 KB", "Guide e14 Clear Some(Pc) New, 1 KB"]);
         whole(plan.run(&mut |_, _| true));
@@ -1674,7 +2414,7 @@ mod tests {
         for old in [Some("old program"), None] {
             _ = old.map(|text| fs::write(&theirs, text).unwrap());
             let mut plan = p.look();
-            plan.program = Some(Program { from: ours.clone(), to: theirs.clone(), was: old.map(|_| "0.1.0".into()) });
+            plan.program = Some(Program { from: ours.clone(), to: theirs.clone(), side: Side::Drive, was: old.map(|_| "0.1.0".into()) });
             assert!(!plan.empty() && plan.weight() == (11, 0));
             whole(plan.run(&mut |_, _| true));
             assert_eq!(fs::read_to_string(&theirs).unwrap(), "new program");

@@ -141,6 +141,55 @@ pub fn include_again(f: &Folders) -> Result<(), Trouble> {
     remove(f, &folders(f))
 }
 
+/// Excludes these folders too, for as long as a sync takes, and returns those that weren't before.
+/// [`include_these`] ends it. If the app is killed in between, the next start does.
+pub fn exclude_too(f: &Folders, paths: &[PathBuf]) -> Result<Vec<PathBuf>, Trouble> {
+    if cfg!(feature = "dev") {
+        // Development builds leave Windows Defender alone.
+        return Ok(Vec::new());
+    }
+    let now = power(f, "(Get-MpPreference).ExclusionPath | ForEach-Object { \"EX|$_\" }")?;
+    let new = not_yet(&now, paths);
+    if new.is_empty() {
+        return Ok(new);
+    }
+    let noted = fs::read_to_string(note(f)).unwrap_or_default();
+    let failed = |e: std::io::Error| Trouble::io("Couldn't add the exclusion", &e).path("Folder", &f.work);
+    fs::create_dir_all(&f.work).and_then(|()| fs::write(note(f), with(&noted, &new))).map_err(failed)?;
+    if let Err(why) = power(f, &format!("Add-MpPreference -ExclusionPath @({})", quoted(&new))) {
+        forget(f, &new);
+        return Err(why);
+    }
+    Ok(new)
+}
+
+pub fn include_these(f: &Folders, paths: &[PathBuf]) {
+    if !paths.is_empty() && power(f, &format!("Remove-MpPreference -ExclusionPath @({})", quoted(paths))).is_ok() {
+        forget(f, paths);
+    }
+}
+
+fn not_yet(now: &str, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let now: Vec<String> = now.lines().filter_map(|l| l.strip_prefix("EX|")).map(|p| p.trim().trim_end_matches('\\').to_lowercase()).collect();
+    paths.iter().filter(|p| !now.contains(&p.display().to_string().to_lowercase())).cloned().collect()
+}
+
+/// The note with these folders in it.
+fn with(note: &str, paths: &[PathBuf]) -> String {
+    let new = paths.iter().map(|p| p.display().to_string());
+    note.lines().map(str::to_owned).chain(new).map(|line| line + "\n").collect()
+}
+
+fn without(note: &str, paths: &[PathBuf]) -> String {
+    note.lines().filter(|line| !paths.iter().any(|p| p.display().to_string() == *line)).map(|line| format!("{line}\n")).collect()
+}
+
+/// Takes them out of the note.
+fn forget(f: &Folders, paths: &[PathBuf]) {
+    let left = without(&fs::read_to_string(note(f)).unwrap_or_default(), paths);
+    let _ = if left.is_empty() { fs::remove_file(note(f)) } else { fs::write(note(f), left) };
+}
+
 /// Whether a one-session exclusion is waiting to be removed.
 pub fn temporary(f: &Folders) -> bool {
     note(f).exists()
@@ -166,6 +215,17 @@ mod tests {
         assert_eq!(answer.unwrap_err().what, "Windows Defender didn't answer");
         assert!(started.elapsed() < Duration::from_secs(10));
         crate::files::clear(&base).unwrap();
+    }
+
+    #[test]
+    fn a_sync_only_takes_back_its_own() {
+        let [own, drive] = ["C:\\PM Installer\\apps", "E:\\PM Installer\\apps"].map(PathBuf::from);
+        assert_eq!(not_yet("EX|c:\\pm installer\\apps\\\nEX|D:\\Other", &[own.clone(), drive.clone()]), [drive.clone()]);
+        let before = with("", &[own.clone()]);
+        let during = with(&before, &[drive.clone()]);
+        assert_eq!(during.lines().count(), 2);
+        assert_eq!(without(&during, &[drive]), before);
+        assert_eq!(without(&before, &[own]), "");
     }
 
     #[test]

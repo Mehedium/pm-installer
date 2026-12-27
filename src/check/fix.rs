@@ -1,7 +1,7 @@
 //! What can be done about a part that doesn't work: the gentlest step first. A development build
 //! changes nothing here, it only pretends to.
 
-use super::{Part, Part::*, Script, plug, sound};
+use super::{Part, Part::*, Script, plug};
 use crate::{
     devices::{Device, Fault},
     drivers::{self, Here},
@@ -10,29 +10,15 @@ use crate::{
     win::{self, Library},
 };
 use std::{ffi::c_void, io, mem, path::Path, ptr, sync::atomic::AtomicBool, thread, time::Duration};
-use windows_sys::Win32::{
-    Devices::DeviceAndDriverInstallation::*,
-    UI::{
-        Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput},
-        WindowsAndMessaging::{SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW},
-    },
-};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 
 /// How a step does what it does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
     Script(&'static str),
-    /// Turns on the sound, or with `true` the microphone.
-    Hear(bool),
-    Pick,
-    /// Windows' privacy switch for this.
-    Allow(&'static str),
     /// Turns the devices of the part off and on again.
     Device,
     Driver,
-    /// Sticky keys, filter keys and the like.
-    Keys,
-    Graphics,
     Disk,
 }
 
@@ -50,7 +36,7 @@ pub struct Did {
     pub said: String,
     /// It only counts once the PC has restarted.
     pub restart: bool,
-    /// There was nothing for it to change, so nobody has to try whether it helped.
+    /// There was nothing for it to change, so it can't have helped.
     pub idle: bool,
 }
 
@@ -65,7 +51,6 @@ const fn script(name: &'static str) -> Step {
 const DEVICE: Step = step("Restart the device", Act::Device);
 const ADAPTER: Step = step("Restart the adapter", Act::Device);
 pub const DRIVER: Step = step("Find a driver online", Act::Driver);
-const GRAPHICS: Step = step("Restart the graphics", Act::Graphics);
 const NETWORK: Step = Step { ask: "Fixed network addresses are deleted. The PC has to restart afterwards.", ..script("Reset the network") };
 const FIREWALL: Step = Step { ask: "Every rule that was added to it is deleted.", ..script("Reset the firewall") };
 const UPDATE: Step = Step { ask: "What it has downloaded and the list of past updates are deleted.", ..script("Reset Windows Update") };
@@ -76,18 +61,10 @@ pub const OPTIONS: Step = Step { ask: "The PC restarts right away and shows them
 pub fn steps(part: Part) -> &'static [Step] {
     match part {
         Drivers => const { &[DRIVER] },
-        Sound => const { &[step("Turn on the sound", Act::Hear(false)), step("Pick the right output", Act::Pick), script("Restart the sound"), DEVICE, DRIVER] },
-        Microphone => const { &[step("Allow the microphone", Act::Allow("microphone")), step("Turn on the microphone", Act::Hear(true)), DEVICE, DRIVER] },
-        Camera => const { &[step("Allow the camera", Act::Allow("webcam")), DEVICE, DRIVER] },
         Wifi => const { &[script("Turn on Wi-Fi"), ADAPTER, DRIVER] },
         Cable => const { &[ADAPTER, DRIVER] },
         Internet => const { &[script("Turn on Wi-Fi"), script("Get a new address"), script("Clear the DNS cache"), script("Turn off the proxy"), ADAPTER, DRIVER, NETWORK, FIREWALL] },
         Bluetooth => const { &[script("Turn on Bluetooth"), script("Restart the Bluetooth service"), DEVICE, DRIVER] },
-        Keyboard => const { &[step("Turn off sticky and filter keys", Act::Keys), DEVICE, DRIVER] },
-        Touchpad => const { &[script("Turn on the touchpad"), DEVICE, DRIVER] },
-        Mouse | Jack | Card => const { &[DEVICE, DRIVER] },
-        Usb => const { &[script("Turn off power saving for USB"), step("Restart the USB controller", Act::Device), DRIVER] },
-        Screen | Hdmi => const { &[GRAPHICS, DRIVER] },
         Battery => const { &[step("Restart the battery device", Act::Device)] },
         Update => const { &[script("Restart the services of Windows Update"), UPDATE, script("Repair Windows files")] },
         Windows => const { &[script("Restart the taskbar"), script("Repair Windows files"), script("Quick virus scan")] },
@@ -98,33 +75,18 @@ pub fn steps(part: Part) -> &'static [Step] {
     }
 }
 
-/// How to find out whether a step has helped.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum After {
-    /// The part's own test says so.
-    Test,
-    /// Only a person can tell.
-    Ask,
-    /// It only tells something, or it shows later.
-    Nothing,
+/// Whether the part's own test can say if a step has helped. Elsewhere a step only tells something, or
+/// it shows later, so all of them are done in turn.
+pub fn tells(part: Part) -> bool {
+    // A restarted taskbar or repaired files don't undo a blue screen.
+    !matches!(part, Speed | Shutdown | Disk | Memory | Windows)
 }
 
-pub fn after(part: Part) -> After {
-    match part {
-        Speed | Shutdown | Disk | Memory => After::Nothing,
-        // A restarted taskbar or repaired files don't undo a blue screen.
-        Windows => After::Ask,
-        _ if part.alone() => After::Test,
-        _ => After::Ask,
-    }
-}
-
-/// What to say when none of it has helped.
+/// What to do when none of it has helped.
 pub fn hopeless(part: Part) -> &'static str {
     match part {
-        Drivers => "Look for this PC's model on the site of its maker",
         Internet => "Nothing here helped, so it's probably the router or its line",
-        Windows | Update => "Nothing here helped, so Windows probably has to be installed again",
+        Update => "Nothing here helped, so Windows probably has to be installed again",
         _ => "Nothing here helped, so the part itself is probably faulty",
     }
 }
@@ -142,14 +104,8 @@ impl Step {
 
     fn really(&self, part: Part, here: &Here, work: &Path, stop: &AtomicBool, tell: &mut dyn FnMut(&str, Option<f32>)) -> Result<Did, Trouble> {
         let failed = |e: io::Error| Trouble::io(format!("{} didn't work", self.name), &e);
-        let said = |said: String| Did { idle: said.contains(" already"), said, restart: false };
         match self.act {
             Act::Script(name) => ran(self.name, &Script::named(name).script.replace("RADIO", &radio(name)), Script::named(name).cmd(), work, stop, tell),
-            Act::Allow(what) => ran(self.name, &Script::named("Allow it").script.replace("WHAT", what), false, work, stop, tell),
-            Act::Hear(input) => sound::unmute(input).map(said).map_err(failed),
-            Act::Pick => sound::pick().map(said).map_err(failed),
-            Act::Keys => keys().map(said).map_err(failed),
-            Act::Graphics => graphics().map(said).map_err(failed),
             Act::Device => devices(self.name, part, here),
             Act::Disk => {
                 let system = std::env::var("SystemDrive").ok().and_then(|d| plug::number(Path::new(&(d + "\\"))));
@@ -211,43 +167,8 @@ foreach ($one in $all) {{
     )
 }
 
-/// Sticky keys, filter keys and toggle keys make a keyboard seem broken.
-fn keys() -> io::Result<String> {
-    const ON: u32 = 1;
-    // What asks for it, what sets it, and how many numbers it has.
-    const ALL: [(&str, u32, u32, usize); 3] = [("Filter keys", 0x32, 0x33, 6), ("Toggle keys", 0x34, 0x35, 2), ("Sticky keys", 0x3a, 0x3b, 2)];
-    let mut were = Vec::new();
-    for (name, get, set, numbers) in ALL {
-        let size = (numbers * 4) as u32;
-        let mut now = [0u32; 6];
-        now[0] = size;
-        unsafe {
-            if SystemParametersInfoW(get, size, now.as_mut_ptr().cast(), 0) == 0 || now[1] & ON == 0 {
-                continue;
-            }
-            now[1] &= !ON;
-            if SystemParametersInfoW(set, size, now.as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        were.push(name);
-    }
-    Ok(if were.is_empty() { "They were off already".into() } else { format!("{} were on. They're off now", were.join(" and ")) })
-}
-
-/// The keys Windows itself has for that: Windows, Ctrl, Shift and B.
-fn graphics() -> io::Result<String> {
-    const KEYS: [u16; 4] = [0x5b, 0x11, 0x10, 0x42];
-    let key = |key: u16, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } } };
-    let all: Vec<INPUT> = KEYS.iter().map(|k| key(*k, false)).chain(KEYS.iter().rev().map(|k| key(*k, true))).collect();
-    if unsafe { SendInput(all.len() as u32, all.as_ptr(), size_of::<INPUT>() as i32) } as usize != all.len() {
-        return Err(io::Error::last_os_error());
-    }
-    thread::sleep(Duration::from_secs(4));
-    Ok("The screen went dark for a moment".into())
-}
-
-/// What PM Installer and Windows themselves run from. None if that can't be told.
+/// What PM Installer and Windows themselves run from. None if that can't be told, which only counts for
+/// parts a drive can hang on. None of those here can.
 fn needed() -> Option<Vec<String>> {
     let exe = std::env::current_exe().ok()?;
     let mut all = plug::under(&exe)?;
@@ -256,12 +177,8 @@ fn needed() -> Option<Vec<String>> {
 }
 
 /// Which of them can be restarted without pulling the drive from under this app.
-fn safe<'a>(part: Part, all: &'a [Device], needed: Option<&[String]>) -> Vec<&'a Device> {
-    all.iter().filter(|d| match needed {
-        Some(needed) => !needed.iter().any(|id| id.eq_ignore_ascii_case(&d.id)),
-        // Then nothing that a drive can hang on.
-        None => !matches!(part, Usb | Card),
-    }).collect()
+fn safe<'a>(all: &'a [Device], needed: &[String]) -> Vec<&'a Device> {
+    all.iter().filter(|d| !needed.iter().any(|id| id.eq_ignore_ascii_case(&d.id))).collect()
 }
 
 /// Turns the devices of a part off and on again.
@@ -270,7 +187,7 @@ fn devices(name: &str, part: Part, here: &Here) -> Result<Did, Trouble> {
     if all.is_empty() {
         return Err(Trouble::new("There's no device to restart", "This PC has none for it, or none with a driver.", ""));
     }
-    let some = safe(part, &all, needed().as_deref());
+    let some = safe(&all, &needed().unwrap_or_default());
     if some.is_empty() {
         return Err(Trouble::new("It can't be restarted from here", "PM Installer's own drive is on it.", "Restart the PC instead."));
     }
@@ -355,9 +272,7 @@ mod tests {
         let device = |id: &str| Device { id: id.into(), class: "USB".into(), ..Device::default() };
         let all = [device("PCI\\VEN_8086&DEV_A12F\\3"), device("PCI\\VEN_1B21&DEV_1142\\4")];
         let needed = ["USBSTOR\\DISK\\1".to_owned(), "PCI\\VEN_8086&DEV_A12F\\3".to_owned()];
-        assert_eq!(safe(Usb, &all, Some(&needed)), [&all[1]]);
-        assert!(safe(Usb, &all, None).is_empty(), "if it can't tell, it leaves all of them alone");
-        assert_eq!(safe(Camera, &all, None).len(), 2);
+        assert_eq!(safe(&all, &needed), [&all[1]]);
     }
 
     /// Only looks. Windows' own disk is always among what's needed.

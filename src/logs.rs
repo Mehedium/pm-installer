@@ -14,6 +14,9 @@ pub const CRASH: &str = "Crash";
 /// What's behind the PC's name in the name of a report about its parts. No PC has a space in its own.
 pub const CHECKUP: &str = "troubleshooting";
 
+/// The same for what a sync did.
+pub const SYNC: &str = "sync";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub file: PathBuf,
@@ -39,9 +42,9 @@ impl Entry {
         self.pc == CRASH
     }
 
-    /// It's about apps or commands, and not a crash or a report about the PC.
+    /// It's about apps or commands, and not a crash, a report about the PC or a sync.
     pub fn run(&self) -> bool {
-        !self.crash() && !self.pc.ends_with(&format!(" {CHECKUP}"))
+        !self.crash() && ![CHECKUP, SYNC].iter().any(|what| self.pc.ends_with(&format!(" {what}")))
     }
 }
 

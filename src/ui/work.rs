@@ -5,9 +5,9 @@
 
 use super::{
     App, Check, MARGIN, View,
-    kit::{self, TEXT, body, line},
+    kit::{self, TEXT, line, semi},
     links::{Row, share_of, words},
-    pages::{PAD, plural},
+    pages::plural,
 };
 use crate::{
     bookmarks::Bookmark,
@@ -17,11 +17,11 @@ use crate::{
     steps::How,
     tasks,
 };
-use egui::{Align2, Id, Rect, Ui, pos2};
+use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 use std::time::Duration;
 
 /// The line and the space above it.
-const TALL: f32 = 32.0;
+const TALL: f32 = 44.0;
 
 pub(super) struct Work {
     pub said: String,
@@ -31,7 +31,7 @@ pub(super) struct Work {
     page: View,
     /// What to say to someone who wants to start something else. None once it's over and only has
     /// to be looked at.
-    wait: Option<String>,
+    pub wait: Option<String>,
 }
 
 /// The edit page of an app, and the two that belong to it.
@@ -159,7 +159,7 @@ impl App {
         Some(Work { said: format!("{said}{}", percent(*share)), share: *share, page, wait: Some("Wait until the drivers are installed".into()) })
     }
 
-    /// A test that runs by itself, or a step of a fix.
+    /// A test, or a step of a fix.
     fn part_work(&self) -> Option<Work> {
         let job = self.checkup.job.as_ref()?;
         let said = if job.said == "Testing" { format!("Testing: {}", job.part.name()) } else { format!("{}: {}", job.part.name(), job.said) };
@@ -265,29 +265,34 @@ impl App {
         let here = |page: View| self.view == page || self.view == View::Parts && page == View::Part || self.editing() && matches!(page, View::EditApp | View::Download);
         // Nobody leaves the page of a sync, since that changes what the others show.
         let work = self.works().into_iter().find(|w| !here(w.page)).filter(|_| !self.syncing());
-        let tall = ui.ctx().animate_value_with_time(Id::unique("strip"), if work.is_some() { TALL } else { 0.0 }, 0.15);
+        let notice = if work.is_none() { self.sync_notice() } else { None };
+        let tall = ui.ctx().animate_value_with_time(Id::unique("strip"), if work.is_some() || notice.is_some() { TALL } else { 0.0 }, 0.15);
+        let rect = Rect::from_min_max(pos2(MARGIN, full.bottom() - 16.0 - TALL), pos2(full.right() - MARGIN, full.bottom() - 16.0));
+        if let Some(said) = notice {
+            let clicked = ui.scope(|ui| {
+                ui.set_opacity(tall / TALL);
+                let (r, h) = kit::touch(ui, Id::unique("work"), rect, &said, true);
+                kit::notice(ui, rect, &said, "Sync", h);
+                r.clicked()
+            });
+            if clicked.inner {
+                self.open_sync();
+            }
+            return tall;
+        }
         let Some(work) = work else { return tall };
-        let rect = Rect::from_min_max(pos2(MARGIN, full.bottom() - 48.0), pos2(full.right() - MARGIN, full.bottom() - 16.0));
         let clicked = ui.scope(|ui| {
             ui.set_opacity(tall / TALL);
             let id = Id::unique("work");
             let (r, h) = kit::touch(ui, id, rect, &work.said, true);
-            kit::tile(ui, rect, h);
-            let (left, mid) = (rect.left() + PAD, rect.center().y);
-            let (open, edge) = kit::link(ui, pos2(rect.right() - PAD + 8.0, mid), id.with("open"), "Open", 1.0);
-            let mut right = edge - 12.0;
-            // A narrow window only has room for the words.
-            if work.wait.is_some() && rect.width() > 520.0 {
-                let wide = (rect.width() * 0.34).min(300.0);
-                right -= wide;
-                match work.share {
-                    Some(share) => kit::dots(ui, pos2(right, mid), wide, share),
-                    None => kit::wave(ui, pos2(right, mid), wide, 0),
-                }
-                right -= 16.0;
+            if work.wait.is_some() {
+                kit::bar(ui, rect, work.share, &work.said, h, 70.0);
+            } else {
+                kit::tile(ui, rect, h);
+                line(ui, rect.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, &work.said, semi(15.0), TEXT, rect.width() - 110.0);
             }
-            line(ui, pos2(left, mid), Align2::LEFT_CENTER, &work.said, body(13.0), TEXT, right - left);
-            r.clicked() || open.clicked()
+            line(ui, rect.right_center() - vec2(20.0, 0.0), Align2::RIGHT_CENTER, "Open", semi(14.0), TEXT, 60.0);
+            r.clicked()
         });
         if work.wait.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));

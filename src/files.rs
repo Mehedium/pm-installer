@@ -9,6 +9,7 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
 /// One stored file, relative to its app's folder.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,6 +115,55 @@ pub fn copy(from: &Path, to: &Path, step: &mut dyn FnMut(u64) -> bool) -> io::Re
     Ok(done)
 }
 
+/// The hash of a file as it really is on the drive. Right after writing one, Windows would only give
+/// back what it still has in memory.
+pub fn reread(path: &Path, step: &mut dyn FnMut(u64) -> bool) -> io::Result<String> {
+    const WRONG_PARAMETER: i32 = 87;
+    let open = OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path);
+    match open.and_then(|file| hash(Direct::new(file), None, step)) {
+        // Some drives don't know that. Then it's still better than nothing.
+        Err(e) if e.raw_os_error() == Some(WRONG_PARAMETER) => hash(File::open(path)?, None, step),
+        other => other,
+    }
+    .map(|(sha256, _)| sha256)
+}
+
+/// Reads past the memory of Windows. That only works in whole pieces, into memory that starts at a
+/// whole piece too.
+struct Direct {
+    file: File,
+    space: Vec<u8>,
+    start: usize,
+    /// What's been read and not handed out yet.
+    left: std::ops::Range<usize>,
+    over: bool,
+}
+
+impl Direct {
+    const PIECE: usize = 1 << 20;
+
+    fn new(file: File) -> Direct {
+        let space = vec![0; Direct::PIECE + 4096];
+        let start = space.as_ptr().align_offset(4096);
+        Direct { file, space, start, left: 0..0, over: false }
+    }
+}
+
+impl Read for Direct {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if self.left.is_empty() && !self.over {
+            let n = self.file.read(&mut self.space[self.start..self.start + Direct::PIECE])?;
+            // Only the end of a file is shorter, and nothing can be read from the middle of a piece.
+            self.over = n < Direct::PIECE;
+            self.left = self.start..self.start + n;
+        }
+        let n = self.left.len().min(into.len());
+        into[..n].copy_from_slice(&self.space[self.left.start..self.left.start + n]);
+        self.left.start += n;
+        Ok(n)
+    }
+}
+
 /// Every file under `dir`, relative to it.
 pub fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -161,6 +211,23 @@ mod tests {
         assert_eq!(hash_text("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let (h, n) = hash(&b"abc"[..], None, &mut |_| true).unwrap();
         assert_eq!((h, n), (hash_text("abc"), 3));
+    }
+
+    #[test]
+    fn reads_back_what_is_on_the_drive() {
+        let file = std::env::temp_dir().join(format!("pm installer reread-{}", std::process::id()));
+        for size in [0, 5, 4096, 1 << 20, (1 << 20) + 1, 3_000_000] {
+            let data: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+            fs::write(&file, &data).unwrap();
+            let mut read = 0;
+            let count = &mut |n| {
+                read += n;
+                true
+            };
+            assert_eq!(reread(&file, count).unwrap(), hash(&data[..], None, &mut |_| true).unwrap().0, "{size}");
+            assert_eq!(read, size as u64);
+        }
+        fs::remove_file(&file).unwrap();
     }
 
     #[test]

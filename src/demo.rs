@@ -409,7 +409,7 @@ fn flash_drive(ours: &Folders) -> io::Result<()> {
     }
     installer(&theirs.root.join("PMInstaller.exe"), 0)?;
     // Everything is the same, and this writes it down.
-    let _ = sync::look(ours, &book, &theirs.root, None);
+    let _ = sync::look(ours, &book, &sync::Found::at(&ours.root, theirs.root.clone()), None, true);
 
     let mut there = book.clone();
     let edit = |book: &mut Book, id: &str, change: &dyn Fn(&mut App)| book.apps.iter_mut().filter(|a| a.id == id).for_each(change);
@@ -479,7 +479,7 @@ pub fn troubled() -> Pretend {
         wifi: true,
         slow: 700,
         online: [["PCI\\VEN_8086&DEV_15FC", "Intel(R) Ethernet Connection I219-LM", ""], ["PCI\\VEN_8086&DEV_9A49", "Intel(R) Iris(R) Xe Graphics", ""], ["USB\\VID_0A5C", "Dell ControlVault", ""], ["PCI\\VEN_8086&DEV_A0EF", "Intel Integrated Sensor", "0x80240016"]].map(|o| o.map(str::to_owned)).to_vec(),
-        ills: vec![ill("Internet", "Websites aren't found. A proxy is on", "Turn off the proxy"), ill("Bluetooth", "Turned off", "Turn on Bluetooth"), ill("Windows Update", "The last 3 updates failed", "Reset Windows Update")],
+        ills: vec![ill("Internet", "Websites don't open|A proxy is on, and that's probably why|Fix turns it off", "Turn off the proxy"), ill("Bluetooth", "Turned off||Fix turns it on", "Turn on Bluetooth"), ill("Windows Update", "3 updates failed|Windows misses security updates like this|Fix resets Windows Update, which usually helps", "Reset Windows Update")],
         power: Some(Cell { plugged: true, charging: true, new: 41_000, full: 33_400, holds: 14_100, rate: 6_400, cycles: 412, millivolts: 11_600, maker: "SMP".into(), chemistry: "LIon".into(), made: "2021-08-14".into(), ..Cell::default() }),
         devices: laptop(),
         gone: Vec::new(),
@@ -672,13 +672,13 @@ mod tests {
         Pretend { slow: 0, ..troubled() }.write(&pc).unwrap();
         let (here, go) = (Here(Some(pc.clone())), AtomicBool::new(false));
         let test = |part: Part| check::run(part, &here, &pc, &go, &mut |_, _| {}).verdict;
-        let wrong = |parts: &[Part]| parts.iter().copied().filter(|p| test(*p) == Verdict::Problem).collect::<Vec<_>>();
+        let wrong = |parts: &[Part]| parts.iter().copied().filter(|p| test(*p).wrong()).collect::<Vec<_>>();
         let all = [Part::Drivers, Part::Cable, Part::Wifi, Part::Bluetooth, Part::Internet, Part::Windows, Part::Update, Part::Shutdown, Part::Battery];
         assert_eq!(wrong(&all), [Part::Drivers, Part::Bluetooth, Part::Internet, Part::Update, Part::Battery]);
         assert_eq!(check::absent(Part::Cable, &here).map(|o| o.said), Some(check::NO_DRIVER.into()));
-        assert!([Part::Touchpad, Part::Camera, Part::Sound, Part::Card].iter().all(|p| check::absent(*p, &here).is_none()));
+        assert!([Part::Wifi, Part::Bluetooth, Part::Battery].iter().all(|p| check::absent(*p, &here).is_none()));
         for part in [Part::Bluetooth, Part::Internet, Part::Update] {
-            let cured = fix::steps(part).iter().take_while(|s| s.name != "Find a driver online").any(|step| step.run(part, &here, &pc, &go, &mut |_, _| {}).is_ok() && test(part) == Verdict::Works);
+            let cured = fix::steps(part).iter().take_while(|s| s.name != "Find a driver online").any(|step| step.run(part, &here, &pc, &go, &mut |_, _| {}).is_ok() && test(part) == Verdict::Good);
             assert!(cured, "{part:?}");
         }
         let came = drivers::online(&here, |d| d.fault().is_some_and(crate::devices::Fault::needs_driver), &pc, &go, &mut |_, _| {}).unwrap();

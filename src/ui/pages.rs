@@ -302,18 +302,18 @@ impl App {
         let zipped = edit.app.zipped();
         let program = edit.app.inside.to_lowercase().ends_with(".exe");
         // What there is to set, in two columns. The switch for the blocks of a license number is
-        // beside it, and the number stays where it is when that comes and goes.
-        let before = program as usize + 1 + edit.zip(&self.folders).is_none() as usize + (edit.app.silent && !edit.app.portable) as usize;
+        // beside it. The number stays where it is, whatever comes and goes when it's turned on.
+        let before = [program, !edit.app.portable, edit.zip(&self.folders).is_none()].into_iter().filter(|there| *there).count();
         let mut asked = Vec::new();
         for (ask, wanted) in [
             (Set::Type, program),
             (Set::Installs, !edit.app.portable),
             (Set::From, edit.zip(&self.folders).is_none()),
-            (Set::Switches, edit.app.silent && !edit.app.portable),
             (Set::Pin, before % 2 == 1),
             (Set::License, true),
             (Set::Blocks, edit.licensed),
             (Set::Pin, before % 2 == 0),
+            (Set::Switches, edit.app.silent && !edit.app.portable),
             (Set::Presets, true),
         ] {
             if wanted {
@@ -431,7 +431,7 @@ impl App {
                         Set::Installs => {
                             kit::label(ui, pos2(at.0, y), "Installs");
                             if let Some(i) = kit::choice(ui, below(at, y), "how", &["Silently", "In its own window"], !app.silent as usize) {
-                                app.silent = i == 0;
+                                (app.silent, edit.windowed) = (i == 0, false);
                             }
                         }
                         Set::From => {
@@ -467,6 +467,12 @@ impl App {
                             }
                             if kit::switch(ui, field.right_center(), LICENSE, edit.licensed).clicked() {
                                 edit.licensed ^= true;
+                                // Someone has to type the number in there.
+                                if edit.licensed && app.silent && !app.portable {
+                                    (app.silent, edit.windowed) = (false, true);
+                                } else if !edit.licensed && std::mem::take(&mut edit.windowed) {
+                                    app.silent = true;
+                                }
                             }
                         }
                         Set::Blocks => {
@@ -535,6 +541,19 @@ impl App {
         } else if delete && !self.wait() {
             self.dialog = Some(Dialog::DeleteApp(id));
         }
+    }
+
+    /// Sets an app to install in its own window from now on, and does that right away. The others
+    /// that didn't work are still ticked.
+    fn install_in_window(&mut self, id: &str) {
+        if self.wait_to_install() {
+            return;
+        }
+        let Some(app) = self.book.apps.iter_mut().find(|a| a.id == id) else { return };
+        app.silent = false;
+        let job = Job::App(app.clone());
+        self.save();
+        self.install(vec![job]);
     }
 
     pub(super) fn save_app(&mut self, test: bool) {
@@ -1198,7 +1217,7 @@ impl App {
         }
 
         let opened = self.opened;
-        let (mut cancel, mut retry) = (None, None);
+        let (mut cancel, mut retry, mut windowed) = (None, None, None);
         let (mut copied, mut license) = (false, None);
         // In the end, whatever needs attention comes first.
         let mut order: Vec<usize> = (0..items.len()).chain((items.len()..).zip(&steps).filter(|(_, s)| s.shown()).map(|(i, _)| i)).collect();
@@ -1224,6 +1243,8 @@ impl App {
         scroll(ui, area, "run", TOP, area.foot - 12.0, |ui| {
             for (place, i) in order.into_iter().enumerate() {
                 let mut entry = items.get(i).map_or_else(|| Entry::step(&steps[i - items.len()], over && !again), |item| Entry::item(item, slowness));
+                // Until then the others have the PC.
+                entry.again = entry.again.filter(|_| over).map(|(text, ok)| (text, ok && free));
                 if let Some(Job::App(app)) = items.get(i).map(|item| &item.job).filter(|_| !entry.license.is_empty()) {
                     entry.blocks = in_blocks(app).then(|| self.taken.get(&app.license).cloned().unwrap_or_default());
                 }
@@ -1231,6 +1252,7 @@ impl App {
                     let drop = kit::arrive(ui, opened, place);
                     match run_row(ui, area, i, entry, drop, most, &self.icons, &mut self.opened_row) {
                         Some(Wish::Cancel) => cancel = Some(i),
+                        Some(Wish::Again) if i < items.len() => windowed = Some(i),
                         Some(Wish::Again) => retry = Some(i - items.len()),
                         Some(Wish::Copied) => copied = true,
                         Some(Wish::License(block)) => license = Some((i, block)),
@@ -1257,6 +1279,9 @@ impl App {
                 self.queue = None;
             }
             return self.back(View::Apps);
+        }
+        if let Some(Job::App(app)) = windowed.map(|i| &items[i].job) {
+            return self.install_in_window(&app.id);
         }
         if retry.is_some() && self.wait() {
             return;
@@ -1452,6 +1477,13 @@ impl Part {
         kit::switch(ui, pos2(self.axis + 20.0, at.y), name, on).clicked()
     }
 
+    /// One of a few short names on the next line. Returns the one that was picked.
+    pub(super) fn pick(&mut self, ui: &Ui, name: &str, options: &[&str], now: usize) -> Option<usize> {
+        let at = self.below;
+        self.below.y += LINE;
+        kit::choice(ui, Rect::from_min_size(at - vec2(0.0, 16.0), vec2(72.0 * options.len() as f32, 32.0)), name, options, now)
+    }
+
     /// The same with a path, and a link that copies it.
     fn copy(&mut self, ui: &Ui, path: &str) -> bool {
         const COPY: &str = "Copy";
@@ -1508,9 +1540,9 @@ struct Entry<'a> {
     mark: Mark,
     /// It's at work, and how far if that's known.
     busy: Option<Option<f32>>,
-    /// Whether these buttons work right now, if they're there.
+    /// Whether these buttons work right now, if they're there. The second one has a name.
     cancel: Option<bool>,
-    again: Option<bool>,
+    again: Option<(&'static str, bool)>,
     picture: Picture<'a>,
     key: String,
 }
@@ -1595,7 +1627,7 @@ impl<'a> Entry<'a> {
                 _ => None,
             },
             cancel: (!item.state.over()).then(|| item.can_cancel()),
-            again: None,
+            again: (item.state.over() && item.facts.try_window).then_some(("Own window", true)),
             picture: match &item.job {
                 Job::App(a) => Picture::App(a),
                 Job::Command(_) => Picture::Command,
@@ -1629,7 +1661,7 @@ impl<'a> Entry<'a> {
             },
             busy: (step.how == How::Working).then_some(None),
             cancel: None,
-            again: (step.over() && step.again).then_some(free),
+            again: (step.over() && step.again).then_some(("Try again", free)),
             picture: Picture::Step(match step.which {
                 Which::Defender => Glyph::Shield,
                 Which::Bookmarks => Glyph::Bookmark,
@@ -1718,9 +1750,9 @@ fn run_row(ui: &mut Ui, area: Area, index: usize, entry: Entry, drop: f32, most:
     } else if more_to_say && ui.push_id(key, |ui| small(ui, pos2(r, mid), if open { "Hide" } else if trouble.is_some() { "Details" } else { "Output" }, Look::Glass, true)).inner.clicked() {
         *opened = if open { None } else { Some(index) };
     }
-    if let Some(free) = entry.again {
+    if let Some((text, free)) = entry.again {
         let at = if below { pos2(r, mid + SMALL.y + 8.0) } else { pos2(button_left + SMALL.x, mid) };
-        if ui.push_id((key, "again"), |ui| small(ui, at, "Try again", Look::Glass, free)).inner.clicked() {
+        if ui.push_id((key, "again"), |ui| small(ui, at, text, Look::Glass, free)).inner.clicked() {
             wish = Some(Wish::Again);
         }
     }

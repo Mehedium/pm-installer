@@ -1,26 +1,24 @@
 //! Troubleshooting: the parts of a PC, each with its test and its fix, and the report about them.
 //!
-//! One test or step goes on at a time. What needs a person has its own page, in `hands`, and can go
-//! on beside a test that runs by itself.
+//! One test or step goes on at a time. None of them needs anyone to stay on the page.
 
 use super::{
     App, Area, Dialog, Msg, View,
-    hands::Hands,
-    kit::{self, DANGER, DIM, Look, TEXT, body, line},
+    kit::{self, CAUTION, DANGER, DIM, Look, TEXT, body, line, semi},
     links::{progress_row, two_lines},
     pages::{HEAD, PAD, TOP, grid, heading, row, scroll},
 };
 use crate::{
     check::{
         self, Outcome, Part, Verdict,
-        fix::{self, After, Did},
+        fix::{self, Did},
     },
     drivers::Here,
     shop::Places,
     trouble::Trouble,
     when, win,
 };
-use egui::{Align2, Id, Key, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Key, Rect, Ui, pos2, vec2};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
@@ -30,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A test or a step that's going on by itself.
+/// A test or a step that's going on.
 pub(super) struct Job {
     pub part: Part,
     /// Which step of its fix it is. None for a test.
@@ -47,18 +45,16 @@ pub(super) struct Chain {
     pub at: Option<usize>,
     /// It goes on to the next one. Otherwise someone only wanted this one.
     pub all: bool,
-    /// It waits for someone to say whether it works now.
-    pub asking: bool,
+    /// How the part was before anything was done.
+    pub was: Verdict,
 }
 
 pub(super) struct Checkup {
     pub here: Here,
     pub results: BTreeMap<Part, Outcome>,
     pub job: Option<Job>,
-    /// Those that are tested by themselves once it's their turn.
+    /// Those that are tested once it's their turn.
     pub queue: VecDeque<Part>,
-    /// Those someone goes through one after another, with the open one first.
-    pub walk: VecDeque<Part>,
     pub open: Part,
     /// Shows its fix, and not its test.
     pub mending: bool,
@@ -69,12 +65,11 @@ pub(super) struct Checkup {
     pub shown: Option<usize>,
     /// What the report is called on the drive, once there's one.
     report: String,
-    pub hands: Hands,
 }
 
 impl Default for Checkup {
     fn default() -> Checkup {
-        Checkup { here: Here(Places::here().pretend), results: BTreeMap::new(), job: None, queue: VecDeque::new(), walk: VecDeque::new(), open: Part::Drivers, mending: false, went: HashMap::new(), chain: None, shown: None, report: String::new(), hands: Hands::default() }
+        Checkup { here: Here(Places::here().pretend), results: BTreeMap::new(), job: None, queue: VecDeque::new(), open: Part::Drivers, mending: false, went: HashMap::new(), chain: None, shown: None, report: String::new() }
     }
 }
 
@@ -92,7 +87,7 @@ fn percent(share: Option<f32>) -> String {
 impl App {
     // ───────────────────────────────────────────────────────── testing
 
-    /// Tests a part that needs nobody, or puts it in the line.
+    /// Tests a part, or puts it in the line.
     pub(super) fn test_part(&mut self, part: Part) {
         if self.checkup.job.is_some() {
             if self.checkup.at(part).is_none() && !self.checkup.queue.contains(&part) {
@@ -133,20 +128,27 @@ impl App {
         if part == Part::Drivers {
             self.look_at_drivers();
         }
-        let fixing = self.checkup.chain.as_ref().is_some_and(|c| c.part == part);
+        let before = self.checkup.results.get(&part).map(|o| o.verdict);
+        let now = outcome.verdict;
         self.note(part, outcome);
-        if fixing {
-            let works = self.checkup.results[&part].verdict == Verdict::Works;
+        if let Some(chain) = self.checkup.chain.as_mut().filter(|c| c.part == part) {
+            if chain.at.is_none() {
+                chain.was = now;
+            }
+            // Weak Wi-Fi is better than none at all.
+            let works = now == Verdict::Good || now == Verdict::Caution && chain.was == Verdict::Bad;
             return self.helped(works);
+        }
+        // Someone who only wanted this one sees at once what became of it.
+        if before != Some(now) && self.view == View::Part && self.checkup.open == part {
+            self.opened = super::ctx_time(&self.ctx);
         }
         self.next_test();
     }
 
-    /// Goes on with the line. The load test needs the PC for itself, so it waits for the others.
     fn next_test(&mut self) {
-        let alone = self.checkup.walk.is_empty();
         if self.checkup.job.is_none()
-            && let Some(part) = self.checkup.queue.pop_front_if(|p| *p != Part::Speed || alone)
+            && let Some(part) = self.checkup.queue.pop_front()
         {
             self.start_test(part);
         }
@@ -175,47 +177,22 @@ impl App {
         self.say("Copied");
     }
 
-    /// Everything: what runs by itself in the background, and the rest one after another.
+    /// All of them, one after another.
     fn test_all(&mut self) {
         if self.checkup.job.is_none() && self.wait() {
             return;
         }
-        self.checkup.queue = check::ALONE.into();
-        self.checkup.walk = check::TOGETHER.into();
+        let now = self.checkup.job.as_ref().map(|j| j.part);
+        self.checkup.queue = check::ORDER.into_iter().filter(|p| Some(*p) != now).collect();
         self.next_test();
-        self.open_part(check::TOGETHER[0], false);
-    }
-
-    pub(super) fn next_in_walk(&mut self) {
-        self.checkup.walk.pop_front();
-        match self.checkup.walk.front() {
-            Some(next) => self.open_part(*next, false),
-            None => {
-                self.go(View::Parts);
-                self.next_test();
-            }
-        }
     }
 
     pub(super) fn open_part(&mut self, part: Part, mending: bool) {
-        self.checkup.hands.stop();
         (self.checkup.open, self.checkup.mending, self.checkup.shown) = (part, mending, None);
         self.go(View::Part);
         if part == Part::Drivers {
             self.look_at_drivers();
-        } else if !mending && !part.alone() {
-            self.begin_hands(part);
         }
-    }
-
-    /// Leaves the page of a part. The camera and the like don't go on without it.
-    pub(super) fn close_part(&mut self) {
-        self.checkup.hands.stop();
-        self.checkup.walk.clear();
-        if self.checkup.chain.as_ref().is_some_and(|c| c.asking) {
-            self.checkup.chain = None;
-        }
-        self.next_test();
     }
 
     // ───────────────────────────────────────────────────────── fixing
@@ -233,9 +210,10 @@ impl App {
         let known = self.checkup.results.get(&part);
         // Without a driver nothing else can help.
         let first = if known.is_some_and(|o| o.said == check::NO_DRIVER) { fix::steps(part).iter().position(|s| *s == fix::DRIVER).unwrap_or(0) } else { 0 };
-        let known = known.is_some_and(|o| o.verdict == Verdict::Problem || o.said == check::NO_DRIVER);
-        self.checkup.chain = Some(Chain { part, at: None, all: true, asking: false });
-        if fix::after(part) == After::Test && !known { self.start_test(part) } else { self.step(first) }
+        let was = known.map_or(Verdict::Untested, |o| o.verdict);
+        let known = known.is_some_and(|o| o.verdict.wrong() || o.said == check::NO_DRIVER);
+        self.checkup.chain = Some(Chain { part, at: None, all: true, was });
+        if fix::tells(part) && !known { self.start_test(part) } else { self.step(first) }
     }
 
     /// Only this one.
@@ -243,13 +221,14 @@ impl App {
         if self.wait() {
             return;
         }
-        self.checkup.chain = Some(Chain { part, at: None, all: false, asking: false });
+        let was = self.checkup.results.get(&part).map_or(Verdict::Untested, |o| o.verdict);
+        self.checkup.chain = Some(Chain { part, at: None, all: false, was });
         self.step(index);
     }
 
     fn step(&mut self, index: usize) {
         let Some(chain) = &mut self.checkup.chain else { return };
-        (chain.at, chain.asking) = (Some(index), false);
+        chain.at = Some(index);
         let part = chain.part;
         if fix::steps(part)[index].ask.is_empty() { self.start_step(part, index) } else { self.dialog = Some(Dialog::Step(part, index)) }
     }
@@ -280,7 +259,8 @@ impl App {
             return self.say("Cancelled");
         }
         let (useless, restart) = (result.as_ref().map_or(true, |d| d.idle), result.as_ref().is_ok_and(|d| d.restart));
-        if fix::after(part) == After::Nothing {
+        let last = index + 1 == fix::steps(part).len();
+        if !fix::tells(part) {
             self.checkup.shown = Some(index);
         }
         self.checkup.went.insert((part, index), result);
@@ -290,11 +270,14 @@ impl App {
             self.dialog = Some(Dialog::Restart);
             return;
         }
-        match fix::after(part) {
-            After::Nothing => self.checkup.chain = None,
-            _ if useless => self.helped(false),
-            After::Test => self.start_test(part),
-            After::Ask => _ = self.checkup.chain.as_mut().map(|c| c.asking = true),
+        if useless && fix::tells(part) {
+            self.helped(false);
+        } else if fix::tells(part) {
+            self.start_test(part);
+        } else if self.checkup.chain.as_ref().is_some_and(|c| c.all && !last) {
+            self.step(index + 1);
+        } else {
+            self.checkup.chain = None;
         }
     }
 
@@ -305,17 +288,17 @@ impl App {
         let next = chain.at.map_or(0, |at| at + 1);
         if works {
             let fixed = chain.at.map(|at| steps[at].name);
-            let known = self.checkup.results.get(&part).filter(|o| o.verdict == Verdict::Works).cloned();
-            self.note(part, Outcome { fixed, ..known.unwrap_or_else(|| Outcome::works("")) });
+            let known = self.checkup.results.get(&part).cloned().unwrap_or_default();
+            self.note(part, Outcome { fixed, ..known });
             self.say(if fixed.is_some() { "It works now" } else { "It works already" });
         } else if chain.all && next < steps.len() {
             self.checkup.chain = Some(chain);
             return self.step(next);
-        } else if chain.all && fix::after(part) != After::Nothing {
+        } else if chain.all
+            && let Some(found) = self.checkup.results.get(&part).filter(|o| o.verdict == Verdict::Bad).cloned()
+        {
             // What the test found is still true.
-            let found = self.checkup.results.get(&part).filter(|o| o.verdict == Verdict::Problem).cloned().unwrap_or_else(|| Outcome::problem(""));
-            let said = [found.said.trim_end_matches('.'), fix::hopeless(part)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ");
-            self.note(part, Outcome { said, ..found });
+            self.note(part, Outcome { todo: fix::hopeless(part).into(), ..found });
         }
         self.next_test();
     }
@@ -324,11 +307,6 @@ impl App {
 
     pub(super) fn parts_page(&mut self, ui: &mut Ui, area: Area) {
         self.tabs(ui, area);
-        if !self.checkup.walk.is_empty() {
-            // Someone left in the middle of it.
-            self.checkup.walk.clear();
-            self.next_test();
-        }
         let opened = self.opened;
         let (mut test, mut fix, mut open) = (None, None, None);
         scroll(ui, area, "parts", TOP, area.foot - 12.0, |ui| {
@@ -350,7 +328,7 @@ impl App {
                     right = edge - 4.0;
                     let (said, ink) = match self.checkup.results.get(&part) {
                         _ if self.checkup.queue.contains(&part) => ("Waits for its turn".to_owned(), DIM),
-                        Some(one) => (one.short(), if one.verdict == Verdict::Problem { DANGER } else { DIM }),
+                        Some(one) => (one.short(), ink(one.verdict).unwrap_or(DIM)),
                         None => (String::new(), DIM),
                     };
                     two_lines(ui, rect, rect.left() + 62.0, right, part.name(), &said, ink);
@@ -372,7 +350,7 @@ impl App {
         } else if clicked[1] {
             self.test_all();
         } else if let Some(part) = test {
-            if part.alone() { self.test_part(part) } else { self.open_part(part, false) }
+            self.test_part(part);
         } else if let Some(part) = fix {
             self.open_part(part, true);
         } else if let Some(part) = open {
@@ -386,80 +364,57 @@ impl App {
 
     pub(super) fn part_page(&mut self, ui: &mut Ui, area: Area) {
         let part = self.checkup.open;
-        let keys = self.wants_keys();
-        let back = heading(ui, area, part.name()) || (self.dialog.is_none() && !keys && ui.input(|i| i.key_pressed(Key::Escape))) || self.held_escape();
+        let back = heading(ui, area, part.name()) || (self.dialog.is_none() && ui.input(|i| i.key_pressed(Key::Escape)));
         if part == Part::Drivers {
             self.drivers_part(ui, area);
         } else {
             let rect = Rect::from_min_size(pos2(area.right - 184.0, HEAD - 18.0), vec2(184.0, 36.0));
             if kit::choice(ui, rect, "part view", &["Test", "Fix"], self.checkup.mending as usize).is_some() {
-                // The rest of a round stays as it was.
-                let walk = std::mem::take(&mut self.checkup.walk);
-                self.open_part(part, !self.checkup.mending);
-                self.checkup.walk = walk;
-                return;
+                return self.open_part(part, !self.checkup.mending);
             }
             if self.checkup.mending {
                 self.fix_side(ui, area, part);
-            } else if part.alone() {
-                self.test_side(ui, area, part);
             } else {
-                self.hands_side(ui, area, part);
+                self.test_side(ui, area, part);
             }
         }
         if back && self.view == View::Part {
-            self.close_part();
             self.back(View::Parts);
         }
     }
 
-    /// What the test of a part has found that runs by itself.
+    /// What the test of a part has found.
     fn test_side(&mut self, ui: &mut Ui, area: Area, part: Part) {
         let wide = area.right - area.left;
         let running = self.checkup.at(part).filter(|j| j.step.is_none()).map(|j| (format!("{}{}", j.said, percent(j.share)), j.share, j.stop.clone()));
         let waits = self.checkup.queue.contains(&part);
         let known = self.checkup.results.get(&part).filter(|_| running.is_none() && !waits).cloned();
         let hidden = known.as_ref().is_some_and(|o| o.hidden);
-        if self.checkup.hands.rattle.is_some() {
-            return self.rattle_side(ui, area);
-        }
         if let Some(one) = &known {
-            let tile = Rect::from_min_size(pos2(area.left, TOP), vec2(wide, 60.0));
+            let tile = Rect::from_min_size(pos2(area.left, TOP), vec2(wide, verdict_height(ui, one, wide)));
             verdict(ui, tile, one);
             if !one.more.is_empty() {
                 let mut text = one.more.join("\n");
-                kit::text_box(ui, Rect::from_min_max(pos2(area.left, tile.bottom() + 10.0), pos2(area.right, area.foot - 20.0)), &format!("found {part:?}"), &mut text, false);
+                let top = tile.bottom() + 10.0;
+                let bottom = (top + kit::text_box_height(ui, &text, wide)).min(area.foot - 20.0);
+                kit::text_box(ui, Rect::from_min_max(pos2(area.left, top), pos2(area.right, bottom)), &format!("found {part:?}"), &mut text, false);
             }
         } else if running.is_none() {
             line(ui, area.full.center(), Align2::CENTER_CENTER, if waits { "Waits for its turn" } else { "Not tested" }, body(15.0), DIM, wide);
         }
         if let Some((said, share, stop)) = running {
-            let middle = area.full.center();
-            match share {
-                Some(share) => kit::dots(ui, middle - vec2(99.0, 14.0), 198.0, share),
-                None => kit::wave(ui, middle - vec2(99.0, 14.0), 198.0, 0),
-            }
-            line(ui, middle + vec2(0.0, 14.0), Align2::CENTER_CENTER, &said, body(15.0), DIM, wide);
-            if kit::spread(ui, area.left, area.right, area.foot, &[("Cancel", Look::Glass, !stop.load(Ordering::Relaxed))])[0] {
+            if progress_row(ui, area, &said, share, stop.load(Ordering::Relaxed)) {
                 stop.store(true, Ordering::Relaxed);
             }
             return;
         }
-        let extra = match part {
-            Part::Wifi if hidden => Some("Open the setting"),
-            Part::Battery => Some("Check the plug"),
-            _ => None,
-        };
-        let mut row = extra.map(|e| (e, Look::Glass, !waits)).into_iter().collect::<Vec<_>>();
+        let mut row = if hidden { vec![("Open the setting", Look::Glass, !waits)] } else { Vec::new() };
         row.push(("Test", Look::Primary, !waits));
         let clicked = kit::spread(ui, area.left, area.right, area.foot, &row);
         if clicked[row.len() - 1] {
             self.test_part(part);
         } else if clicked[0] {
-            match part {
-                Part::Wifi => self.open_location(),
-                _ => self.begin_rattle(),
-            }
+            self.open_location();
         }
     }
 
@@ -477,10 +432,9 @@ impl App {
     fn fix_side(&mut self, ui: &mut Ui, area: Area, part: Part) {
         let (steps, opened, wide) = (fix::steps(part), self.opened, area.right - area.left);
         let busy = self.checkup.job.is_some();
-        let asking = self.checkup.chain.as_ref().is_some_and(|c| c.part == part && c.asking);
         let lone = steps.len() == 1;
         let (mut only, mut toggle, mut why) = (None, None, None);
-        scroll(ui, area, &format!("steps {part:?}"), TOP, area.foot - if asking { 44.0 } else { 12.0 }, |ui| {
+        scroll(ui, area, &format!("steps {part:?}"), TOP, area.foot - 12.0, |ui| {
             for (i, step) in steps.iter().enumerate() {
                 let went = self.checkup.went.get(&(part, i));
                 let working = self.checkup.at(part).is_some_and(|j| j.step == Some(i));
@@ -512,7 +466,7 @@ impl App {
                 let edge = if working {
                     kit::wave(ui, pos2(rect.right() - PAD - 70.0, mid), 70.0, i);
                     rect.right() - PAD - 82.0
-                } else if busy || asking || lone {
+                } else if busy || lone {
                     rect.right() - PAD
                 } else {
                     let (go, edge) = kit::link(ui, pos2(rect.right() - PAD + 8.0, mid), id.with("run"), "Run", 1.0);
@@ -537,9 +491,10 @@ impl App {
                     }
                 }
             }
-            if let Some(one) = self.checkup.results.get(&part).filter(|o| !busy && !asking && o.verdict != Verdict::Untested) {
-                let space = row(ui, area, 70.0);
-                verdict(ui, Rect::from_min_size(space.min, vec2(wide, 60.0)), one);
+            if let Some(one) = self.checkup.results.get(&part).filter(|o| !busy && o.verdict != Verdict::Untested) {
+                let tall = verdict_height(ui, one, wide);
+                let space = row(ui, area, tall + 10.0);
+                verdict(ui, Rect::from_min_size(space.min, vec2(wide, tall)), one);
             }
         });
         if let Some(i) = toggle {
@@ -555,14 +510,6 @@ impl App {
             let said = [Some(job.said.clone()).filter(|s| s != name), one, job.share.map(|s| format!("{:.0}%", s * 100.0))].into_iter().flatten().collect::<Vec<_>>().join(", ");
             if progress_row(ui, area, &said, job.share, job.stop.load(Ordering::Relaxed)) {
                 job.stop.store(true, Ordering::Relaxed);
-            }
-            return;
-        }
-        if asking {
-            line(ui, pos2(area.full.center().x, area.foot - 24.0), Align2::CENTER_CENTER, "Does it work now?", body(15.0), TEXT, wide);
-            let clicked = kit::spread(ui, area.left, area.right, area.foot, &[("No", Look::Glass, true), ("Yes", Look::Primary, true)]);
-            if clicked[0] || clicked[1] {
-                self.helped(clicked[1]);
             }
             return;
         }
@@ -604,19 +551,39 @@ impl App {
     }
 }
 
-/// How a part is, over the whole width.
+/// The colour of what needs someone. None for what's fine or unknown.
+fn ink(verdict: Verdict) -> Option<Color32> {
+    match verdict {
+        Verdict::Bad => Some(DANGER),
+        Verdict::Caution => Some(CAUTION),
+        Verdict::Good | Verdict::Untested => None,
+    }
+}
+
+/// How tall the tile of a verdict is.
+fn verdict_height(ui: &Ui, one: &Outcome, wide: f32) -> f32 {
+    let wide = wide - 62.0 - PAD;
+    let advice = one.advice();
+    let more = if advice.is_empty() { 0.0 } else { kit::height(ui, &advice, body(14.0), wide) + 6.0 };
+    (kit::height(ui, &one.headline(), semi(15.0), wide) + more + 32.0).max(60.0)
+}
+
+/// How a part is, over the whole width: how good, what was found, what that means and what to do.
 fn verdict(ui: &Ui, tile: Rect, one: &Outcome) {
     kit::tile(ui, tile, 0.0);
-    let mark = pos2(tile.left() + PAD + 16.0, tile.center().y);
+    let (left, wide, colour) = (tile.left() + 62.0, tile.width() - 62.0 - PAD, ink(one.verdict).unwrap_or(TEXT));
+    let (title, advice) = (one.headline(), one.advice());
+    let first = kit::height(ui, &title, semi(15.0), wide);
+    let y = if advice.is_empty() { tile.center().y - first / 2.0 } else { tile.top() + 16.0 };
+    let mark = pos2(tile.left() + PAD + 16.0, y + 9.0);
     match one.verdict {
-        Verdict::Works => kit::tick(ui.painter(), mark, TEXT),
-        Verdict::Problem => kit::cross(ui.painter(), mark, DANGER),
+        Verdict::Good => kit::tick(ui.painter(), mark, colour),
+        Verdict::Caution => kit::alert(ui.painter(), mark, colour),
+        Verdict::Bad => kit::cross(ui.painter(), mark, colour),
         Verdict::Untested => kit::dash(ui.painter(), mark, DIM),
     }
-    let said = [one.fixed.map(|s| format!("Fixed: {}", s.to_lowercase())).unwrap_or_default(), one.said.clone()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ");
-    let wide = tile.width() - 62.0 - PAD;
-    let said = if said.is_empty() { one.verdict.name() } else { &said };
-    kit::lines(ui, pos2(tile.left() + 62.0, tile.center().y), Align2::LEFT_CENTER, said, body(15.0), if one.verdict == Verdict::Problem { DANGER } else { TEXT }, wide, 2);
+    kit::words(ui, pos2(left, y), &title, semi(15.0), colour, wide);
+    kit::words(ui, pos2(left, y + first + 6.0), &advice, body(14.0), TEXT, wide);
 }
 
 /// Tells how it goes, not more often than a slow PC can show.

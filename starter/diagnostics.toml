@@ -81,19 +81,6 @@ netsh.exe advfirewall reset
 '''
 
 [[script]]
-name = "Restart the sound"
-script = '''
-Stop-Service Audiosrv, AudioEndpointBuilder -Force -WarningAction SilentlyContinue
-Start-Service AudioEndpointBuilder, Audiosrv
-$devices = @(Get-CimInstance Win32_SoundDevice)
-if (-not $devices) { 'Windows sees no sound device. Its driver may be missing.' }
-foreach ($one in $devices) {
-    $state = if ($one.ConfigManagerErrorCode) { "problem code $($one.ConfigManagerErrorCode)" } else { 'works' }
-    "$($one.Name): $state"
-}
-'''
-
-[[script]]
 name = "Restart the taskbar"
 script = '''
 $session = (Get-Process -Id $PID).SessionId
@@ -129,6 +116,7 @@ foreach ($id in $found.ThreatID | Sort-Object -Unique) { "Found $((Get-MpThreat 
 '''
 
 [[script]]
+# Ends with one word for how it went. What to say about it is in src/check/mod.rs.
 name = "Internet check"
 script = '''
 function Get-Answer([string]$address) {
@@ -147,7 +135,7 @@ foreach ($one in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfa
     if ($gateway) { $card = $one; break }
 }
 if (-not $card) {
-    'Not connected: no cable or Wi-Fi, or the router gave this PC no address'
+    'offline'
     return
 }
 $dns = @($card.GetIPProperties().DnsAddresses)
@@ -162,17 +150,17 @@ if ($proxy.ProxyEnable) { "Proxy       $($proxy.ProxyServer)" }
 $page = try { (Invoke-WebRequest 'http://www.msftconnecttest.com/connecttest.txt' -UseBasicParsing -TimeoutSec 8).Content } catch { }
 ''
 if ($page -eq 'Microsoft Connect Test') {
-    'The internet works'
+    'works'
 } elseif ($page) {
-    'Another page comes up instead. This network may want a sign-in in the browser first.'
+    'page'
 } elseif ($proxy.ProxyEnable) {
-    "Websites don't open. The proxy may be the reason: Settings, Network, Proxy."
+    'proxy'
 } elseif ($out -notlike 'answers*') {
-    "The internet can't be reached. Look at the router and its line."
+    'line'
 } elseif (-not $named) {
-    "There's a connection, but websites aren't found. Try other DNS servers, such as 1.1.1.1."
+    'names'
 } else {
-    "There's a connection, but websites don't open. A firewall or antivirus may block them."
+    'blocked'
 }
 '''
 
@@ -301,17 +289,6 @@ foreach ($one in $found) {
 '''
 
 [[script]]
-name = "Change the brightness"
-script = '''
-$now = (Get-CimInstance WmiMonitorBrightness -Namespace root\wmi | Select-Object -First 1).CurrentBrightness
-$set = Get-CimInstance WmiMonitorBrightnessMethods -Namespace root\wmi | Select-Object -First 1
-$to = { [void](Invoke-CimMethod $set WmiSetBrightness @{ Timeout = [uint32]1; Brightness = [byte]$args[0] }) }
-try {
-    foreach ($share in 10, 40, 70, 100) { & $to $share; Start-Sleep -Milliseconds 700 }
-} finally { & $to $now }
-'''
-
-[[script]]
 name = "Look for updates"
 script = '''
 if (-not [Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { return }
@@ -385,31 +362,6 @@ netsh.exe winhttp reset proxy | Out-Null
 '''
 
 [[script]]
-name = "Turn on the touchpad"
-script = '''
-$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad\Status'
-if (-not (Test-Path $key)) { "Windows has no switch for this one. Many laptops have a key for it, with Fn."; return }
-Set-ItemProperty $key Enabled 1 -Type DWord
-$tool = "$env:windir\System32\SystemSettingsAdminFlows.exe"
-if (Test-Path $tool) { Start-Process $tool -ArgumentList 'EnableTouchPad 1' -Wait -WindowStyle Hidden }
-"It's on. Many laptops also have a key for it, with Fn."
-'''
-
-[[script]]
-name = "Turn off power saving for USB"
-script = '''
-foreach ($how in '/setacvalueindex', '/setdcvalueindex') {
-    powercfg.exe $how SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
-}
-powercfg.exe /setactive SCHEME_CURRENT
-$changed = 0
-foreach ($one in Get-CimInstance MSPower_DeviceEnable -Namespace root\wmi -ErrorAction SilentlyContinue | Where-Object { $_.Enable -and $_.InstanceName -like 'USB\*' }) {
-    try { $one | Set-CimInstance -Property @{ Enable = $false }; $changed++ } catch { }
-}
-"Windows doesn't turn off USB ports any more, and let go of $changed devices"
-'''
-
-[[script]]
 name = "Restart the services of Windows Update"
 script = '''
 foreach ($name in 'cryptsvc', 'bits', 'wuauserv', 'UsoSvc') {
@@ -419,23 +371,6 @@ foreach ($name in 'cryptsvc', 'bits', 'wuauserv', 'UsoSvc') {
     Restart-Service $name -Force -WarningAction SilentlyContinue
 }
 'They run again'
-'''
-
-[[script]]
-name = "Allow it"
-script = '''
-$what = 'WHAT'
-$places = foreach ($root in 'HKLM:', 'HKCU:') {
-    $key = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$what"
-    $key
-    if ($root -eq 'HKCU:') { "$key\NonPackaged" }
-}
-$was = 0
-foreach ($key in $places) {
-    if (-not (Test-Path $key)) { continue }
-    if ((Get-ItemProperty $key).Value -ne 'Allow') { $was++; Set-ItemProperty $key Value Allow }
-}
-if ($was) { 'Apps were not allowed to use it. Now they are.' } else { 'Apps were allowed to use it already' }
 '''
 
 [[script]]

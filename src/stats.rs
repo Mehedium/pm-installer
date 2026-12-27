@@ -38,6 +38,8 @@ pub struct Facts {
     pub code: Option<u32>,
     pub folder: String,
     pub version: String,
+    /// It ran silently and nothing came of it, so its own window may help.
+    pub try_window: bool,
 }
 
 const COLUMNS: &str = "Date,PM Installer,PC,Processor,Threads,Memory GB,Windows disk,Windows,Slowness,Name,Type,Asks questions,Straight from drive,Size MB,Copy s,Estimate s,Install s,Beside others,Result,Exit code,Reason,Installed to,Version,Whole run estimate s,Whole run s";

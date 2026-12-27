@@ -16,7 +16,7 @@ The app therefore draws its window with the CPU only, needs nothing installed fi
     apps.toml      the list of apps, commands, bookmarks and settings
     bookmarks.html the bookmarks, for browsers that only take them by hand
     apps\          one folder per app
-    logs\          one file per run and per report of the tests, plus a backup of apps.toml
+    logs\          one file per run, sync and report of the tests, plus backups of apps.toml and sync.toml
     shop\          the shop's logo
     websites\      the icon of each website that goes on the desktop
     wallpapers\    one folder per pair of pictures
@@ -33,11 +33,13 @@ One folder, copied anywhere, on any drive letter.
 4. Silent switches are filled in for installer types the app recognises. Anything else opens its own window.
    - An older InstallShield setup, which runs its own script and has no MSI, can only be silent with its answers in a `setup.iss` beside it. Without one it opens its own window.
    - An app that's set to open its own window never gets the silent switches. They stay on record in case it's set back.
+   - When a silent install fails, or isn't confirmed and nothing new is in Windows' list, its row has an Own window button after the run. It sets the app to open its own window and installs it again. That never happens by itself, since some small apps install fine without being on that list. It isn't there when the user stopped the install or the file didn't match.
 5. By default an app is copied to the PC first, then installed. Any app can be set to install straight from the drive. The app also does that by itself when disk space is low.
 6. Test install runs one app and records the name Windows gives it. That name later proves an install worked and marks apps that are already installed. Those show their size like the others.
 
 7. A small globe marks an app with a download link, a small drive one that was only added from a file.
 8. An app can have a license number, behind a switch. It can be copied from the edit page and from the app's row in a run, also after the install. The app itself never writes it to a log.
+   - Turning that switch on for an app that installs silently sets it to its own window, since someone has to type the number there. Turning it off again goes back. "Silently" can still be picked, for a number that's in the silent switches.
    - A second switch copies it in blocks, split at the hyphens. Each copy takes the next block, and after the last it starts over. Copied blocks have another colour and the next one is marked. A click on a block copies that one.
    - Copying a block turns the window into a small bar that stays on top, with the blocks and a button back to the full window. A click on it doesn't take the focus from the installer. It always opens in the middle of the top edge of the screen, and can be dragged out of the way until it closes.
 
@@ -73,7 +75,7 @@ One folder, copied anywhere, on any drive letter.
 ## While something is going on
 
 1. Installs, downloads, an app being saved and the file check go on without their page. No page keeps anyone waiting.
-2. Every other page then has one line at the bottom with what it is and how far. A click opens its page, and the arrow there leads back to where the user was.
+2. Every other page then has one line at the bottom with what it is and how far, as a solid bar that fills up. A click opens its page, and the arrow there leads back to where the user was.
 3. One thing at a time. Whatever would start another one, or delete an app, says what to wait for instead. Only an install can start during a file check, because the check only reads.
 4. When it ends, someone on another page stays there. A result that needs a look stays in that line until it's opened.
 5. A page that was left with something unsaved on it stays in that line too, and keeps what was typed. A new app that was downloaded but not saved yet outlasts a run.
@@ -136,7 +138,7 @@ One folder, copied anywhere, on any drive letter.
 
 ## Logs
 
-1. Maintenance opens a list of all runs, newest first, with the PC, the time and how it went. Each log can be read and copied.
+1. Maintenance opens a list of all runs, syncs and reports, newest first, with the PC, the time and how it went. Each log can be read and copied.
 2. Logs older than a number of days the user types can be deleted. It never happens by itself, and it asks first, with the number of logs.
 3. Runs whose drive was gone at the end leave their log on the PC. Those are in the list too.
 4. Dates are shown as DD-MM-YYYY and times with AM and PM, here and everywhere else someone reads them, also inside a log. The names of log files and `stats\installs.csv` have the year first, so they sort.
@@ -181,21 +183,18 @@ One folder, copied anywhere, on any drive letter.
 
 ## Troubleshooting
 
-1. One tab lists the parts of a PC, each with a test and a fix. A part ends as Works, Problem or Not tested. One without its driver says "No driver", never that it's broken.
+1. One tab lists the parts of a PC, each with a test and a fix. A part ends as Good, Caution, Bad or Not tested. One without its driver says "No driver", never that it's broken.
 2. Nothing of it runs or is loaded when the app opens. What a test needs from Windows is loaded when the test starts. If this Windows doesn't have it, only that test says so.
-3. These run by themselves: drivers, disks with their health and reading speed, memory, battery and charging, Wi-Fi networks, Bluetooth, network cable, internet, crashes, Windows Update, sudden shutdowns, and two minutes of load to see whether the PC slows down.
-4. These need someone: keyboard, touchpad, mouse, screen, sound, microphone, camera, USB, HDMI, headphone jack and card reader.
-   - The keyboard test takes every key for itself, also Escape. Held down, Escape goes back. It marks keys that are stuck or type twice.
-   - An older touchpad doesn't tell where fingers are, so it has no test for dead spots, and the page says so.
-   - The camera and the microphone are only used while their page is open. Nothing of them is kept.
-5. Test everything goes through the second list one by one, while the first one runs in the background. Any of them can be skipped.
+3. There are 12 parts: drivers, internet, Wi-Fi, network cable, Bluetooth, battery and charging, disk, memory, slow PC, Windows, Windows Update and shutting down. All of them are tested without anyone doing something. The user decided on 27-12-2026 that nothing in here needs a person, so there are no tests for a keyboard, touchpad, mouse, screen, sound, microphone, camera, USB, HDMI, headphone jack or card reader.
+4. A result says how good it is, what was found, what that means and what to do, in plain words and with something to compare a number to: "Caution. Reads 92 MB/s. That's normal for a hard disk, but slow for Windows. An SSD would help most." Caution and Bad always have something to do.
+5. Slow PC looks at everything that usually slows one down: two minutes of load for heat, the disk Windows is on, free space, memory, and how many apps start with Windows. The worst one is the result, and the others are named after it.
 6. The report has every part with what was found, and the step that fixed it. It's saved beside the logs and can be copied.
-7. Fix goes from the gentlest step to the strongest, tests after each and stops as soon as the part works. Where only a person can tell, it asks. A step that had nothing to change doesn't lead to a question. If nothing helps, it says what's probably the reason.
+7. Fix goes from the gentlest step to the strongest, tests after each and stops as soon as the part works. If nothing helps, it says what's probably the reason.
    - Any step can be run by itself.
    - It asks before anything that restarts the PC or deletes something, such as fixed network addresses or rules of the firewall.
    - A disk that's failing is never repaired. The app says to copy the files first.
-   - The USB controller that PM Installer's own drive or Windows' disk is on is never restarted. If it can't tell which one that is, none is.
-8. Charging has two tests: one watches for two minutes whether the charge really rises, the other counts how often the power goes while someone moves the plug.
+   - A device that PM Installer's own drive or Windows' disk hangs on is never restarted. If it can't tell which ones those are, none is.
+8. The battery is watched for two minutes, to see whether the charge really rises.
 9. Windows 11 hides Wi-Fi networks until Location is on. The page says so and opens the setting. It's never switched on silently.
 10. The temperature of the processor and the speed of the fan aren't shown, because Windows only gives them to a driver.
 11. Tests, the demo and any development build change nothing on the PC they run on. They have a pretend PC with pretend faults.
@@ -233,16 +232,25 @@ One folder, copied anywhere, on any drive letter.
 
 ## Sync
 
-1. Maintenance on the main PC has a Sync card while a flash drive with PM Installer is plugged in. The drive is found by itself, whatever its letter. A copy that runs from a flash drive has no such card.
+1. Maintenance has a Sync card while the other side is there. On the main PC that's a flash drive with PM Installer on it, found by itself whatever its letter. In the copy that runs from the flash drive it's the main PC, once a version newer than 0.8.0 has synced the two there. On a customer's PC there's nothing to sync with, so nothing about it appears.
+   - With several drives plugged in, the card has a choice of them. Each keeps its own record.
+   - When something isn't the same, every other page has a bright line that says how much, and Sync is the blue button. For that the two are compared in the background, which changes nothing on either side. What a sync can't do anything about doesn't call for one.
 2. Both sides keep `sync.toml`, which says how things were at the last sync. Each side is compared with that and never by date or clock.
-3. A change on one side goes to the other, and so does something that was deleted. If the same item changed on both, nothing starts until the user has picked one. The same change on both is none.
-4. Both sides get all logs and all lines of install data. A log that was deleted on one side is deleted on the other. Lines of install data are never deleted by a sync.
+3. A change on one side goes to the other, and so does something that was deleted. If the same item changed on both, nothing starts until the user has picked one. The same change on both is none. The order of apps and commands counts as well, and there the main PC wins if both changed it.
+   - An installer that's missing on one side, or has another size than its record, is copied over from the other. One that was damaged without changing its size is only found by the file check.
+4. Both sides get all logs and all lines of install data. A log that was deleted on one side is deleted on the other. If all of them are gone from one side, the user is asked first. Lines of install data are never deleted by a sync.
 5. What a run learns by itself (usual times, names in Windows' list of apps) goes along and never counts as a change. The main PC's folder and the speed of the drive belong to the side they're on and stay there.
-6. At the first sync the main PC's version counts. What's only on the drive is listed to keep or delete, and is kept unless the user says otherwise. A side whose list or logs are lost altogether is treated the same way, so an empty side never empties the other.
-7. The page shows what goes where, what will be deleted and how large it is, before anything happens.
-8. Files are copied beside the old ones, checked by SHA-256, and swapped together with the list. What was cut short is put right at the next start or the next sync. A file that doesn't match its stored hash is left out, with the reason.
+6. At the first sync, or when both records are lost, nobody knows which side is newer. So the user is asked about everything that isn't the same, unless one side's own older record shows that it only stayed behind. What's only on the main PC goes to the drive. What's only on the drive is listed to keep or delete, and is kept unless the user says otherwise.
+   - A side whose list or logs are lost altogether never empties the other. The other one counts.
+   - A list that can't be read comes back from its backup by itself. The damaged one is kept as `logs\apps.damaged.toml`.
+7. The page shows what goes where, what will be deleted and how large it is, before anything happens. What can't be copied is said there too, such as a file over 4 GB for a drive with FAT32.
+8. Files are copied beside the old ones, checked by SHA-256, read back from the drive itself, and swapped together with the list. What was cut short is put right at the next start or the next sync. A file that doesn't match its stored hash is left out, with the reason.
+   - One file that's in use or can't be read is left out alone. Everything else is synced.
+   - Whatever was left out is named at the end, also when the sync was cancelled or ended early. The card then doesn't say that the two were synced.
+   - While installers are copied, their folder is excluded from Windows Defender, unless "Exclude during installs" is off. Only what the sync excluded is taken out again.
 9. A newer PM Installer goes to the flash drive. If the drive has the newer one, the main PC takes that before anything is compared.
-10. It only syncs when nothing else is going on and no edit page has changes that aren't saved.
+10. It only syncs when nothing else is going on and no edit page has changes that aren't saved. If either list changed after the two were compared, nothing is done.
+11. Every sync that did something leaves a log on both sides, with what went where and what was left out.
 
 ## Shop details
 

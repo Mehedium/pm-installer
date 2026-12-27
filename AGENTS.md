@@ -85,11 +85,12 @@ All of them are in [docs/UI.md](docs/UI.md#rules). These are the ones that get b
 
 ## Where things stand
 
-On 27-12-2026:
+On 28-12-2026:
 
 - 0.8.0 is out since 26-12-2026, with all eight phases of `docs/PLAN.md`. Most of what's new in it hasn't run on a real shop PC yet. If the user brings a log or a photo from one, compare it with what's unproven in there and take off what it settles.
-- **Next:** choosing between silent and own window by itself, at the end of `docs/PLAN.md`. The user picked the topic. Ideas 1 and 2 were recommended.
+- What the user asked for on 27-12-2026 is built on the branch `phases-1-2` and not released: tests that explain themselves and need nobody, a sync without gaps that says when it's needed, a bar at the bottom, and own window after a silent install that failed. It only ran against pretend PCs and drives. What's in it and what's unproven is in `docs/PLAN.md`.
+- **Next:** what's left of choosing between silent and own window, at the end of `docs/PLAN.md`. The user didn't ask for it yet.
 - `stats\installs.csv` on the user's drive has how long installs really took. When the user brings it, compare it with the estimates in `src/eta.rs`.
 - Open since 0.6.0: SumatraPDF wasn't pinned to the taskbar on a shop PC. Only that run's log can say why, so don't guess.
 
-**The user has decided against these. Don't bring them up again:** saving drivers and putting them back, lower estimates for apps that were never timed, a "Save changes?" question when an edit page is left, and the temperature of the processor or the speed of the fan.
+**The user has decided against these. Don't bring them up again:** saving drivers and putting them back, lower estimates for apps that were never timed, a "Save changes?" question when an edit page is left, tests that need someone (keyboard, screen, sound, camera, USB and the like), and the temperature of the processor or the speed of the fan.

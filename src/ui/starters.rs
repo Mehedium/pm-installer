@@ -222,7 +222,7 @@ impl App {
         });
         if busy {
             let (done, all) = shelf.round;
-            let said = if all > 1 { format!("{done} of {all} done") } else { String::new() };
+            let said = if all > 1 { format!("{done} of {all} done") } else { "Downloading".to_owned() };
             let share = share_of(shelf.apps.iter().map(|(_, r)| r), shelf.round);
             if progress_row(ui, area, &said, Some(share), shelf.stop.load(Ordering::Relaxed)) {
                 self.stop_starters();

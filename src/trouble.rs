@@ -52,6 +52,7 @@ fn reason(e: &io::Error) -> (String, &'static str) {
         21 | 55 | 433 | 1167 | 1617 => ("The drive was unplugged or stopped answering.", "Plug it in again, into another USB port if it happens twice."),
         23 | 1117 | 1392 | 1393 => ("The drive can't read or write part of itself. It's probably wearing out.", "Copy this folder to another drive, then use Check on the Maintenance screen to find damaged files."),
         32 | 33 => ("Another program is using the file. It's often the antivirus scanning it.", "Wait a moment and try again, or exclude the folders on the Maintenance screen."),
+        223 => ("The file is too large for the way the drive is formatted. FAT32 can't hold a file of 4 GB or more.", "Use a drive that's formatted as exFAT or NTFS."),
         39 | 112 => ("The drive is full.", "Free up some space and try again."),
         193 | 216 => ("This PC can't run the file. It's damaged, or made for another kind of processor.", "Download the 64-bit (x64) installer again and replace this one."),
         225 | 226 => ("The antivirus blocked the file because it looks like a threat to it.", "If you trust the file, exclude the folders on the Maintenance screen, copy the file back and try again."),

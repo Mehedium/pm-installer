@@ -190,13 +190,13 @@ The user tried the demo of all seven phases on 26-12-2026 and went through this 
 3. **Shop details and wallpapers** share one card and one page, with one Save. The password is asked once.
 4. **No driver backups**, see phase 6.
 5. **Four tabs:** Apps, Commands, Troubleshooting, Maintenance.
-6. **Troubleshooting:** 23 parts, each with a test and a fix. The other ready-made commands became steps and tests there.
+6. **Troubleshooting:** 23 parts, each with a test and a fix. The other ready-made commands became steps and tests there. 11 of the parts went again on 28-12-2026.
 7. **Charging:** live in PC specs, a full test under Troubleshooting, and a question before an install on a low battery.
 
 What to know:
 
-- `src/check/mod.rs` has the parts and the tests that run by themselves, `src/check/fix.rs` the steps, `starter/diagnostics.toml` their scripts. `sound.rs`, `camera.rs`, `pad.rs`, `plug.rs`, `radio.rs` and `strain.rs` ask Windows for one thing each. `src/check/pretend.rs` stands in for all of it in tests and the demo.
-- `src/ui/parts.rs` is the list, the page of a part and the chain of a fix. `src/ui/hands.rs` has the tests that need someone.
+- `src/check/mod.rs` has the parts and their tests, `src/check/fix.rs` the steps, `starter/diagnostics.toml` their scripts. `plug.rs`, `radio.rs` and `strain.rs` ask Windows for one thing each. `src/check/pretend.rs` stands in for all of it in tests and the demo.
+- `src/ui/parts.rs` is the list, the page of a part and the chain of a fix.
 - `Here(None)` is this PC, `Here(Some(folder))` a pretend one. In a development build `Step::run` never reaches the real step, whichever it is.
 - Windows' libraries for a test are opened through `win::Library` when it starts. Don't link one that an N edition or an old Windows 10 may not have.
 - Troubleshooting made the release exe 0.2 MB larger, 11.8 MB in all, and the launch no slower: 47 ms, with the same libraries as before. Keep it that way.
@@ -204,22 +204,50 @@ What to know:
 - `starter::retire` takes unchanged old ready-made commands off existing lists.
 - What a charger is judged by was chosen here, not by the user: below 80% only, a quarter of the battery's size per hour is normal, under a tenth very slow (`src/power.rs`). So is the 30% for the question before an install.
 - The processor's temperature and the fan are out for good: both need a driver in Windows' kernel.
-- Only a real laptop can show: every fix that changes something, since here they only ran against stand-ins; Wi-Fi with Location off on Windows 11 24H2; Bluetooth; a touchpad with and without finger positions; a camera, also on an N edition; a real battery, its watts and a loose plug; brightness; a touch screen; which controller an internal USB drive is on; and a disk that's failing.
+- Only a real laptop can show: every fix that changes something, since here they only ran against stand-ins; Wi-Fi with Location off on Windows 11 24H2; Bluetooth; a real battery and its watts; and a disk that's failing.
 
 ## To talk about with the user after the last phase
 
 - **Old InstallShield installers that pretend to work.** On a shop PC with 0.7.0, Photoshop CS and Illustrator 10 were set to install silently, ended after 1.6 seconds with a success code and installed nothing. The run said "Not confirmed". Discussed and built on 2026-12-26: both are older InstallShield setups without an MSI, which need a recorded `setup.iss` to be silent. "In its own window" failed too, because the app still passed the silent switches. Now it never does, and such setups are recognised when they're added and open their own window. Still to be proven with both on a shop PC.
 
-## Next: silent or own window, chosen by itself
+## Asked for on 27-12-2026, built on 28-12-2026, not released
 
-The app already chooses by the type of installer when one is added. The user asked for more on 2026-12-26 and saved these for next time. 1 and 2 were recommended, 3 and 4 only improve the first guess.
+1. **No tests that need someone.** Keyboard, Touchpad, Mouse, Screen, Sound, Microphone, Camera, USB, HDMI, Headphone jack and Card reader are gone with their fixes, and so is "Check the plug". The other 12 parts stay.
+2. **A result says what it means,** how good or bad it is and what to do.
+3. **Slow PC finds the reason:** heat, disk, free space, memory or startup apps.
+4. **Sync covers what was found missing:** emptied logs, installers that are missing or cut off, several drives, a damaged record or list, a file in use, what's left out, the order of the apps, reading back, Windows Defender, FAT32, and a log of every sync.
+5. **A sync that's waiting gets attention,** also in the copy on the flash drive while it runs on the main PC.
+6. **The line at the bottom is a solid bar.**
+7. **Own window** on the row of an app that failed silently.
+8. **License number** sets an app to its own window.
 
-1. **Learn from the result.** When a silent install fails, or ends as "Not confirmed" with nothing new in Windows' list, its row gets a "Use own window" button. It changes the setting and runs that app again. Never by itself, since some small apps install fine without ever being on that list.
-2. **Go by the license number.** Turning on License number for an app that installs silently switches it to its own window. It can be switched back, for a number that's in the silent switches.
-3. **Recognise more types**, such as Advanced Installer and Wise.
-4. **Look it up in winget's catalog**, which lists silent switches for many apps. It needs the internet when an app is added, and won't know very old ones.
+Chosen here, not by the user: what counts as Caution or Bad in `src/check/mod.rs` and `slow.rs`, such as 200 MB/s for an SSD, 50% for Wi-Fi, 250 ms for the internet, 6 startup apps and a tenth of free space.
+
+Only proven with pretend drives and PCs. What a real one has to show:
+
+- The blue line when a drive is plugged in, and how long comparing takes on a slow stick.
+- The copy on the drive finding the main PC. It needs one sync with this version first, started on the PC.
+- Reading back from a real stick, how much longer a sync takes with it, and the exclusion in Windows Defender while installers are copied.
+- The size limit of a real FAT32 drive, and two real drives at once.
+- Slow PC on a PC that's really slow, and results of real disks, batteries and networks.
+- Own window after a silent install that really failed.
+
+## Next: a better first guess between silent and own window
+
+The app chooses by the type of installer when one is added. The user saved four ideas for more on 26-12-2026. Learning from a failed install and going by the license number are built, see above. These two are left:
+
+1. **Recognise more types**, such as Advanced Installer and Wise.
+2. **Look it up in winget's catalog**, which lists silent switches for many apps. It needs the internet when an app is added, and won't know very old ones.
 
 ## To try in the demo after the last phase
+
+Asked for on 27-12-2026:
+
+- Every page has the blue line, because the pretend flash drive isn't the same. Click it, pick one for each thing in both, then Sync. The line is gone afterwards.
+- Troubleshooting, Disk, Slow PC or Internet: Test, and read what the result means.
+- Install Adobe Reader (fails), then press Own window on its row.
+- Edit an app that installs silently and turn on License number. It goes to its own window, and back when it's turned off.
+- While something installs, open another tab and look at the bar at the bottom.
 
 Phase 4:
 
@@ -245,11 +273,9 @@ Phase 7:
 
 Phase 8. The demo is a pretend laptop with faults:
 
-- Troubleshooting, Test everything: go through the parts, or skip them. Then Copy report, and paste it somewhere.
+- Troubleshooting, Test everything: it runs by itself. Then Copy report, and paste it somewhere.
 - Internet, Fix: it stops at the proxy, the step that helps. Bluetooth, Fix: it's turned on.
 - Windows Update, Fix: it asks before the reset.
 - Drivers, Find online: one driver is found, one fails, and one has none to find.
-- Keyboard: press a few keys, then hold Escape. Mouse: click each button. Screen: Colours goes over the whole screen, a click takes the next one, Escape ends it.
-- Sound and Microphone use this PC's own speakers and microphone.
 - Commands, PC specs: the battery charges slowly, and its numbers move while the page is open.
 - Maintenance, Shop details: Details and Wallpapers, with one Save.

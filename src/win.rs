@@ -16,7 +16,7 @@ use windows_sys::Win32::{
     Security::{EqualSid, GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser},
     Storage::FileSystem::*,
     System::{
-        Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
         Diagnostics::{
             Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode},
             ToolHelp::*,
@@ -36,11 +36,10 @@ use windows_sys::Win32::{
         TpmBaseServices::{TPM_DEVICE_INFO, Tbsi_GetDeviceInfo},
     },
     UI::{
-        Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput},
         Shell::{DefSubclassProc, SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify, SetWindowSubclass},
         WindowsAndMessaging::{
-            ANIMATIONINFO, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetMessageTime, GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible, SM_MAXIMUMTOUCHES, SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_GETDESKWALLPAPER,
-            SPI_SETANIMATION, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SetWindowLongPtrW, SystemParametersInfoW, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_INPUT, WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
+            ANIMATIONINFO, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible, SMTO_ABORTIFHUNG, SPI_GETANIMATION, SPI_GETDESKWALLPAPER,
+            SPI_SETANIMATION, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SetWindowLongPtrW, SystemParametersInfoW, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -499,35 +498,6 @@ impl Drop for Device {
     }
 }
 
-/// A drive with something in it that can be taken out.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Card {
-    /// Such as `E:`.
-    pub drive: String,
-    pub bytes: u64,
-    /// It sits in a slot for memory cards, not in a USB port.
-    pub slot: bool,
-}
-
-pub fn cards() -> Vec<Card> {
-    let mut all = Vec::new();
-    for drive in plugged_drives().iter().filter_map(|d| drive_of(d)) {
-        let mut bytes = 0;
-        unsafe {
-            if GetDiskFreeSpaceExW(wide(format!("{drive}\\")).as_ptr(), ptr::null_mut(), &mut bytes, ptr::null_mut()) == 0 {
-                continue;
-            }
-            let about: Option<STORAGE_DEVICE_DESCRIPTOR> = open_disk(&drive).and_then(|disk| {
-                let about = ask_disk(disk, StorageDeviceProperty);
-                CloseHandle(disk);
-                about
-            });
-            all.push(Card { drive, bytes, slot: about.is_some_and(|a| [BusTypeMmc, BusTypeSd].contains(&a.BusType)) });
-        }
-    }
-    all
-}
-
 unsafe fn cell(device: HANDLE) -> Option<Cell> {
     unsafe {
         // A place for a battery without one in it has no tag.
@@ -553,9 +523,23 @@ unsafe fn cell(device: HANDLE) -> Option<Cell> {
 }
 
 pub fn free_space(dir: &Path) -> u64 {
-    let mut free = 0;
-    unsafe { GetDiskFreeSpaceExW(wide(dir).as_ptr(), &mut free, ptr::null_mut(), ptr::null_mut()) };
-    free
+    space(dir).1
+}
+
+/// How many bytes fit on the drive a folder is on, and how many are free. Both are 0 if it's gone.
+pub fn space(dir: &Path) -> (u64, u64) {
+    let (mut free, mut all) = (0, 0);
+    unsafe { GetDiskFreeSpaceExW(wide(dir).as_ptr(), &mut free, &mut all, ptr::null_mut()) };
+    (all, free)
+}
+
+/// The largest file the drive a folder is on can hold, if there's a limit that installers can reach.
+pub fn largest_file(dir: &Path) -> Option<u64> {
+    let mut name = [0u16; 32];
+    let root = drive_of(dir)? + "\\";
+    let ok = unsafe { GetVolumeInformationW(wide(&root).as_ptr(), ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), name.as_mut_ptr(), name.len() as u32) };
+    let name = String::from_utf16_lossy(&name);
+    (ok != 0 && name.trim_end_matches('\0').starts_with("FAT")).then_some(u32::MAX as u64)
 }
 
 /// Makes shortcuts to `target` at each of `links`, over any that are there. `icon` is a file and
@@ -609,11 +593,6 @@ pub mod com {
     impl Use {
         pub fn start() -> Use {
             Use(unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
-        }
-
-        /// For objects that work on threads of their own.
-        pub fn many() -> Use {
-            Use(unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) } >= 0)
         }
     }
 
@@ -911,31 +890,6 @@ pub enum Changed {
 }
 
 static CHANGED: OnceLock<Box<dyn Fn(Changed) + Send + Sync>> = OnceLock::new();
-static WINDOW: OnceLock<isize> = OnceLock::new();
-
-/// When what the window is hearing about right now happened, in milliseconds.
-pub fn message_time() -> u32 {
-    unsafe { GetMessageTime() as u32 }
-}
-
-/// Whether the screen feels fingers.
-pub fn touch_screen() -> bool {
-    unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0 }
-}
-
-/// Keeps the Start menu from opening when the Windows key is let go: it only does that when nothing
-/// else was pressed in between, and no keyboard has this key.
-pub fn only_a_key() {
-    const NONE: u16 = 0xe8;
-    let key = |up: u32| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: NONE, wScan: 0, dwFlags: up, time: 0, dwExtraInfo: 0 } } };
-    let both = [key(0), key(KEYEVENTF_KEYUP)];
-    unsafe { SendInput(2, both.as_ptr(), size_of::<INPUT>() as i32) };
-}
-
-/// PM Installer's own window, once it's there.
-pub fn own_window() -> Option<isize> {
-    WINDOW.get().copied()
-}
 
 /// Calls `tell` whenever that happens.
 pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
@@ -948,10 +902,6 @@ pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
             WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => Some(Changed::Screen),
             WM_DEVICECHANGE if [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE].contains(&w) => Some(Changed::Drives),
             WM_DEVICECHANGE if w == DBT_DEVNODES_CHANGED => Some(Changed::Devices),
-            WM_INPUT => {
-                crate::check::pad::heard(l);
-                None
-            }
             _ => None,
         };
         if let (Some(changed), Some(tell)) = (changed, CHANGED.get()) {
@@ -960,7 +910,6 @@ pub fn watch(window: isize, tell: impl Fn(Changed) + Send + Sync + 'static) {
         unsafe { DefSubclassProc(window, message, w, l) }
     }
     let _ = CHANGED.set(Box::new(tell));
-    let _ = WINDOW.set(window);
     unsafe { SetWindowSubclass(window as HWND, Some(look), 1, 0) };
 }
 

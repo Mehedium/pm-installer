@@ -110,17 +110,11 @@ pub(super) fn words(step: Step) -> (String, Option<f32>) {
     }
 }
 
-/// The bottom row while something is on its way: Cancel, and how far it is. True once it's cancelled.
+/// The bottom row while something is on its way: Cancel, and a bar with how far it is. True once it's
+/// cancelled.
 pub(super) fn progress_row(ui: &Ui, area: Area, said: &str, share: Option<f32>, stopping: bool) -> bool {
-    let (l, r) = (area.left, area.right);
-    let cancel = kit::spread(ui, l, r, area.foot, &[("Cancel", Look::Glass, !stopping)])[0];
-    let mid = area.foot + kit::PILL_H / 2.0;
-    let text = line(ui, pos2(r, mid), Align2::RIGHT_CENTER, said, body(14.0), TEXT, r - l - 300.0);
-    let (from, end) = (l + 184.0, if said.is_empty() { r } else { text.left() - 20.0 });
-    match share {
-        Some(share) => kit::dots(ui, pos2(from, mid), end - from, share),
-        None => kit::wave(ui, pos2(from, mid), end - from, 0),
-    }
+    let cancel = kit::spread(ui, area.left, area.right, area.foot, &[("Cancel", Look::Glass, !stopping)])[0];
+    kit::bar(ui, Rect::from_min_max(pos2(area.left + 160.0 + kit::GAP, area.foot), pos2(area.right, area.foot + kit::PILL_H)), share, if stopping { "Stopping" } else { said }, 0.0, 0.0);
     cancel
 }
 
@@ -310,7 +304,6 @@ impl App {
     pub(super) fn wind_down(&mut self) {
         let stops = [self.edit_app.as_ref().map(|e| &e.stop), self.updates.as_ref().map(|u| &u.stop), self.shelf.as_ref().map(|s| &s.stop), Some(&self.drivers.stop), Some(&self.cleanup.stop), self.checkup.job.as_ref().map(|j| &j.stop)];
         stops.into_iter().flatten().for_each(|stop| stop.store(true, Ordering::Relaxed));
-        self.checkup.hands.stop();
         self.stop_sync();
         let begun = Instant::now();
         while (self.fetching() || self.switching()) && begun.elapsed() < Duration::from_secs(3) {
@@ -447,7 +440,7 @@ impl App {
         });
         let (done, all) = updates.round;
         if busy {
-            let said = if all > 1 { format!("{done} of {all} done") } else { String::new() };
+            let said = if all > 1 { format!("{done} of {all} done") } else { "Updating".to_owned() };
             let share = share_of(updates.rows.iter().map(|(_, r)| r), updates.round);
             if progress_row(ui, area, &said, Some(share), updates.stop.load(Ordering::Relaxed)) {
                 self.stop_updates();

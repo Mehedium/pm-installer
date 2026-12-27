@@ -8,10 +8,7 @@ use crate::{
 };
 use std::{
     path::Path,
-    sync::{
-        LazyLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +26,10 @@ pub fn run(part: Part, here: &Here, stop: &AtomicBool) -> Option<Outcome> {
     let pc = here.0.as_ref()?;
     wait(pc, stop);
     if let Some(ill) = Pretend::read(pc).ills.into_iter().find(|i| i.part == part.name()) {
-        return Some(Outcome::problem(ill.said));
+        // What was found, what it means and what to do.
+        let mut said = ill.said.split('|');
+        let mut next = || said.next().unwrap_or_default();
+        return Some(Outcome::bad(next()).so(next(), next()));
     }
     let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
     let (today, day) = (super::today(), |ago: i64| crate::when::day_first(&logs::date(super::today() - ago)));
@@ -40,7 +40,7 @@ pub fn run(part: Part, here: &Here, stop: &AtomicBool) -> Option<Outcome> {
         Wifi => wifi(radio::Wifi::Networks([("Shop", 88, true), ("Shop 5G", 71, false), ("", 40, false), ("Upstairs", 34, false)].map(|(name, signal, joined)| radio::Network { name: name.into(), signal, joined }).into())),
         Cable => cable(&[radio::Cable { name: "Intel Ethernet Connection I219-LM".into(), speed: 0 }]),
         Bluetooth => super::bluetooth(Some(vec!["Galaxy A15".into(), "JBL Tune 510BT".into()])),
-        Internet => internet(&lines("Connection  Wi-Fi, Intel Wi-Fi 6 AX201\nRouter      192.168.0.1 answers in 2 ms\nInternet    1.1.1.1 answers in 31 ms\nDNS         192.168.0.1 finds websites\n\nThe internet works")),
+        Internet => internet(&lines("Connection  Wi-Fi, Intel Wi-Fi 6 AX201\nRouter      192.168.0.1 answers in 2 ms\nInternet    1.1.1.1 answers in 31 ms\nDNS         192.168.0.1 finds websites\n\nworks")),
         Windows => windows(&lines(&format!("{} 4:12 PM  0x0000009f  DRIVER_POWER_STATE_FAILURE", day(74))), &lines(&format!("   3 x  chrome.exe crashed in ntdll.dll, last on {} 11:20 AM", day(4))), today),
         Update => update(&lines(&format!("OK      {}  2026-12 Cumulative Update for Windows 11 (KB5048667)\nOK      {}  Intel - Net - 22.250.1.2", day(9), day(41))), &lines("left 2"), today),
         Shutdown => shutdown(&lines("No sudden shutdowns on record"), today),
@@ -68,9 +68,6 @@ pub fn fix(here: &Here, part: Part, name: &str, stop: &AtomicBool) -> Result<Did
     now.ills.retain(|i| i.part != part.name() || i.cure != name);
     now.write(pc).map_err(|e| Trouble::io("The pretend PC can't be saved", &e))?;
     let (said, restart) = match name {
-        "Turn on the sound" => ("Speakers: was muted, now on", false),
-        "Pick the right output" => ("It's on Speakers already", false),
-        "Restart the sound" => ("Realtek Audio: works", false),
         "Turn on Wi-Fi" => ("Wi-Fi is on now", false),
         "Turn on Bluetooth" => ("Bluetooth is on now", false),
         "Get a new address" => ("IPv4 Address: 192.168.0.24\nDefault Gateway: 192.168.0.1", false),
@@ -87,10 +84,4 @@ pub fn fix(here: &Here, part: Part, name: &str, stop: &AtomicBool) -> Result<Did
         _ => ("", false),
     };
     Ok(Did { said: said.into(), restart, idle: said.contains(" already") })
-}
-
-/// Someone who wiggles a bad plug: the power goes away for a moment every now and then.
-pub fn plugged() -> bool {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_millis() % 4100 > 260
 }

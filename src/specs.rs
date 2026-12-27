@@ -23,16 +23,6 @@ pub enum Glyph {
     Bluetooth,
     Update,
     Power,
-    Keyboard,
-    Touchpad,
-    Mouse,
-    Speaker,
-    Microphone,
-    Camera,
-    Usb,
-    Hdmi,
-    Headphones,
-    MemoryCard,
     /// A drive that's only plugged in for now, so it stands out from what belongs to the PC.
     Stick,
     Graphics,
@@ -125,6 +115,7 @@ pub struct Disk {
     pub usb: bool,
     /// Empty if it doesn't tell.
     pub health: String,
+    pub zone: Option<Zone>,
     /// Its files should be copied before anything else.
     pub failing: bool,
 }
@@ -144,6 +135,7 @@ fn told_disks(raw: &str) -> Vec<Disk> {
     let mut all: Vec<Disk> = found.iter().filter(|(s, _)| *s == "disk").map(|(_, disk)| {
         let own = found.iter().find(|(s, f)| *s == "smart" && f.0.get("id") == disk.0.get("id")).map_or(&nothing, |(_, f)| f);
         let rows = disk_health(disk, own);
+        let (zone, health) = rows.iter().find_map(|r| if let Row::Health { zone, said, .. } = r { Some((*zone, said.clone())) } else { None }).unzip();
         Disk {
             number: disk.number("id") as u32,
             name: disk.text("name"),
@@ -151,7 +143,8 @@ fn told_disks(raw: &str) -> Vec<Disk> {
             hard: disk.number("media") == 3,
             emmc: [12, 13].contains(&disk.number("bus")),
             usb: disk.number("bus") == 7,
-            health: rows.iter().find_map(|r| if let Row::Health { said, .. } = r { Some(said.clone()) } else { None }).unwrap_or_default(),
+            health: health.unwrap_or_default(),
+            zone,
             failing: rows.iter().any(|r| matches!(r, Row::Warning(_))),
         }
     }).collect();

@@ -111,8 +111,7 @@ fn wrong(release: &Release, got: u64, hash: &str) -> Trouble {
 pub fn take(from: &Path, exe: &Path) -> Result<(), Trouble> {
     let to = beside(exe, "update");
     let result = files::copy(from, &to, &mut |_| true).and_then(|(sha256, _)| {
-        let (hash, _) = files::hash(files::lock(&to)?, None, &mut |_| true)?;
-        if hash == sha256 { Ok(()) } else { Err(std::io::ErrorKind::InvalidData.into()) }
+        if files::reread(&to, &mut |_| true)? == sha256 { Ok(()) } else { Err(std::io::ErrorKind::InvalidData.into()) }
     });
     result.map_err(|e| {
         let _ = fs::remove_file(&to);

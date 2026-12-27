@@ -514,63 +514,6 @@ pub fn part_icon(ui: &Ui, centre: Pos2, part: Glyph) {
             path(&(0..=16).map(|i| (-0.95 + i as f32 * 0.31f32).sin_cos()).map(|(y, x)| (x * 7.5, y * 7.5 + 0.8)).collect::<Vec<_>>());
             path(&[(0.0, -8.5), (0.0, -0.5)]);
         }
-        Glyph::Keyboard => {
-            frame(20.0, 12.0, 0.0, 2.0);
-            for (y, all) in [(-2.4, [-6.0, -2.0, 2.0, 6.0]), (0.6, [-6.0, -2.0, 2.0, 6.0])] {
-                all.into_iter().for_each(|x| dot(x, y));
-            }
-            path(&[(-4.0, 3.6), (4.0, 3.6)]);
-        }
-        Glyph::Touchpad => {
-            frame(18.0, 14.0, 0.0, 2.0);
-            path(&[(-9.0, 3.0), (9.0, 3.0)]);
-            path(&[(0.0, 3.0), (0.0, 7.0)]);
-        }
-        Glyph::Mouse => {
-            frame(11.0, 18.0, 0.0, 5.5);
-            path(&[(0.0, -5.5), (0.0, -2.0)]);
-        }
-        Glyph::Speaker => {
-            path(&[(-8.5, -3.0), (-5.0, -3.0), (0.0, -7.0), (0.0, 7.0), (-5.0, 3.0), (-8.5, 3.0), (-8.5, -3.0)]);
-            for r in [4.0, 8.0] {
-                path(&(0..=8).map(|i| (-0.8 + i as f32 * 0.2f32).sin_cos()).map(|(y, x)| (x * r + 0.8, y * r)).collect::<Vec<_>>());
-            }
-        }
-        Glyph::Microphone => {
-            frame(6.5, 11.0, -3.5, 3.2);
-            path(&(0..=10).map(|i| (i as f32 * 0.314f32).sin_cos()).map(|(y, x)| (x * 6.0, y * 6.0 - 1.5)).collect::<Vec<_>>());
-            path(&[(0.0, 4.5), (0.0, 8.5)]);
-            path(&[(-3.5, 8.5), (3.5, 8.5)]);
-        }
-        Glyph::Camera => {
-            path(&[(-9.5, 7.0), (-9.5, -4.5), (-5.0, -4.5), (-3.0, -7.5), (3.0, -7.5), (5.0, -4.5), (9.5, -4.5), (9.5, 7.0), (-9.5, 7.0)]);
-            p.circle_stroke(centre + vec2(0.0, 0.8), 3.6, pen);
-        }
-        Glyph::Usb => {
-            path(&[(0.0, 8.0), (0.0, -8.5)]);
-            path(&[(-2.4, -5.6), (0.0, -8.8), (2.4, -5.6)]);
-            path(&[(0.0, 5.0), (-5.5, 1.5), (-5.5, -1.5)]);
-            path(&[(0.0, 2.0), (5.5, -1.5), (5.5, -4.0)]);
-            p.circle_filled(centre + vec2(-5.5, -2.5), 1.9, pen.color);
-            p.rect_filled(Rect::from_center_size(centre + vec2(5.5, -5.0), Vec2::splat(3.4)), 0.0, pen.color);
-            p.circle_filled(centre + vec2(0.0, 8.0), 2.3, pen.color);
-        }
-        Glyph::Hdmi => {
-            path(&[(-9.5, -5.0), (9.5, -5.0), (9.5, 1.0), (6.0, 5.0), (-6.0, 5.0), (-9.5, 1.0), (-9.5, -5.0)]);
-            path(&[(-5.5, -1.2), (5.5, -1.2)]);
-        }
-        Glyph::Headphones => {
-            path(&(0..=10).map(|i| (std::f32::consts::PI + i as f32 * 0.314f32).sin_cos()).map(|(y, x)| (x * 7.5, y * 7.5 + 0.5)).collect::<Vec<_>>());
-            for x in [-7.0, 7.0] {
-                p.rect_filled(Rect::from_center_size(centre + vec2(x, 4.0), vec2(4.0, 7.5)), 1.5, pen.color);
-            }
-        }
-        Glyph::MemoryCard => {
-            path(&[(-6.5, 8.5), (-6.5, -8.5), (2.5, -8.5), (6.5, -4.5), (6.5, 8.5), (-6.5, 8.5)]);
-            for x in [-3.6, -0.6, 2.4] {
-                path(&[(x, -6.0), (x, -2.5)]);
-            }
-        }
         Glyph::Stick => {
             frame(11.0, 11.0, 3.5, 2.5);
             path(&[(-3.5, -2.0), (-3.5, -9.0), (3.5, -9.0), (3.5, -2.0)]);
@@ -712,6 +655,12 @@ pub fn tick(p: &Painter, centre: Pos2, colour: Color32) {
     p.add(Shape::line(vec![o + vec2(5.0, 10.3), o + vec2(8.6, 13.8), o + vec2(15.0, 6.6)], Stroke::new(2.0, colour)));
 }
 
+/// Caution: an exclamation mark.
+pub fn alert(p: &Painter, c: Pos2, colour: Color32) {
+    p.line_segment([c - vec2(0.0, 6.5), c + vec2(0.0, 1.5)], Stroke::new(2.4, colour));
+    p.circle_filled(c + vec2(0.0, 5.6), 1.5, colour);
+}
+
 pub fn cross(p: &Painter, c: Pos2, colour: Color32) {
     let s = Stroke::new(2.0, colour);
     p.line_segment([c - vec2(4.5, 4.5), c + vec2(4.5, 4.5)], s);
@@ -779,6 +728,11 @@ pub fn text_box(ui: &mut Ui, rect: Rect, id: &str, value: &mut String, edit: boo
     long_text(ui, rect, id, value, edit, false);
 }
 
+/// How tall one has to be to show all of a text.
+pub fn text_box_height(ui: &Ui, text: &str, width: f32) -> f32 {
+    height(ui, text, mono(13.0), width - 28.0) + 24.0
+}
+
 /// One that text is still being added to. It stays at the end, unless someone scrolls up.
 pub fn live_box(ui: &mut Ui, rect: Rect, id: &str, value: &mut String) {
     long_text(ui, rect, id, value, false, true);
@@ -815,6 +769,35 @@ pub fn wave(ui: &Ui, left: Pos2, width: f32, seed: usize) {
         ui.painter().circle_filled(left + vec2(4.0 + k as f32 * 9.0, 0.0), 1.0 + 2.9 * q, colour);
     }
     ui.ctx().request_repaint_after(Duration::from_millis(80));
+}
+
+/// How far something is: a solid bar that fills up in blue, with its words on it. Without a share, a
+/// light runs through it. `hover` goes from 0 to 1, and `room` is what the words leave free on the right.
+pub fn bar(ui: &Ui, rect: Rect, share: Option<f32>, said: &str, hover: f32, room: f32) {
+    let r = rect.height() / 2.0;
+    let paint = |part: Rect, colour: Color32| _ = ui.painter().with_clip_rect(part.intersect(ui.clip_rect())).rect_filled(rect, r, colour);
+    paint(rect, mix(Color32::from_rgb(14, 27, 48), Color32::from_rgb(24, 42, 70), hover));
+    let full = Color32::from_rgb(20, 116, 204);
+    match share {
+        Some(share) => paint(rect.with_max_x(rect.left() + rect.width() * share.clamp(0.0, 1.0)), full),
+        None => {
+            // From beyond one end to beyond the other, in two seconds.
+            let (time, wide) = (ui.input(|i| i.time) as f32, (rect.width() * 0.28).max(80.0));
+            let from = rect.left() - wide + (time / 2.0).fract() * (rect.width() + wide);
+            paint(Rect::from_x_y_ranges(from..=from + wide, rect.y_range()), full);
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        }
+    }
+    ui.painter().rect_stroke(rect, r, Stroke::new(1.0, ACCENT.gamma_multiply(0.6)), StrokeKind::Inside);
+    line(ui, rect.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, said, semi(15.0), Color32::WHITE, rect.width() - 40.0 - room);
+}
+
+/// Something that waits for someone, across the whole window and as bright as the affirmative button.
+/// `act` is what a click on it does.
+pub fn notice(ui: &Ui, rect: Rect, said: &str, act: &str, hover: f32) {
+    liquid(ui.painter(), rect, rect.height() / 2.0, Color32::from_rgb(22, 138, 214).gamma_multiply(0.80 + 0.12 * hover), hover, 1.0);
+    let act = line(ui, rect.right_center() - vec2(20.0, 0.0), Align2::RIGHT_CENTER, act, semi(15.0), Color32::WHITE, 120.0);
+    line(ui, rect.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, said, semi(15.0), Color32::WHITE, act.left() - rect.left() - 36.0);
 }
 
 /// A share that is really known, in the same dots.

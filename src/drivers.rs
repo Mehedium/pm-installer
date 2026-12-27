@@ -307,6 +307,7 @@ pub struct Pretend {
 #[serde(default)]
 pub struct Ill {
     pub part: String,
+    /// What the test finds, what it means and what to do, with `|` between them.
     pub said: String,
     /// The name of the step that helps. Empty if none does.
     pub cure: String,

@@ -13,16 +13,7 @@ Agreed with the user on 26-12-2026. One phase per chat, in this order, because m
 | 7 | Bloat remover and speed | Done on 26-12-2026, released in 0.8.0 |
 | 8 | What the user changed after trying it, and Troubleshooting | Done on 26-12-2026, released in 0.8.0 |
 
-## Rules for every chat
-
-- Read this file, `docs/REQUIREMENTS.md` and the memory first. Do only your own phase.
-- Where a phase changes a rule in `docs/REQUIREMENTS.md` or something the README says, change that text too.
-- Make all edits first, then one build. Run `cargo test --features dev`.
-- Look at a screenshot of every changed screen, at the usual window size and a small one, and take out anything said twice.
-- Don't open the demo at the end. On 26-12-2026 the user said they'll test once all phases are done. Add what to try to the list at the end of this file instead. The last phase runs `demo.ps1` and goes through that list with the user.
-- Tests and demos never change this PC's own desktop, wallpaper, time zone, taskbar, browsers, drivers or apps. What can only be proven on a shop PC is listed at the end of the chat.
-- Commit, push and release only when the user says so. The GitHub project is public: no passwords, local paths or email addresses in it.
-- At the end, set the state in the table above and write down what later phases need to know.
+The rules for working on it are in [AGENTS.md](../AGENTS.md).
 
 ## Phase 1: Quick fixes
 

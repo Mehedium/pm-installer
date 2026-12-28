@@ -306,6 +306,6 @@ Only when the user says so.
 
 1. Set the version in `Cargo.toml` and build once, so `Cargo.lock` has it too.
 2. Commit to `main` and push.
-3. Push a tag with the same number: `v0.8.0`. `.github/workflows/release.yml` compares the two, tests, builds and publishes `PMInstaller.exe` with `latest.toml`.
+3. When the tests on GitHub have passed, push a tag with the same number: `v0.9.0`. `.github/workflows/release.yml` compares the two, tests, builds and publishes `PMInstaller.exe` with `latest.toml`.
 
 Every copy of the app that's online finds the release by itself and takes it the next time it's closed. So a broken one reaches customers' PCs, and can only be replaced by a newer one.

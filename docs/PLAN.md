@@ -210,7 +210,7 @@ What to know:
 
 - **Old InstallShield installers that pretend to work.** On a shop PC with 0.7.0, Photoshop CS and Illustrator 10 were set to install silently, ended after 1.6 seconds with a success code and installed nothing. The run said "Not confirmed". Discussed and built on 2026-12-26: both are older InstallShield setups without an MSI, which need a recorded `setup.iss` to be silent. "In its own window" failed too, because the app still passed the silent switches. Now it never does, and such setups are recognised when they're added and open their own window. Still to be proven with both on a shop PC.
 
-## Asked for on 27-12-2026, built on 28-12-2026, not released
+## Asked for on 27-12-2026, built on 28-12-2026, released in 0.9.0
 
 1. **No tests that need someone.** Keyboard, Touchpad, Mouse, Screen, Sound, Microphone, Camera, USB, HDMI, Headphone jack and Card reader are gone with their fixes, and so is "Check the plug". The other 12 parts stay.
 2. **A result says what it means,** how good or bad it is and what to do.

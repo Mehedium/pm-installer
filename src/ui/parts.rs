@@ -22,7 +22,7 @@ use egui::{Align2, Color32, Id, Key, Rect, Ui, pos2, vec2};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -65,11 +65,13 @@ pub(super) struct Checkup {
     pub shown: Option<usize>,
     /// What the report is called on the drive, once there's one.
     report: String,
+    /// How often the report was to be saved, and which of those is on the drive.
+    saves: (u32, Arc<Mutex<u32>>),
 }
 
 impl Default for Checkup {
     fn default() -> Checkup {
-        Checkup { here: Here(Places::here().pretend), results: BTreeMap::new(), job: None, queue: VecDeque::new(), open: Part::Drivers, mending: false, went: HashMap::new(), chain: None, shown: None, report: String::new() }
+        Checkup { here: Here(Places::here().pretend), results: BTreeMap::new(), job: None, queue: VecDeque::new(), open: Part::Drivers, mending: false, went: HashMap::new(), chain: None, shown: None, report: String::new(), saves: Default::default() }
     }
 }
 
@@ -163,7 +165,16 @@ impl App {
             self.checkup.report = format!("{pc} {} {date} {time}.txt", crate::logs::CHECKUP);
         }
         let (text, name, folders) = (check::report(&pc, &when::both(&date, &time), &self.checkup.results), self.checkup.report.clone(), self.folders.clone());
+        self.checkup.saves.0 += 1;
+        let (this, saved) = (self.checkup.saves.0, self.checkup.saves.1.clone());
         self.spawn(move |_| {
+            // What a test found and what fixed it come right after each other. The older one may
+            // get here last, and must not take the place of the newer one.
+            let mut saved = saved.lock().unwrap_or_else(|e| e.into_inner());
+            if *saved > this {
+                return;
+            }
+            *saved = this;
             // Beside the exe, or on this PC when the drive is gone or write-protected.
             let put = |dir: std::path::PathBuf| std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(&name), &text));
             _ = put(folders.logs()).or_else(|_| put(folders.logs_here()));
@@ -175,6 +186,12 @@ impl App {
         let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
         self.ctx.copy_text(check::report(&pc, &when::both(&date, &time), &self.checkup.results));
         self.say("Copied");
+    }
+
+    /// Whether the report is on the drive as it is now.
+    #[cfg(all(test, feature = "dev"))]
+    pub fn saved(&self) -> bool {
+        Arc::strong_count(&self.checkup.saves.1) == 1
     }
 
     /// All of them, one after another.

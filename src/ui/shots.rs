@@ -2130,7 +2130,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// Runs the app until something from another thread has arrived.
+    /// Runs the app until something from another thread has arrived. If it never does, the line that
+    /// waited for it is in the message.
+    #[track_caller]
     fn until(app: &mut App, hand: &mut Hand, ok: &dyn Fn(&App) -> bool) {
         let begun = Instant::now();
         while !ok(app) {
@@ -2627,6 +2629,26 @@ mod tests {
         assert_eq!(std::fs::read_dir(app.folders.logs()).unwrap().count(), 1, "one report for all of it");
         hand.press(&mut app, Key::Escape);
         assert_eq!(app.view, View::Parts);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_report_has_what_was_found_last() {
+        let (mut app, _, base) = on_a_laptop("report");
+        for round in 0..20 {
+            // Many at once, so that some of them get to the drive in another order.
+            for turn in 1..=40 {
+                app.note(Part::Bluetooth, check::Outcome::good(format!("Found {round}, {turn}.")));
+            }
+            let begun = Instant::now();
+            while !app.saved() {
+                assert!(begun.elapsed() < Duration::from_secs(20), "it was never saved");
+                std::thread::yield_now();
+            }
+            let report = std::fs::read_dir(app.folders.logs()).unwrap().next().unwrap().unwrap().path();
+            let text = std::fs::read_to_string(report).unwrap();
+            assert!(text.contains(&format!("Found {round}, 40.")), "{text}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

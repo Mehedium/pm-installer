@@ -117,6 +117,7 @@ App::spawn(|send| …)  →  send(Msg::Thing(result))  →  App::receive  →  c
 - What can fail sends a `Result<_, Trouble>`.
 - What can be cancelled gets an `Arc<AtomicBool>`, looks at it often, and stops.
 - If an old answer could arrive after a new question, send a number along and compare it. `Msg::Compared` and `Msg::Glanced` do.
+- Threads don't end in the order they were started in. Two that write the same file need a number too, so the older one can't take the place of the newer: see `saves` in `src/ui/parts.rs`.
 - A run is the exception. It has its own thread and a `Run` behind a lock that the page reads. Hold that lock only for a moment, or the page stutters.
 
 ## What's kept on the drive

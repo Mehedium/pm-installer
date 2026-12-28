@@ -214,7 +214,9 @@ Always with `dev`. Without it the tests of the screens aren't there, and `Places
 - GitHub runs all of them in one process, so do that before a release too. Running them in parts hides tests that disturb each other.
 - They never change the PC they run on: not its desktop, wallpaper, time zone, taskbar, browsers, drivers, Defender or apps. They never go online either. `demo::web` stands in for websites.
 - Don't write a file that's named like one of Windows' own programs. A test that wrote an `explorer.exe` was frozen, most likely by the antivirus.
-- On a PC with an antivirus, `updates_only_the_installer` fails now and then, because an `INSTALLER.NEW.tmp` that the app doesn't make is there for a moment. With less than about 2 GB free on Windows' disk, `a_whole_run` and `one_click_does_everything` fail, because installs then run straight from the drive. Neither happens on GitHub.
+- On a PC with an antivirus, `updates_only_the_installer` fails now and then, because an `INSTALLER.NEW.tmp` that the app doesn't make is there for a moment. `a_drive_pulled_out_in_the_middle_is_put_right` failed once because something held on to a file in `one.old` for longer than `files::clear` waits, which the app puts right at its next start. With less than about 2 GB free on Windows' disk `a_whole_run` fails, because installs then run straight from the drive. Neither happens on GitHub.
+- Don't start the tests twice at the same time. `one_click_does_everything` uses the pretend PC of development builds, and there's only one of it.
+- GitHub's PC has four cores, so other tests run beside each other there. `--test-threads 4` comes close to it.
 - Those marked `ignore` look at the real PC, and only look.
 - Tests are named like sentences: `save_waits_for_a_change`.
 

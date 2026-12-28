@@ -1313,7 +1313,7 @@ pub mod tests {
         let run = queue.run.lock().unwrap();
         // They don't always end in the order they were started in.
         let how = |id: &str| run.items.iter().find(|i| i.job.name().starts_with(id)).map(|i| (i.facts.try_window, matches!(i.state, State::Done { sure: false, .. }))).unwrap();
-        assert_eq!(["failing", "asking", "quiet", "altered"].map(how), [(true, false), (false, false), (true, true), (false, false)]);
+        assert_eq!(["failing", "asking", "quiet", "altered"].map(how), [(true, false), (false, false), (true, true), (false, false)], "{:?}", run.items.iter().filter_map(|i| i.trouble.as_ref()).map(Trouble::text).collect::<Vec<_>>());
     }
 
     /// Leaves nothing behind, even when the test fails.

@@ -2441,6 +2441,7 @@ mod tests {
 
     #[test]
     fn one_click_does_everything() {
+        let _alone = queue::tests::LIST.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, mut hand, base) = long_app("one click");
         let pc = std::env::temp_dir().join("pm installer pretend pc");
         let _ = std::fs::remove_dir_all(&pc);
@@ -2489,7 +2490,9 @@ mod tests {
         let third = steps(&app);
         let wall = std::fs::read_to_string(pc.join("wallpaper.txt")).and_then(std::fs::read_to_string).unwrap_or_default();
         let good = app.queue.as_ref().unwrap().run.lock().unwrap().good();
-        let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all("Software\\PM Installer demo PC");
+        for key in [crate::shop::Places::here().list, "Software\\PM Installer demo PC".into()] {
+            let _ = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all(key);
+        }
         let _ = std::fs::remove_dir_all(&pc);
         let _ = std::fs::remove_dir_all(base);
         let done = |all: &[Which]| all.iter().map(|w| (*w, How::Done)).collect::<Vec<_>>();

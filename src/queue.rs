@@ -965,9 +965,20 @@ pub mod tests {
     use super::*;
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
+    /// For tests that look at what's new in Windows' list of apps. All of them see the same list,
+    /// so side by side they'd find each other's apps in it.
+    pub static LIST: Mutex<()> = Mutex::new(());
+
+    /// What isn't over yet, for a run that takes too long.
+    fn unfinished(run: &Run) -> String {
+        let items = run.items.iter().filter(|i| !matches!(i.state, State::Done { .. } | State::Failed | State::Skipped)).map(|i| format!("{}: {:?} {}", i.job.name(), i.state, i.note));
+        items.chain(run.steps.iter().map(|s| format!("{:?}: {:?}", s.which, s.how))).collect::<Vec<_>>().join("\n")
+    }
+
     /// Batch files stand in for installers: they sleep, register themselves, and exit with a code.
     #[test]
     fn a_whole_run() {
+        let _alone = LIST.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("Software\\PM Installer Test-{}", std::process::id());
         unsafe { std::env::set_var("PM_INSTALLER_UNINSTALL_KEY", &key) };
         let root = std::env::temp_dir().join(format!("pm installer queue-{}", std::process::id()));
@@ -1054,7 +1065,7 @@ pub mod tests {
             if run.over {
                 break run;
             }
-            assert!(started.elapsed() < Duration::from_secs(100), "never finished");
+            assert!(started.elapsed() < Duration::from_secs(100), "never finished:\n{}", unfinished(&run));
         };
         let results: Vec<String> = run
             .items
@@ -1277,6 +1288,7 @@ pub mod tests {
     /// Its own window is offered when that may get further.
     #[test]
     fn knows_when_its_own_window_may_help() {
+        let _alone = LIST.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("Software\\PM Installer Test window-{}", std::process::id());
         let root = std::env::temp_dir().join(format!("pm installer window-{}", std::process::id()));
         let _clean = Clean(root.clone(), key.clone());

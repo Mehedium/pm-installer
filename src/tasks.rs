@@ -342,7 +342,8 @@ mod tests {
         let blank = App { id: "tool".into(), name: "Tool".into(), kind: Kind::Nsis, args: "/S /MINE".into(), silent: true, presets: vec!["Home".into()], listed_as: "Tool 1.0".into(), link: format!("{}/upd/get", web::base()), ..App::default() };
         let app = store(&folders, blank, &source.join("Tool 1.0 setup.exe"), true, None, &mut |_| true).unwrap();
         let on_drive = |app: &App| files::list(&folders.app(&app.id)).unwrap().iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
-        let sound = |app: &App| check(&Book { apps: vec![app.clone()], ..Book::default() }, &folders, &mut |_| {}).is_empty();
+        let wrong = |app: &App| check(&Book { apps: vec![app.clone()], ..Book::default() }, &folders, &mut |_| {}).iter().map(|p| p.trouble.text()).collect::<Vec<_>>();
+        let sound = |app: &App| wrong(app).is_empty();
         let serve = |name: &str, body: &[u8]| {
             web::put("/upd/get", Reply { headers: format!("Location: {}/upd/{name}\r\n", web::base()), ..Reply::new(302, b"") });
             web::put(&format!("/upd/{name}"), Reply::new(200, body));
@@ -371,10 +372,10 @@ mod tests {
         // Cancelled, or not an installer: the old one stays as it is.
         serve("Tool.3.0.setup.exe", b"MZ Inno Setup Setup Data (three)");
         assert!(update(&folders, again.clone(), None, &mut |s| !matches!(s, Step::Storing(share) if share > 0.0)).is_err());
-        assert!(sound(&again) && on_drive(&again) == on_drive(&two));
+        assert_eq!((wrong(&again), on_drive(&again)), (vec![], on_drive(&two)));
         web::put("/upd/Tool.3.0.setup.exe", Reply::new(200, b"<html>Sorry, no more downloads</html>"));
         assert!(update(&folders, again.clone(), None, &mut |_| true).is_err());
-        assert!(sound(&again) && on_drive(&again) == on_drive(&two));
+        assert_eq!((wrong(&again), on_drive(&again)), (vec![], on_drive(&two)));
         // Another kind of installer needs its own switches.
         web::put("/upd/Tool.3.0.setup.exe", Reply::new(200, b"MZ Inno Setup Setup Data (three)"));
         let three = new(&again);

@@ -210,8 +210,11 @@ This is the part where mistakes hurt a customer.
 Always with `dev`. Without it the tests of the screens aren't there, and `Places` is the real PC.
 
 - They run side by side, so each has its own folder in the temp folder, with the number of the process in its name.
+- They share Windows' list of apps, because `PM_INSTALLER_UNINSTALL_KEY` counts for the whole process. A test that adds to it, or looks at what's new in it, takes `queue::tests::LIST` first.
+- GitHub runs all of them in one process, so do that before a release too. Running them in parts hides tests that disturb each other.
 - They never change the PC they run on: not its desktop, wallpaper, time zone, taskbar, browsers, drivers, Defender or apps. They never go online either. `demo::web` stands in for websites.
 - Don't write a file that's named like one of Windows' own programs. A test that wrote an `explorer.exe` was frozen, most likely by the antivirus.
+- On a PC with an antivirus, `updates_only_the_installer` fails now and then, because an `INSTALLER.NEW.tmp` that the app doesn't make is there for a moment. With less than about 2 GB free on Windows' disk, `a_whole_run` and `one_click_does_everything` fail, because installs then run straight from the drive. Neither happens on GitHub.
 - Those marked `ignore` look at the real PC, and only look.
 - Tests are named like sentences: `save_waits_for_a_change`.
 

@@ -113,6 +113,7 @@ mod tests {
 
     #[test]
     fn puts_an_app_in_place_and_takes_it_away() {
+        let _alone = crate::queue::tests::LIST.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("pm installer portable-{}", std::process::id()));
         let key = format!("Software\\PM Installer Test portable-{}", std::process::id());
         let _clean = Clean(base.clone(), key.clone());

@@ -36,14 +36,18 @@ pub struct Memory {
     pub wrong: u64,
 }
 
+/// How much of the free memory a test may take. Windows and whatever is open keep enough, so
+/// nothing has to be moved to the disk for this.
+fn spare((total, free): (u64, u64)) -> u64 {
+    free.saturating_sub((total / 5).max(700 << 20))
+}
+
 /// Writes to the memory nobody uses and reads it back, for `most` at the longest.
 pub fn memory(most: Duration, stop: &AtomicBool, tell: &mut dyn FnMut(f32)) -> Memory {
     const BLOCK: usize = 64 * MB;
     step_back();
     let since = Instant::now();
     let over = || stop.load(Relaxed) || since.elapsed() >= most;
-    // Windows and whatever is open keep enough, so nothing has to be moved to the disk for this.
-    let spare = |(total, free): (u64, u64)| free.saturating_sub((total / 5).max(700 << 20));
     let mut blocks: Vec<Vec<u64>> = Vec::new();
     let room = spare(win::memory());
     while spare(win::memory()) >= BLOCK as u64 && blocks.len() * BLOCK < room as usize {
@@ -368,9 +372,12 @@ mod tests {
             block[7] ^= 1 << 40;
             assert_eq!(check(&block, 5000, pattern), 1);
         }
+        // The PC this runs on may have nothing to spare. The margin is for what other programs take meanwhile.
+        let full = spare(win::memory()) < 512 << 20;
         let tested = memory(Duration::from_millis(1500), &AtomicBool::new(false), &mut |_| {});
         println!("{} MB in under two seconds", tested.bytes >> 20);
-        assert!(tested.wrong == 0 && tested.bytes > 0);
+        assert!(tested.wrong == 0 && (tested.bytes > 0 || full));
+        assert_eq!([(16 << 30, 2 << 30), (4 << 30, 1 << 30), (16 << 30, 8 << 30)].map(spare), [0, (1 << 30) - (4 << 30) / 5, (8 << 30) - (16 << 30) / 5], "a full PC is left alone");
     }
 
     #[test]
